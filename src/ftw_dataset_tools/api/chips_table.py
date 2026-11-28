@@ -322,6 +322,11 @@ def resolve_inputs(
     base = data_base_url or catalog_json.rsplit("/", 1)[0]
     inputs = _published_inputs(catalog_json, base)
     _add_local(inputs, local_dirs, dict(groups or {}))
+    if not inputs:
+        raise ChipsTableError(
+            f"{catalog_json} links no datasets and no local build was given "
+            f"(pass the root catalog, whose groups hold the datasets)"
+        )
     return [inputs[k] for k in sorted(inputs)]
 
 
