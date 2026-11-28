@@ -324,7 +324,7 @@ def resolve_inputs(
     _add_local(inputs, local_dirs, dict(groups or {}))
     if not inputs:
         raise ChipsTableError(
-            f"{catalog_json} doesn't link any datasets, and no local build was given "
+            f"{catalog_json} doesn't link any datasets, and there was no local build "
             f"(pass the root catalog, whose groups have the datasets)"
         )
     return [inputs[k] for k in sorted(inputs)]
