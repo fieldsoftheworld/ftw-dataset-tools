@@ -588,7 +588,7 @@ def test_published_datasets_skips_a_collection_the_root_links(world: World) -> N
 
 
 def test_a_catalog_without_datasets_is_an_error(world: World) -> None:
-    with pytest.raises(ChipsTableError, match="links no datasets"):
+    with pytest.raises(ChipsTableError, match="doesn't link any datasets"):
         resolve_inputs(world.catalog / "zz" / "catalog.json")
 
 
