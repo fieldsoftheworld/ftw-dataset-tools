@@ -565,6 +565,118 @@ class TestReprojectStage:
             pipeline.stage_reproject(ctx)
 
 
+class TestInvalidFieldGeometries:
+    """Invalid source polygons are repaired once, so no line crosses a field's interior."""
+
+    # A spike runs from the left edge into the field and back: ST_Boundary of the
+    # invalid ring draws it as a line across the field.
+    SPIKE = (
+        "POLYGON ((18.002 40.002, 18.006 40.002, 18.006 40.006, 18.002 40.006, "
+        "18.002 40.004, 18.0045 40.004, 18.002 40.004, 18.002 40.002))"
+    )
+    BOW_TIE = (
+        "POLYGON ((18.007 40.002, 18.009 40.004, 18.009 40.002, 18.007 40.004, 18.007 40.002))"
+    )
+
+    def _ctx(self, tmp_path: Path) -> pipeline.PipelineContext:
+        import shapely
+
+        fields = tmp_path / "src.parquet"
+        gpd.GeoDataFrame(
+            {"id": [1, 2]},
+            geometry=[shapely.from_wkt(self.SPIKE), shapely.from_wkt(self.BOW_TIE)],
+            crs="EPSG:4326",
+        ).to_parquet(fields)
+        config = _config(
+            fields,
+            tmp_path / "out",
+            year=2024,
+            stages={
+                "masks": {
+                    "mask_types": ["instance", "semantic_3_class"],
+                    "resolution": 2.5,
+                    "workers": 1,
+                }
+            },
+        )
+        ctx = pipeline.build_context(config)
+        ctx.output_dir.mkdir(parents=True)
+        ctx.chips_base_dir.mkdir()
+        gpd.GeoDataFrame(
+            {"id": ["cell_001"], "field_coverage_pct": [20.0]},
+            geometry=[box(18.0, 40.0, 18.01, 40.01)],
+            crs="EPSG:4326",
+        ).to_parquet(ctx.chips_path)
+        return ctx
+
+    def test_hidden_fields_are_found_on_the_repaired_shapes(self, tmp_path: Path) -> None:
+        import shapely
+
+        fields = tmp_path / "dup.parquet"
+        spike = shapely.from_wkt(self.SPIKE)
+        gpd.GeoDataFrame(
+            {"id": [1, 2]}, geometry=[spike, box(18.002, 40.002, 18.006, 40.006)], crs="EPSG:4326"
+        ).to_parquet(fields)
+        config = _config(
+            fields, tmp_path / "out", year=2024, stages={"masks": {"drop_hidden_fields": True}}
+        )
+        ctx = pipeline.build_context(config)
+        pipeline.run_pipeline(ctx, ["reproject", "filter"])
+
+        # Repaired, field 1 is field 2's square, which is burned over it.
+        assert ctx.repair_result.repaired == 1
+        assert ctx.hidden_result.dropped == 1
+        kept = gpd.read_parquet(ctx.field_polygons_path)
+        assert kept["id"].tolist() == [2]
+        assert kept.is_valid.all()
+
+    def test_reproject_repairs_the_fields(self, tmp_path: Path) -> None:
+        import shapely
+
+        ctx = self._ctx(tmp_path)
+        pipeline.stage_reproject(ctx)
+        assert ctx.repair_result is not None
+        assert ctx.repair_result.repaired == 2
+        written = gpd.read_parquet(ctx.output_fields_path)
+        assert written.is_valid.all()
+        assert written.geometry[0].equals(box(18.002, 40.002, 18.006, 40.006))
+        assert shapely.get_num_geometries(written.geometry[1]) == 2
+
+    def test_no_line_pixels_inside_a_repaired_field(self, tmp_path: Path) -> None:
+        import numpy as np
+        import rasterio
+        import shapely
+        from rasterio.features import geometry_mask
+
+        from ftw_dataset_tools.api.chip_grid import reprojector
+
+        ctx = self._ctx(tmp_path)
+        pipeline.run_pipeline(ctx, ["reproject", "boundaries", "masks"])
+
+        chip = next(ctx.chips_base_dir.rglob("*_semantic_3_class.tif")).parent
+        with rasterio.open(next(chip.glob("*_semantic_3_class.tif"))) as src:
+            semantic, transform, crs = src.read(1), src.transform, src.crs
+        with rasterio.open(next(chip.glob("*_instance.tif"))) as src:
+            instance = src.read(1)
+        # The shapes the repair gives: the field without its spike, the bow tie's triangles.
+        expected = {
+            1: box(18.002, 40.002, 18.006, 40.006),
+            2: shapely.from_wkt(
+                "MULTIPOLYGON (((18.007 40.002, 18.008 40.003, 18.007 40.004, 18.007 40.002)), "
+                "((18.009 40.002, 18.009 40.004, 18.008 40.003, 18.009 40.002)))"
+            ),
+        }
+        to_mask = reprojector("EPSG:4326", crs)
+        for field_id, shape in expected.items():
+            # Two pixels in from the field's edge: no boundary line may reach here.
+            interior = shapely.transform(shape, to_mask).buffer(-5.0)
+            inside = ~geometry_mask([interior], semantic.shape, transform)
+            assert inside.sum() > 100
+            assert not (semantic[inside] == 2).any(), field_id
+            assert (instance[inside] == field_id).all(), field_id
+        assert np.isin(np.unique(instance), [0, 1, 2]).all()
+
+
 class TestRunPipelineProvenance:
     """End-to-end (no network): run only the reproject stage via run_pipeline."""
 
@@ -744,6 +856,180 @@ class TestFilterStage:
         # filtered fields do not exist yet -> error points at the filter stage.
         with pytest.raises(StageInputError, match="filter"):
             pipeline.stage_stac(ctx)
+
+
+class TestDropHiddenFields:
+    """stages.masks.drop_hidden_fields: fields the instance mask can't show get no lines."""
+
+    HOST = box(18.002, 40.002, 18.006, 40.006)
+    # Nested inside HOST and burned before it, so HOST paints over it.
+    SLIVER = box(18.0035, 40.0035, 18.0045, 40.0045)
+    DUPLICATE = box(18.007, 40.002, 18.009, 40.004)
+
+    def _ctx(
+        self, tmp_path: Path, name: str, ids: tuple = (1, 2, 3, 4), **masks: object
+    ) -> pipeline.PipelineContext:
+        fields = tmp_path / f"src_{name}.parquet"
+        gpd.GeoDataFrame(
+            {"id": list(ids), "crop": ["wheat", "wheat", "maize", "rye"]},
+            geometry=[self.SLIVER, self.HOST, self.DUPLICATE, self.DUPLICATE],
+            crs="EPSG:4326",
+        ).to_parquet(fields)
+        mask_cfg = {
+            "mask_types": ["instance", "semantic_3_class"],
+            "resolution": 2.5,
+            "workers": 1,
+            **masks,
+        }
+        config = _config(fields, tmp_path / name, name="ds", year=2024, stages={"masks": mask_cfg})
+        ctx = pipeline.build_context(config)
+        ctx.output_dir.mkdir(parents=True)
+        ctx.chips_base_dir.mkdir()
+        gpd.GeoDataFrame(
+            {"id": ["cell_001"], "field_coverage_pct": [20.0]},
+            geometry=[box(18.0, 40.0, 18.01, 40.01)],
+            crs="EPSG:4326",
+        ).to_parquet(ctx.chips_path)
+        return ctx
+
+    @staticmethod
+    def _masks(ctx: pipeline.PipelineContext) -> dict:
+        import rasterio
+
+        chip = next(ctx.chips_base_dir.rglob("*_instance.tif")).parent
+        out = {"dir": chip}
+        for kind in ("instance", "semantic_3_class"):
+            with rasterio.open(next(chip.glob(f"*_{kind}.tif"))) as src:
+                out[kind], out["transform"], out["crs"] = src.read(1), src.transform, src.crs
+        return out
+
+    @staticmethod
+    def _inside(masks: dict, shape, inset_m: float = 5.0):
+        import shapely
+        from rasterio.features import geometry_mask
+
+        from ftw_dataset_tools.api.chip_grid import reprojector
+
+        interior = shapely.transform(shape, reprojector("EPSG:4326", masks["crs"]))
+        interior = interior.buffer(-inset_m)
+        return ~geometry_mask([interior], masks["instance"].shape, masks["transform"])
+
+    def test_off_changes_nothing(self, tmp_path: Path) -> None:
+        ctx = self._ctx(tmp_path, "off")
+        assert ctx.field_polygons_path == ctx.output_fields_path
+        assert "filter" not in pipeline.resolve_stages(config=ctx.config)
+        masks = ctx.config.config_dict()["stages"]["masks"]
+        assert "drop_hidden_fields" not in masks
+        assert "hidden_field_share" not in masks
+
+    def test_filter_stage_drops_hidden_fields(self, tmp_path: Path) -> None:
+        ctx = self._ctx(tmp_path, "on", drop_hidden_fields=True)
+        assert ctx.field_polygons_path.name == "ds_fields_filtered.parquet"
+        assert ctx.field_polygons_producer == "filter"
+        assert "filter" in pipeline.resolve_stages(config=ctx.config)
+
+        pipeline.run_pipeline(ctx, ["reproject", "filter"])
+
+        assert ctx.hidden_result is not None
+        assert ctx.hidden_result.dropped == 2
+        assert gpd.read_parquet(ctx.field_polygons_path)["id"].tolist() == [2, 4]
+        assert gpd.read_parquet(ctx.output_fields_path)["id"].tolist() == [1, 2, 3, 4]
+
+    def test_later_stages_refuse_fields_filtered_with_another_setting(self, tmp_path: Path) -> None:
+        ctx = self._ctx(tmp_path, "stale")
+        ctx.config.class_filter = ClassFilter("crop", ["wheat", "maize", "rye"], [])
+        pipeline.run_pipeline(ctx, ["reproject", "filter"])
+        pipeline.stage_boundaries(ctx)  # class filter only: nothing recorded, matches
+
+        # Turned on without rerunning the filter stage.
+        ctx.config.stages.masks.drop_hidden_fields = True
+        with pytest.raises(StageInputError, match="without dropping hidden fields"):
+            pipeline.stage_boundaries(ctx)
+        pipeline.run_pipeline(ctx, ["filter", "boundaries"])
+
+        # A different share, or turned off again.
+        ctx.config.stages.masks.hidden_field_share = 0.5
+        with pytest.raises(StageInputError, match="Rerun from the 'filter' stage"):
+            pipeline.stage_masks(ctx)
+        ctx.config.stages.masks.drop_hidden_fields = False
+        ctx.config.stages.masks.hidden_field_share = 0.95
+        with pytest.raises(StageInputError, match="Rerun from the 'filter' stage"):
+            pipeline.stage_chips(ctx)
+
+    def test_class_filter_runs_first(self, tmp_path: Path) -> None:
+        """A field the class filter drops is never burned, so it hides nothing."""
+        ctx = self._ctx(tmp_path, "both", drop_hidden_fields=True)
+        ctx.config.class_filter = ClassFilter("crop", ["wheat", "maize"], ["rye"])
+        pipeline.run_pipeline(ctx, ["reproject", "filter"])
+        # Without "rye" (id 4) over it, the duplicate with id 3 shows and stays.
+        assert gpd.read_parquet(ctx.field_polygons_path)["id"].tolist() == [2, 3]
+
+    def test_hidden_fields_get_no_lines_and_visible_pixels_stay(self, tmp_path: Path) -> None:
+        stages = ["reproject", "filter", "boundaries", "masks"]
+        off = self._ctx(tmp_path, "off")
+        pipeline.run_pipeline(off, [s for s in stages if s != "filter"])
+        on = self._ctx(tmp_path, "on", drop_hidden_fields=True)
+        pipeline.run_pipeline(on, stages)
+        before, after = self._masks(off), self._masks(on)
+
+        host = self._inside(after, self.HOST)
+        # Off, the sliver's outline is burned inside the field that shows.
+        assert (before["semantic_3_class"][host] == 2).any()
+        assert not (after["semantic_3_class"][host] == 2).any()
+        assert (after["instance"][host] == 2).all()
+        # The duplicate that shows keeps every pixel it had.
+        dup = self._inside(after, self.DUPLICATE, inset_m=0.0)
+        assert (before["instance"][dup] == 4).sum() > 100
+        assert (after["instance"][dup] == before["instance"][dup]).all()
+        # And the dropped fields are not among the chip's outlines.
+        outlines = next(after["dir"].glob("*_fields.parquet"))
+        assert sorted(gpd.read_parquet(outlines)["id"]) == [2, 4]
+
+    def test_skip_existing_rebuilds_masks_when_the_setting_changes(self, tmp_path: Path) -> None:
+        import rasterio
+
+        from ftw_dataset_tools.api import masks as masks_module
+
+        off = self._ctx(tmp_path, "run", skip_existing=True)
+        pipeline.run_pipeline(off, ["reproject", "boundaries", "masks"])
+        before = self._masks(off)
+        host = self._inside(before, self.HOST)
+        assert (before["semantic_3_class"][host] == 2).any()
+
+        config = off.config
+        config.stages.masks.drop_hidden_fields = True
+        on = pipeline.build_context(config)
+        pipeline.run_pipeline(on, ["filter", "boundaries", "masks"])
+        after = self._masks(on)
+
+        assert not (after["semantic_3_class"][host] == 2).any()
+        tif = next(after["dir"].glob("*_instance.tif"))
+        with rasterio.open(tif) as src:
+            tag = src.tags()[masks_module.HIDDEN_FIELDS_TAG]
+        assert json.loads(tag) == {"crop_column": None, "share": 0.95}
+        assert on.masks_results["instance"].masks_existing == 0
+
+        # Rerun unchanged: every mask is kept.
+        pipeline.run_pipeline(on, ["masks"])
+        assert on.masks_results["instance"].total_created == 0
+        assert on.masks_results["instance"].masks_existing == 1
+
+    def test_with_a_crop_column_the_field_that_shows_stays(self, tmp_path: Path) -> None:
+        """With a crop column the masks burn by id; the kept duplicate is the one shown."""
+        stages = ["reproject", "filter", "boundaries", "masks"]
+        # The duplicates are in the file as id 4, then id 3: by id, 4 is burned last.
+        ids = (1, 2, 4, 3)
+        off = self._ctx(tmp_path, "off", ids, crop_column="crop")
+        pipeline.run_pipeline(off, [s for s in stages if s != "filter"])
+        on = self._ctx(tmp_path, "on", ids, crop_column="crop", drop_hidden_fields=True)
+        pipeline.run_pipeline(on, stages)
+        before, after = self._masks(off), self._masks(on)
+
+        dup = self._inside(after, self.DUPLICATE, inset_m=0.0)
+        assert (after["instance"][dup] == before["instance"][dup]).all()
+        labels = json.loads(next(after["dir"].glob("*_instance_labels.json")).read_text())
+        shown = {row["field_id"] for row in labels["instances"]}
+        assert shown == {"2", "4"}
 
 
 class TestMasksStage:
@@ -1790,6 +2076,32 @@ def _embeddings_ctx(tmp_path: Path, monkeypatch, *, on: bool) -> pipeline.Pipeli
 
 
 class TestChipsStageFieldEmbeddings:
+    def test_reproject_records_the_previous_fields_first(
+        self, sample_geoparquet_4326: Path, tmp_path: Path, monkeypatch
+    ) -> None:
+        """The snapshot sees the earlier run's fields file, before reproject rewrites it."""
+        from ftw_dataset_tools.api import field_embeddings
+
+        config = _config(
+            sample_geoparquet_4326,
+            tmp_path / "out",
+            year=2023,
+            stages={"chips": {"field_embeddings": True}},
+        )
+        ctx = pipeline.build_context(config)
+        ctx.output_dir.mkdir(parents=True)
+        ctx.output_fields_path.write_bytes(b"previous run")
+        seen: list[tuple] = []
+
+        def snapshot(out, fields, *, year):
+            seen.append((Path(out), Path(fields).read_bytes(), year))
+            return True
+
+        monkeypatch.setattr(field_embeddings, "snapshot_fields", snapshot)
+        pipeline.stage_reproject(ctx)
+
+        assert seen == [(ctx.field_embeddings_path, b"previous run", 2023)]
+
     def _record(self, monkeypatch) -> list[tuple]:
         from ftw_dataset_tools.api import field_embeddings
 
@@ -1823,10 +2135,13 @@ class TestChipsStageFieldEmbeddings:
             return True
 
         monkeypatch.setattr(field_embeddings, "is_current", current)
+        snapshot = field_embeddings.snapshot_path(ctx.field_embeddings_path)
+        snapshot.write_bytes(b"left by the reproject stage")
         pipeline.stage_chips(ctx)
 
         assert calls == []
         assert seen == [(ctx.field_embeddings_path, ctx.output_fields_path, 2024)]
+        assert not snapshot.exists()
 
     def test_a_stale_file_is_rebuilt(self, tmp_path: Path, monkeypatch) -> None:
         from ftw_dataset_tools.api import field_embeddings
