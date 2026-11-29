@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import rasterio
+import rasterio.errors
 import shapely
 from rasterio.crs import CRS
 from rasterio.warp import transform_bounds
@@ -19,6 +20,7 @@ from ftw_dataset_tools.api.chip_grid import reprojector
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from pathlib import Path
 
     from shapely.geometry.base import BaseGeometry
 
@@ -83,6 +85,23 @@ def _calculate_nodata_for_source(
 
     nodata = src.nodata if src.nodata is not None else SENTINEL2_NODATA
     return chip_nodata_pct(outside, float(np.sum(data == nodata)) / data.size)
+
+
+def image_nodata_pct(path: Path) -> float | None:
+    """Percentage (0-100) of a clipped chip image's first band that is nodata.
+
+    For a chip whose item does not record a quarter's nodata. None when the image is
+    not on disk or cannot be read.
+    """
+    try:
+        with rasterio.open(path) as src:
+            data = src.read(1)
+            nodata = src.nodata if src.nodata is not None else SENTINEL2_NODATA
+    except (FileNotFoundError, rasterio.errors.RasterioIOError):
+        return None
+    if data.size == 0:
+        return 100.0
+    return 100.0 * float(np.sum(data == nodata)) / data.size
 
 
 def chip_window(

@@ -1,14 +1,19 @@
-"""Redraw chip overlays that are older than their masks, from images already on disk.
+"""Redraw stale chip overlays from images already on disk.
 
 A resumed imagery run skips the chips it has already downloaded or previewed, so a
 mask rebuilt since (at a new resolution, say) would otherwise keep showing the old
-overlay. This redraws those overlays from the preview slot's image on disk; nothing is
-downloaded. Shared by the download and preview workflows.
+overlay, and a mosaic chip previewed from Q3 before the preview moved off a much
+emptier Q3 keeps showing it. This redraws those overlays from the slot previews on
+disk; nothing is downloaded. Shared by the download and preview workflows and
+``ftwd redraw-previews``.
 
-Staleness is read from file modification times only, so the check is cheap on large
-catalogs and only stale chips have their item read. The rule:
+Staleness is read from file modification times, so the check is cheap on large
+catalogs. Only a chip with quarter previews and no scene preview has its item read,
+for its quarters' nodata. The rule:
 
 - No reference mask: nothing to overlay, never stale.
+- A chip with quarter previews and no scene preview is stale when its preview is
+  drawn from another slot than the best quarter (``chip_preview.best_slot_preview``).
 - An overlay older than the mask is stale.
 - A missing overlay is stale when a slot preview is on disk and the mask is newer
   than it. When the mask is older, the overlay was already attempted from that image
@@ -24,11 +29,12 @@ catalogs and only stale chips have their item read. The rule:
   The cost: a rebuild within that skew of the stamp does not read as newer, so it is
   missed for as long as the clocks disagree.
 
-The on-disk state only changes once the item is written: the overlay is drawn to a
-hidden temporary file, the item is written, and only then is the file moved into
-place (or the old overlay removed). An error, or an interrupt between those steps,
-leaves the chip stale, so the next run repairs it. The item write itself is not
-atomic: a process killed during it can leave the item JSON truncated. A temporary
+A chip only reads as done once its item is written, last: the overlay is drawn to a
+hidden temporary file, dated before the mask and moved into place (or the old overlay
+removed), then the item is written and only then is the overlay dated now. An error,
+or an interrupt between those steps, leaves an overlay older than its mask (or none),
+or an item still naming the old slot, so the chip stays stale and the next run
+repairs it. Item JSON is written atomically, so an interrupt never truncates it. A temporary
 file left by an interrupt is removed the next time its chip goes through this pass
 (every chip in the download workflow; the chips skipped as already rendered in the
 preview workflow).
@@ -39,6 +45,7 @@ cause extra redraws, or missed ones when a copied mask ends up older than its ov
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from dataclasses import dataclass
@@ -48,13 +55,16 @@ from typing import TYPE_CHECKING
 import pystac
 from tqdm import tqdm
 
+from ftw_dataset_tools.api.imagery.catalog_ops import chip_item_files
 from ftw_dataset_tools.api.imagery.chip_preview import (
+    PREVIEW_SLOT_FIELD,
     best_slot_preview,
     existing_preview,
     preview_slot,
     set_thumbnail,
 )
 from ftw_dataset_tools.api.imagery.parallel import DEFAULT_WORKERS, run_in_parallel
+from ftw_dataset_tools.api.imagery.slots import MOSAIC_SLOTS, SCENE_SLOTS
 from ftw_dataset_tools.api.imagery.thumbnails import (
     PREVIEW_SUFFIX,
     REFERENCE_MASK_SUFFIX,
@@ -69,7 +79,13 @@ if TYPE_CHECKING:
 
     from ftw_dataset_tools.api.imagery.parallel import ParallelOutcome
 
-__all__ = ["OverlayRedrawResult", "overlay_is_stale", "redraw_stale_overlays"]
+__all__ = [
+    "OverlayRedrawResult",
+    "overlay_is_stale",
+    "quarter_preview_moves",
+    "redraw_catalog_previews",
+    "redraw_stale_overlays",
+]
 
 logger = get_logger(__name__)
 
@@ -150,6 +166,30 @@ def overlay_is_stale(chip_dir: Path, chip_id: str) -> bool:
     return base_mtime is not None and base_mtime < mask_mtime
 
 
+def _may_move(chip_dir: Path, chip_id: str) -> bool:
+    """A reference mask, quarter previews and no scene preview: the preview may move."""
+    has = lambda slots: any(_slot_image(chip_dir, chip_id, slot) for slot in slots)  # noqa: E731
+    return _mask(chip_dir, chip_id).exists() and not has(SCENE_SLOTS) and has(MOSAIC_SLOTS)
+
+
+def quarter_preview_moves(item_path: Path) -> bool:
+    """Whether a mosaic chip's preview is drawn from another slot than the best quarter.
+
+    Only a chip with a reference mask, quarter previews and no scene preview can move,
+    and only those have their item read.
+    """
+    chip_dir, chip_id = item_path.parent, item_path.stem
+    if not _may_move(chip_dir, chip_id):
+        return False
+    data = json.loads(item_path.read_text())
+    thumbnail = data.get("assets", {}).get("thumbnail")
+    if not thumbnail:
+        return False
+    return thumbnail.get(PREVIEW_SLOT_FIELD) != best_slot_preview(
+        chip_dir, chip_id, data.get("properties", {})
+    )
+
+
 def _stamp(paths: Iterable[Path | None], mask: Path) -> None:
     """Date ``paths`` now, or at the mask's time when that is later (clock skew)."""
     stamp = max(time.time(), _mtime(mask) or 0.0)
@@ -162,8 +202,9 @@ def _plan(item_path: Path) -> _RedrawTask:
     chip_dir, chip_id = item_path.parent, item_path.stem
     item = pystac.Item.from_file(str(item_path))
     slot = preview_slot(item, chip_dir)
-    if _slot_image(chip_dir, chip_id, slot) is None:
-        slot = best_slot_preview(chip_dir, chip_id)  # its image is gone: the best left
+    # A quarter gives way to the best quarter; any slot whose image is gone, to the best left.
+    if slot in MOSAIC_SLOTS or _slot_image(chip_dir, chip_id, slot) is None:
+        slot = best_slot_preview(chip_dir, chip_id, item.properties)
     old = item.assets.get("thumbnail")
     checksums = old is not None and "file:checksum" in old.extra_fields
     return _RedrawTask(item=item, item_path=item_path, slot=slot, checksums=checksums)
@@ -184,12 +225,18 @@ def _draw(task: _RedrawTask) -> Path | None:
 
 
 def _install(task: _RedrawTask, scratch: Path) -> None:
-    """Point the item at the new overlay, write it, then move the overlay into place."""
-    overlay = _overlay(task.chip_dir, task.chip_id)
+    """Move the new overlay into place, still stale, then write the item and date it now.
+
+    Until the item is written the overlay is dated before the mask, so an interrupt
+    leaves the chip stale (see the module docstring).
+    """
+    overlay, mask = _overlay(task.chip_dir, task.chip_id), _mask(task.chip_dir, task.chip_id)
     set_thumbnail(task.item, task.slot, overlay, file_info_from=scratch, checksums=task.checksums)
-    write_item(task.item, task.item_path)
+    stale = (_mtime(mask) or 0.0) - 1.0
+    os.utime(scratch, (stale, stale))
     scratch.replace(overlay)
-    _stamp([overlay], _mask(task.chip_dir, task.chip_id))
+    write_item(task.item, task.item_path)
+    _stamp([overlay], mask)
 
 
 def _fall_back_to_plain(task: _RedrawTask) -> None:
@@ -201,8 +248,8 @@ def _fall_back_to_plain(task: _RedrawTask) -> None:
     chip_dir, chip_id = task.chip_dir, task.chip_id
     base = _slot_image(chip_dir, chip_id, task.slot)
     set_thumbnail(task.item, task.slot, base, checksums=task.checksums)
-    write_item(task.item, task.item_path)
     _overlay(chip_dir, chip_id).unlink(missing_ok=True)
+    write_item(task.item, task.item_path)
     best = _slot_image(chip_dir, chip_id, best_slot_preview(chip_dir, chip_id))
     _stamp([base, best], _mask(chip_dir, chip_id))
 
@@ -246,7 +293,7 @@ def _apply(outcome: ParallelOutcome[_RedrawTask, Path | None], result: OverlayRe
 def _stale_task(item_path: Path) -> _RedrawTask | None:
     """The chip's redraw task when stale; else None, its leftover temporary file gone."""
     chip_dir, chip_id = item_path.parent, item_path.stem
-    if overlay_is_stale(chip_dir, chip_id):
+    if overlay_is_stale(chip_dir, chip_id) or quarter_preview_moves(item_path):
         try:
             return _plan(item_path)
         except Exception:
@@ -336,3 +383,10 @@ def redraw_stale_overlays(
         progress_bar.close()
     _log(result)
     return result
+
+
+def redraw_catalog_previews(
+    catalog_dir: Path, *, workers: int = DEFAULT_WORKERS
+) -> OverlayRedrawResult:
+    """Redraw the stale overlays of every chip in the collection at ``catalog_dir``."""
+    return redraw_stale_overlays(chip_item_files(catalog_dir), workers=workers)

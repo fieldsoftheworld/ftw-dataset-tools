@@ -123,11 +123,18 @@ its own; re-selecting one mode never touches the other.
 | Property | Item | Type | Description |
 |----------|------|------|-------------|
 | `ftw:imagery_modes` | parent | array of string | Modes whose selection is complete on the chip, in run order: `["scenes"]`, `["mosaics"]` or `["scenes", "mosaics"]`. Derived from the `ftw:<slot>` links |
-| `ftw:preview_slot` | parent `thumbnail` asset | string | Slot the chip preview was drawn from, e.g. `planting` or `q3` |
+| `ftw:preview_slot` | parent `thumbnail` asset | string | Slot the chip preview was drawn from, e.g. `planting` or `q2` |
 
 The parent's `start_datetime`/`end_datetime` span every selected image of both modes. The
 chip preview (`thumbnail`) comes from a scene (planting, else harvest) when one has a
-preview, else from the Q3 mosaic; the slot that drew it is recorded as `ftw:preview_slot`.
+preview, else from Q3, unless Q3's nodata is at least 10 percentage points above the
+clearest quarter's (`ftw:q1_nodata_pct` to `ftw:q4_nodata_pct`, measured from the quarter's
+image when the chip has none). Then it comes from the clearest quarter, ties going to Q2,
+Q4, then Q1, and from the clearest quarter as well when the chip has no Q3 preview. The
+slot that drew it is recorded as `ftw:preview_slot`.
+Catalogs built when mosaic chips were always previewed from Q3 are brought up to date in
+place by `ftwd redraw-previews <catalog_dir>`, which redraws only the chips whose quarter
+changes (and overlays older than their mask) from the slot previews on disk.
 A thumbnail without that field predates it and counts as a scene's. Clearing the mode that
 drew the preview redraws it from the other mode.
 

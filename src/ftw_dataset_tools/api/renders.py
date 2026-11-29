@@ -86,7 +86,7 @@ _DATASET_BACKGROUND_KINDS = frozenset({"semantic_2class", "semantic_3class"})
 _CONTINUOUS_COLORMAP = "viridis"
 
 #: Slots a chip can carry imagery for, in the order the render stack prefers them
-#: as its base layer (Q3 first for mosaics, matching the chip thumbnail).
+#: as its base layer (Q3 first for mosaics, the chip thumbnail's tie-break quarter).
 _SEASONS = ("planting", "harvest", "q3", "q1", "q2", "q4")
 
 #: Bands the true-colour render selects, in display order.
