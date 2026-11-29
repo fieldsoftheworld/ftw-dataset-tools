@@ -132,7 +132,7 @@ def _index(path: Path, geom_col: str, crop_column: str | None) -> _Index:
     DuckDB is held to a share of RAM and a few threads, and spills beside the file.
     """
     with tempfile.TemporaryDirectory(dir=path.parent, prefix=".ftwd-hidden-") as spill:
-        con = _connect(Path(spill))
+        con = connect(Path(spill))
         try:
             cols = _rank(con, path, geom_col, crop_column)
         except duckdb.BinderException as err:
@@ -151,7 +151,8 @@ def _memory_limit_mb() -> int:
     return max(_MIN_MEMORY_MB, int(_MEMORY_FRACTION * total / 2**20))
 
 
-def _connect(spill: Path) -> duckdb.DuckDBPyConnection:
+def connect(spill: Path) -> duckdb.DuckDBPyConnection:
+    """DuckDB with spatial, held to a share of RAM and a few threads, spilling to ``spill``."""
     con = duckdb.connect(":memory:")
     con.execute(f"SET memory_limit = '{_memory_limit_mb()}MB'")
     con.execute(f"SET threads = {min(_THREADS, os.cpu_count() or 1)}")
@@ -218,7 +219,7 @@ def _candidate_pairs(index: _Index, share: float) -> np.ndarray:
 def _wkbs(path: Path, geom_col: str, rows: np.ndarray) -> dict[int, bytes]:
     """The WKB of ``rows``, by row number: compact until a task decodes it."""
     with tempfile.TemporaryDirectory(dir=path.parent, prefix=".ftwd-hidden-") as spill:
-        con = _connect(Path(spill))
+        con = connect(Path(spill))
         try:
             con.register("wanted", pa.table({"row": pa.array(rows, pa.int64())}))
             table = con.execute(
@@ -351,7 +352,9 @@ def drop_hidden_fields(
     result.dropped_ids = _ids(src, hidden[:_EXAMPLES])
     tmp = dst.with_name(f".{dst.name}.hidden.tmp")
     try:
-        _write_without(src, tmp, np.asarray(hidden, dtype=np.int64), result)
+        write_without_rows(
+            src, tmp, np.asarray(hidden, dtype=np.int64), key=METADATA_KEY, record=result.record()
+        )
         tmp.replace(dst)
     finally:
         tmp.unlink(missing_ok=True)
@@ -366,13 +369,17 @@ def _ids(path: Path, rows: list[int]) -> list[str]:
     return [str(table.column(0)[r].as_py()) for r in rows]
 
 
-def _write_without(src: Path, dst: Path, hidden: np.ndarray, result: HiddenFieldsResult) -> None:
-    """Copy ``src`` to ``dst`` one row group at a time, leaving out the ``hidden`` rows."""
+def write_without_rows(src: Path, dst: Path, rows: np.ndarray, *, key: str, record: dict) -> None:
+    """Copy ``src`` to ``dst`` one row group at a time, leaving out the sorted ``rows``.
+
+    The source's metadata is kept, with ``record`` added under ``key`` and a pandas
+    range index shortened by the rows left out.
+    """
     if _native_geometry_columns(src):
         import geoarrow.pyarrow  # noqa: F401  (keeps a Parquet GEOMETRY column native)
     with pq.ParquetFile(src) as source:
         schema = source.schema_arrow
-        schema = schema.with_metadata(_metadata(schema.metadata or {}, result))
+        schema = schema.with_metadata(_metadata(schema.metadata or {}, key, record, len(rows)))
         start = 0
         with pq.ParquetWriter(
             dst, schema, compression="zstd", compression_level=_ZSTD_LEVEL
@@ -380,20 +387,22 @@ def _write_without(src: Path, dst: Path, hidden: np.ndarray, result: HiddenField
             for i in range(source.num_row_groups):
                 table = source.read_row_group(i)
                 keep = np.ones(len(table), dtype=bool)
-                lo, hi = np.searchsorted(hidden, [start, start + len(table)])
-                keep[hidden[lo:hi] - start] = False
+                lo, hi = np.searchsorted(rows, [start, start + len(table)])
+                keep[rows[lo:hi] - start] = False
                 start += len(table)
                 writer.write_table(table.filter(pa.array(keep)).cast(schema))
 
 
-def _metadata(metadata: dict[bytes, bytes], result: HiddenFieldsResult) -> dict[bytes, bytes]:
+def _metadata(
+    metadata: dict[bytes, bytes], key: str, record: dict, dropped: int
+) -> dict[bytes, bytes]:
     """The source's metadata with the record added and a pandas range index shortened."""
     metadata = {k: v for k, v in metadata.items() if k != b"ARROW:schema"}
-    metadata[METADATA_KEY.encode()] = json.dumps(result.record()).encode()
-    if b"pandas" in metadata and result.dropped:
+    metadata[key.encode()] = json.dumps(record).encode()
+    if b"pandas" in metadata and dropped:
         pandas = json.loads(metadata[b"pandas"])
         pandas["index_columns"] = [
-            _shortened(index, result.dropped) for index in pandas.get("index_columns", [])
+            _shortened(index, dropped) for index in pandas.get("index_columns", [])
         ]
         metadata[b"pandas"] = json.dumps(pandas).encode()
     return metadata

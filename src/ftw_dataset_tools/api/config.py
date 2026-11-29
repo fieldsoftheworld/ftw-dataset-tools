@@ -364,6 +364,12 @@ class MasksConfig:
     # by default.
     drop_hidden_fields: bool = False
     hidden_field_share: float = DEFAULT_HIDDEN_FIELD_SHARE
+    # Drop the fields narrower than this many metres (twice the area over the
+    # perimeter), after the class filter and before the hidden fields: strips cut off
+    # parcels as records of their own get no instance pixels but double the boundary
+    # line beside them. Like hidden fields, they leave every stage from chips on. Unset
+    # (the default), no field is dropped for its width.
+    min_field_width: float | None = None
 
 
 @dataclass
@@ -855,6 +861,7 @@ class DatasetConfig:
         if not isinstance(self.stages.masks.field_vectors, bool):
             raise ConfigError("stages.masks.field_vectors must be true or false")
         self._validate_hidden_fields()
+        self._validate_min_field_width()
 
         self._validate_label_extent()
 
@@ -881,6 +888,16 @@ class DatasetConfig:
         if share != DEFAULT_HIDDEN_FIELD_SHARE and not masks.drop_hidden_fields:
             raise ConfigError(
                 "stages.masks.hidden_field_share needs stages.masks.drop_hidden_fields: true"
+            )
+
+    def _validate_min_field_width(self) -> None:
+        width = self.stages.masks.min_field_width
+        if width is None:
+            return
+        valid = isinstance(width, int | float) and not isinstance(width, bool)
+        if not valid or not 0 < width < float("inf"):
+            raise ConfigError(
+                f"stages.masks.min_field_width must be a width in metres above 0 (got {width!r})"
             )
 
     def _validate_label_extent(self) -> None:
@@ -938,6 +955,8 @@ class DatasetConfig:
         if not self.stages.masks.drop_hidden_fields:
             del data["stages"]["masks"]["drop_hidden_fields"]
             del data["stages"]["masks"]["hidden_field_share"]
+        if self.stages.masks.min_field_width is None:
+            del data["stages"]["masks"]["min_field_width"]
         if self.stages.splits.split_type is None:
             del data["stages"]["splits"]
         elif self.stages.splits.split_type == "predefined":  # the source sets the split

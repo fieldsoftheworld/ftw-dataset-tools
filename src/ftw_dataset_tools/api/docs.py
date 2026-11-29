@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 import duckdb
 
-from ftw_dataset_tools.api import field_ids, hidden_fields
+from ftw_dataset_tools.api import field_ids, field_width, hidden_fields
 from ftw_dataset_tools.api.geo import ensure_spatial_loaded, sql_path
 from ftw_dataset_tools.api.imagery.catalog_ops import chip_item_files, iter_chip_dirs
 from ftw_dataset_tools.api.logging_config import get_logger
@@ -515,18 +515,22 @@ def _all_fields_file(collection: dict, output_dir: Path, fields: Path) -> Path |
     return path
 
 
-def _class_filtered(collection: dict, hidden: dict | None, all_fields_total: int | None) -> bool:
+def _class_filtered(
+    collection: dict, drops: tuple[dict | None, ...], all_fields_total: int | None
+) -> bool:
     """Whether the masks' fields passed a class filter.
 
-    A ``fields_filtered`` asset comes from the class filter, from dropping hidden fields,
-    or both. The drop records how many fields it started from: all of the source's
-    fields means no class filter ran before it.
+    A ``fields_filtered`` asset comes from the class filter, from dropping narrow or
+    hidden fields, or several of them. ``drops`` are the drops' records in the order
+    they ran; the first one records how many fields it started from: all of the
+    source's fields means no class filter ran before it.
     """
     if "fields_filtered" not in (collection.get("assets") or {}):
         return False
-    if hidden is None or all_fields_total is None:
-        return hidden is None or hidden.get("rows_in") is None
-    return hidden.get("rows_in") != all_fields_total
+    first = next((drop for drop in drops if drop is not None), None)
+    if first is None or all_fields_total is None:
+        return first is None or first.get("rows_in") is None
+    return first.get("rows_in") != all_fields_total
 
 
 def collect_stats(
@@ -543,6 +547,7 @@ def collect_stats(
     all_fields = _all_fields_file(collection, output_dir, fields)
     top_crops, crop_basis = _top_crops(chips, fields)
     hidden = hidden_fields.recorded(fields) if fields.exists() else None
+    narrow = field_width.recorded(fields) if fields.exists() else None
 
     con = _connect()
     try:
@@ -567,7 +572,7 @@ def collect_stats(
         "fields_file": fields.name,
         "all_fields_total": all_fields_total,
         "all_fields_file": all_fields.name if all_fields else None,
-        "class_filtered": _class_filtered(collection, hidden, all_fields_total),
+        "class_filtered": _class_filtered(collection, (narrow, hidden), all_fields_total),
         "top_crops": top_crops,
         "crop_basis": crop_basis,
         "imagery": imagery,
@@ -576,6 +581,7 @@ def collect_stats(
         "field_columns": field_columns,
         "field_ids_unique": ids_unique,
         "hidden_fields": hidden,
+        "narrow_fields": narrow,
         "item_properties": item_properties,
         "split_type": _split_type(collection, config_dict or {}),
         "chip_files": chip_files,
@@ -745,10 +751,10 @@ def _field_count(stats: dict) -> str | None:
         return f"{_polygons(total)} from the source (`{all_file}`)" if total and all_file else None
     if not used_file:
         return _polygons(used)
-    if int((stats.get("hidden_fields") or {}).get("dropped", 0)):
-        return _field_count_without_hidden(stats)
+    if _dropped(stats, "narrow_fields") or _dropped(stats, "hidden_fields"):
+        return _field_count_with_drops(stats)
     if total is not None and all_file:
-        if not stats.get("class_filtered"):  # hidden fields were looked for, none dropped
+        if not stats.get("class_filtered"):  # fields were looked for to drop, none dropped
             return (
                 f"{_polygons(total)} from the source (`{all_file}`), all of them in "
                 f"`{used_file}` and used for the masks"
@@ -767,19 +773,29 @@ def _field_count(stats: dict) -> str | None:
     return f"{_polygons(used)} (`{used_file}`), all of them used for the masks"
 
 
-def _field_count_without_hidden(stats: dict) -> str:
-    """The field count of a build that dropped hidden fields, class filter and drop apart."""
+def _dropped(stats: dict, key: str) -> int:
+    """How many fields a drop (``narrow_fields`` or ``hidden_fields``) left out."""
+    return int((stats.get(key) or {}).get("dropped", 0))
+
+
+def _field_count_with_drops(stats: dict) -> str:
+    """The field count of a build that dropped narrow or hidden fields, each step apart."""
     used, used_file = stats["fields_total"], stats["fields_file"]
     total, all_file = stats.get("all_fields_total"), stats.get("all_fields_file")
-    hidden = stats["hidden_fields"]
-    dropped, passed = int(hidden.get("dropped", 0)), hidden.get("rows_in")
+    first = stats.get("narrow_fields") or stats.get("hidden_fields") or {}
+    passed = first.get("rows_in")
     steps = []
     if total is not None and all_file:
         steps.append(f"{_polygons(total)} from the source (`{all_file}`)")
     if stats.get("class_filtered") and passed is not None:
         steps.append(f"{passed:,} of which {'passes' if passed == 1 else 'pass'} the class filter")
-    lie = "it lies" if dropped == 1 else "they lie"
-    steps.append(f"{dropped:,} left out because {lie} under other fields")
+    if narrow := _dropped(stats, "narrow_fields"):
+        width = float(stats["narrow_fields"].get("min_width", 0))
+        is_ = "it is" if narrow == 1 else "they are"
+        steps.append(f"{narrow:,} left out because {is_} narrower than {width:g} m")
+    if hidden := _dropped(stats, "hidden_fields"):
+        lie = "it lies" if hidden == 1 else "they lie"
+        steps.append(f"{hidden:,} left out because {lie} under other fields")
     verb = "makes" if used == 1 else "make"
     return f"{', '.join(steps)}, leaving {used:,} (`{used_file}`) that {verb} the masks"
 
@@ -911,6 +927,7 @@ def _mask_notes(stats: dict, *, grid: bool = True) -> list[str]:
         _decode_note(stats, facts),
         *_chip_file_notes(stats),
         _narrow_field_note(stats, facts),
+        _min_width_note(stats),
         _hidden_fields_note(stats),
     ]
     return [note for note in notes if note]
@@ -942,6 +959,21 @@ def _narrow_field_note(stats: dict, facts: dict) -> str | None:
     if "instance_labels" in chip_files:
         text += ", but not in `<chip>_instance_labels.json`"
     return text + "."
+
+
+def _min_width_note(stats: dict) -> str | None:
+    """How many fields were dropped because they are narrower than min_field_width."""
+    count = _dropped(stats, "narrow_fields")
+    if not count:  # the option was on but found nothing to drop
+        return None
+    width = float(stats["narrow_fields"].get("min_width", 0))
+    fields, them = ("field", "it") if count == 1 else ("fields", "them")
+    was = "was" if count == 1 else "were"
+    return (
+        f"{count:,} {fields} narrower than {width:g} m (twice the area over the perimeter) "
+        f"{was} left out of the masks, boundary lines, per-chip outlines and chip statistics. "
+        f"The full fields table (`fields`) still has {them}."
+    )
 
 
 def _hidden_fields_note(stats: dict) -> str | None:

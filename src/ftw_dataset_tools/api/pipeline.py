@@ -37,6 +37,7 @@ from ftw_dataset_tools.api import (
     field_geometry,
     field_ids,
     field_stats,
+    field_width,
     hidden_fields,
     label_extent,
     land_cover,
@@ -188,6 +189,7 @@ class PipelineContext:
     source_crs: str | None = None
     dedup_result: field_ids.DedupResult | None = None
     repair_result: field_geometry.RepairResult | None = None
+    narrow_result: field_width.NarrowFieldsResult | None = None
     hidden_result: hidden_fields.HiddenFieldsResult | None = None
     chips_result: field_stats.FieldStatsResult | None = None
     crop_stats_result: crop_stats.CropStatsResult | None = None
@@ -216,7 +218,7 @@ class PipelineContext:
         name = self.field_dataset
         self.output_fields_path = self.output_dir / f"{name}_fields.parquet"
         # Field polygons consumed by chips/splits/boundaries/masks. When a class
-        # filter is configured or hidden fields are dropped, these stages read the
+        # filter is configured or hidden or narrow fields are dropped, these stages read the
         # filtered file; otherwise the full reprojected fields file. STAC always
         # references output_fields_path.
         if self.filters_fields:
@@ -240,8 +242,13 @@ class PipelineContext:
 
 
 def filters_fields(config: DatasetConfig) -> bool:
-    """Whether the recipe filters the fields: a class filter, or dropping hidden fields."""
-    return config.class_filter is not None or config.stages.masks.drop_hidden_fields
+    """Whether the recipe filters the fields: a class filter, or dropping hidden or narrow ones."""
+    masks_cfg = config.stages.masks
+    return (
+        config.class_filter is not None
+        or masks_cfg.drop_hidden_fields
+        or masks_cfg.min_field_width is not None
+    )
 
 
 def _input_name_stem(config: DatasetConfig) -> str:
@@ -558,25 +565,32 @@ def _hidden_fields_setting(ctx: PipelineContext) -> dict | None:
 
 
 def _require_hidden_fields_match(ctx: PipelineContext, *, stage: str) -> None:
-    """Ensure the filtered fields were written with this run's hidden-field setting.
+    """Ensure the filtered fields were written with this run's hidden- and narrow-field settings.
 
-    The filter stage drops the hidden fields; a run starting later (``--from masks``)
-    after the setting, its share or the masks' crop column changed would otherwise
-    burn fields dropped under the old setting, or keep ones the new one drops.
+    The filter stage drops the hidden and narrow fields; a run starting later (``--from
+    masks``) after a setting changed would otherwise burn fields dropped under the old
+    setting, or keep ones the new one drops.
     """
     path = ctx.field_polygons_path
     if not ctx.filters_fields or not path.exists():
         return
     record = hidden_fields.recorded(path)
     written = None if record is None else {k: record.get(k) for k in ("share", "crop_column")}
-    if written == _hidden_fields_setting(ctx):
-        return
-    how = "without dropping hidden fields" if written is None else f"with {written}"
-    raise StageInputError(
-        f"Stage '{stage}': {path.name} was written {how}, which doesn't match "
-        "stages.masks.drop_hidden_fields, hidden_field_share and crop_column. "
-        "Rerun from the 'filter' stage."
-    )
+    if written != _hidden_fields_setting(ctx):
+        how = "without dropping hidden fields" if written is None else f"with {written}"
+        raise StageInputError(
+            f"Stage '{stage}': {path.name} was written {how}, which doesn't match "
+            "stages.masks.drop_hidden_fields, hidden_field_share and crop_column. "
+            "Rerun from the 'filter' stage."
+        )
+    narrow = field_width.recorded(path)
+    width = None if narrow is None else narrow.get("min_width")
+    if width != ctx.config.stages.masks.min_field_width:
+        how = "without dropping narrow fields" if width is None else f"with min_field_width {width}"
+        raise StageInputError(
+            f"Stage '{stage}': {path.name} was written {how}, which doesn't match "
+            "stages.masks.min_field_width. Rerun from the 'filter' stage."
+        )
 
 
 # ---- stage implementations ----------------------------------------------
@@ -697,21 +711,33 @@ def _write_default_crs(src: Path | str, dst: Path) -> None:
 
 
 def stage_filter(ctx: PipelineContext) -> None:
-    """Apply the class filter and drop hidden fields, writing the polygons later stages read.
+    """Apply the class filter and drop narrow and hidden fields for the later stages.
 
-    No-op when neither is configured. The full source stays in output_fields_path;
-    field_polygons_path gets the include-classes, without the fields the instance mask
-    cannot show when stages.masks.drop_hidden_fields is on.
+    No-op when none is configured. The full source stays in output_fields_path;
+    field_polygons_path gets the include-classes, without the fields narrower than
+    stages.masks.min_field_width and, when stages.masks.drop_hidden_fields is on, the
+    fields the instance mask cannot show. Narrow fields go first, so a strip that is
+    dropped anyway never counts as covering a field.
     """
     if not ctx.filters_fields:
         return
     _require(ctx.output_fields_path, stage="filter", produced_by="reproject")
-    if ctx.config.class_filter is not None:
+    written = ctx.config.class_filter is not None
+    if written:
         _apply_class_filter(ctx, ctx.config.class_filter)
     masks_cfg = ctx.config.stages.masks
+    if masks_cfg.min_field_width is not None:
+        source = ctx.field_polygons_path if written else ctx.output_fields_path
+        logger.info(f"Dropping the fields narrower than {masks_cfg.min_field_width:g} m...")
+        try:
+            ctx.narrow_result = field_width.drop_narrow_fields(
+                source, ctx.field_polygons_path, min_width=masks_cfg.min_field_width
+            )
+        except field_width.FieldWidthError as err:
+            raise StageInputError(str(err)) from err
+        written = True
     if masks_cfg.drop_hidden_fields:
-        filtered = ctx.config.class_filter is not None
-        source = ctx.field_polygons_path if filtered else ctx.output_fields_path
+        source = ctx.field_polygons_path if written else ctx.output_fields_path
         logger.info("Dropping the fields the instance mask cannot show...")
         try:
             ctx.hidden_result = hidden_fields.drop_hidden_fields(

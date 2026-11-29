@@ -141,6 +141,12 @@ stages:
     # Partial overlaps stay. The masks then read <name>_fields_filtered.parquet.
     drop_hidden_fields: false
     # hidden_field_share: 0.95
+    # Drop the fields narrower than this many metres (twice the area over the
+    # perimeter), e.g. strips a source cuts off its parcels as records of their own.
+    # They get no pixels in the masks but double the boundary line beside them.
+    # Applied after the class filter and before drop_hidden_fields; the full fields
+    # file keeps them. Unset by default.
+    # min_field_width: 3.1
 
   stac:
     # Compute file:checksum (multihash sha256) for every asset. Optional and slow

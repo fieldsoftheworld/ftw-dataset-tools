@@ -1032,6 +1032,137 @@ class TestDropHiddenFields:
         assert shown == {"2", "4"}
 
 
+class TestMinFieldWidth:
+    """stages.masks.min_field_width: fields narrower than it leave the masks."""
+
+    # A field 94.6% under the next one; with the 1.1 m strip burned after both, 95.1%.
+    FIELD = box(18.007, 40.002, 18.009, 40.004)
+    OVER = box(18.007, 40.002, 18.009, 40.003892)
+    STRIP = box(18.007, 40.003892, 18.009, 40.003902)
+    WIDE = box(18.002, 40.002, 18.006, 40.006)
+
+    def _ctx(self, tmp_path: Path, name: str, **masks: object) -> pipeline.PipelineContext:
+        fields = tmp_path / f"src_{name}.parquet"
+        gpd.GeoDataFrame(
+            {"id": [1, 2, 3, 4], "crop": ["wheat", "wheat", "wheat", "rye"]},
+            geometry=[self.FIELD, self.OVER, self.STRIP, self.WIDE],
+            crs="EPSG:4326",
+        ).to_parquet(fields)
+        mask_cfg = {"mask_types": ["instance", "semantic_3_class"], "resolution": 2.5}
+        config = _config(
+            fields,
+            tmp_path / name,
+            name="ds",
+            year=2024,
+            stages={"masks": {**mask_cfg, "workers": 1, **masks}},
+        )
+        ctx = pipeline.build_context(config)
+        ctx.output_dir.mkdir(parents=True)
+        ctx.chips_base_dir.mkdir()
+        gpd.GeoDataFrame(
+            {"id": ["cell_001"], "field_coverage_pct": [20.0]},
+            geometry=[box(18.0, 40.0, 18.01, 40.01)],
+            crs="EPSG:4326",
+        ).to_parquet(ctx.chips_path)
+        return ctx
+
+    def test_off_changes_nothing(self, tmp_path: Path) -> None:
+        ctx = self._ctx(tmp_path, "off")
+        assert ctx.field_polygons_path == ctx.output_fields_path
+        assert "min_field_width" not in ctx.config.config_dict()["stages"]["masks"]
+
+    def test_filter_stage_drops_narrow_fields(self, tmp_path: Path) -> None:
+        ctx = self._ctx(tmp_path, "on", min_field_width=1.5)
+        assert ctx.field_polygons_path.name == "ds_fields_filtered.parquet"
+        assert "filter" in pipeline.resolve_stages(config=ctx.config)
+
+        pipeline.run_pipeline(ctx, ["reproject", "filter"])
+
+        assert (ctx.narrow_result.rows_in, ctx.narrow_result.dropped) == (4, 1)
+        assert gpd.read_parquet(ctx.field_polygons_path)["id"].tolist() == [1, 2, 4]
+        assert gpd.read_parquet(ctx.output_fields_path)["id"].tolist() == [1, 2, 3, 4]
+
+    def test_narrow_fields_go_before_hidden_ones(self, tmp_path: Path) -> None:
+        """A strip dropped for its width doesn't count as covering the field under it."""
+        hidden_only = self._ctx(tmp_path, "hidden", drop_hidden_fields=True)
+        pipeline.run_pipeline(hidden_only, ["reproject", "filter"])
+        assert gpd.read_parquet(hidden_only.field_polygons_path)["id"].tolist() == [2, 3, 4]
+
+        both = self._ctx(tmp_path, "both", drop_hidden_fields=True, min_field_width=1.5)
+        pipeline.run_pipeline(both, ["reproject", "filter"])
+        assert gpd.read_parquet(both.field_polygons_path)["id"].tolist() == [1, 2, 4]
+        assert (both.narrow_result.dropped, both.hidden_result.dropped) == (1, 0)
+        assert both.hidden_result.rows_in == 3
+
+    def test_after_the_class_filter(self, tmp_path: Path) -> None:
+        ctx = self._ctx(tmp_path, "cf", min_field_width=1.5)
+        ctx.config.class_filter = ClassFilter("crop", ["wheat"], ["rye"])
+        pipeline.run_pipeline(ctx, ["reproject", "filter"])
+        assert ctx.narrow_result.rows_in == 3
+        assert gpd.read_parquet(ctx.field_polygons_path)["id"].tolist() == [1, 2]
+
+    def test_later_stages_refuse_fields_filtered_with_another_width(self, tmp_path: Path) -> None:
+        ctx = self._ctx(tmp_path, "stale", min_field_width=1.5)
+        pipeline.run_pipeline(ctx, ["reproject", "filter", "boundaries"])
+
+        ctx.config.stages.masks.min_field_width = 2.0
+        with pytest.raises(StageInputError, match=r"with min_field_width 1\.5"):
+            pipeline.stage_boundaries(ctx)
+        ctx.config.stages.masks.min_field_width = None
+        ctx.config.class_filter = ClassFilter("crop", ["wheat", "rye"], [])
+        with pytest.raises(StageInputError, match="Rerun from the 'filter' stage"):
+            pipeline.stage_masks(ctx)
+        pipeline.run_pipeline(ctx, ["filter"])
+        ctx.config.stages.masks.min_field_width = 1.5
+        with pytest.raises(StageInputError, match="without dropping narrow fields"):
+            pipeline.stage_chips(ctx)
+
+    def test_projected_fields_not_in_metres_are_a_stage_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ftw_dataset_tools.api import field_width
+
+        def refuse(*_args: object, **_kwargs: object) -> None:
+            raise field_width.FieldWidthError("Cannot measure field widths")
+
+        monkeypatch.setattr(field_width, "drop_narrow_fields", refuse)
+        ctx = self._ctx(tmp_path, "err", min_field_width=1.5)
+        with pytest.raises(StageInputError, match="Cannot measure field widths"):
+            pipeline.run_pipeline(ctx, ["reproject", "filter"])
+
+    def test_skip_existing_rebuilds_masks_when_the_width_changes(self, tmp_path: Path) -> None:
+        import rasterio
+
+        from ftw_dataset_tools.api import masks as masks_module
+
+        off = self._ctx(tmp_path, "run", skip_existing=True)
+        pipeline.run_pipeline(off, ["reproject", "boundaries", "masks"])
+
+        config = off.config
+        config.stages.masks.min_field_width = 1.5
+        on = pipeline.build_context(config)
+        pipeline.run_pipeline(on, ["filter", "boundaries", "masks"])
+        assert on.masks_results["instance"].masks_existing == 0
+        chip = next(on.chips_base_dir.rglob("*_instance.tif"))
+        with rasterio.open(chip) as src:
+            assert src.tags()[masks_module.NARROW_FIELDS_TAG] == "1.5"
+            assert masks_module.HIDDEN_FIELDS_TAG not in src.tags()
+        outlines = next(chip.parent.glob("*_fields.parquet"))
+        assert sorted(gpd.read_parquet(outlines)["id"]) == [1, 2, 4]
+
+        # Rerun unchanged: every mask is kept.
+        pipeline.run_pipeline(on, ["masks"])
+        assert on.masks_results["instance"].masks_existing == 1
+
+        # Turned off again: the masks burned without the strip are rebuilt.
+        config.stages.masks.min_field_width = None
+        off_again = pipeline.build_context(config)
+        pipeline.run_pipeline(off_again, ["boundaries", "masks"])
+        assert off_again.masks_results["instance"].masks_existing == 0
+        with rasterio.open(chip) as src:
+            assert masks_module.NARROW_FIELDS_TAG not in src.tags()
+
+
 class TestMasksStage:
     """stage_masks wiring: one pass over the chips, one result per requested type."""
 
