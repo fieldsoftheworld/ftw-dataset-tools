@@ -1577,7 +1577,10 @@ class TestCropShares:
         ]
         crops = docs._readme_crops(stats)
         assert "| Winter wheat | 3301010101 | 40.0% |" in crops
-        assert "Each share is of that whole area; together these classes cover 60.0% of it" in crops
+        assert (
+            "These classes cover most of the area of the fields that make the masks. Each share "
+            "is of that whole area; together these classes cover 60.0% of it"
+        ) in crops
 
     def test_chip_shares_are_of_all_chips(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1597,7 +1600,10 @@ class TestCropShares:
 
         assert stats["crop_basis"] == "chips"
         assert stats["top_crops"] == [(3301010101, "Winter wheat", pytest.approx(0.5))]
-        assert "together these classes are dominant in 50.0% of them" in docs._readme_crops(stats)
+        assert (
+            "These classes are dominant in the most chips. Each share is of all chips; "
+            "together these classes are dominant in 50.0% of them"
+        ) in docs._readme_crops(stats)
 
 
 class TestFieldCounts:
