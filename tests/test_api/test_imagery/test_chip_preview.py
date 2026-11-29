@@ -14,6 +14,7 @@ from PIL import Image
 from rasterio.transform import from_bounds
 
 from ftw_dataset_tools.api.imagery.chip_preview import (
+    PREVIEW_QUARTER_TOLERANCE_PCT,
     PREVIEW_SLOT_FIELD,
     best_slot_preview,
     quarter_nodata,
@@ -125,6 +126,27 @@ class TestBestSlotPreview:
         )
         assert best_slot_preview(chip_dir, CHIP, _props(chip_dir)) == "q1"
 
+    @pytest.mark.parametrize(
+        ("q3", "expected"), [(5.0, "q3"), (9.99, "q3"), (10.0, "q2"), (15.0, "q2")]
+    )
+    def test_q3_gives_way_only_when_tolerance_points_worse(
+        self, tmp_path: Path, q3: float, expected: str
+    ) -> None:
+        assert PREVIEW_QUARTER_TOLERANCE_PCT == 10
+        chip_dir = mosaic_chip(tmp_path, {"q1": 1.0, "q2": 0.0, "q3": q3, "q4": 0.5})
+        assert best_slot_preview(chip_dir, CHIP, _props(chip_dir)) == expected
+
+    def test_without_q3_the_clearest_quarter_wins(self, tmp_path: Path) -> None:
+        chip_dir = mosaic_chip(
+            tmp_path, {"q1": 3.0, "q2": 2.5, "q3": 0.0, "q4": 3.0}, slots=("q1", "q2", "q4")
+        )
+        assert best_slot_preview(chip_dir, CHIP, _props(chip_dir)) == "q2"
+
+    def test_a_scene_beats_a_clear_q3(self, tmp_path: Path) -> None:
+        chip_dir = mosaic_chip(tmp_path, {"q1": 0.0, "q3": 0.0})
+        Image.new("RGB", (_SIZE, _SIZE)).save(chip_dir / f"{CHIP}_harvest_image_s2.webp", "WEBP")
+        assert best_slot_preview(chip_dir, CHIP, _props(chip_dir)) == "harvest"
+
     def test_unrecorded_nodata_is_measured_from_the_image(self, tmp_path: Path) -> None:
         chip_dir = mosaic_chip(tmp_path, {"q1": None, "q2": 60.0, "q3": 100.0, "q4": 80.0})
         _write_tif(chip_dir / f"{CHIP}_q1_image_s2.tif", np.ones((_SIZE, _SIZE), dtype="uint16"))
@@ -158,6 +180,14 @@ class TestTakesPreview:
         chip_dir = mosaic_chip(tmp_path, {"q1": 10.0, "q2": 90.0, "q3": 90.0, "q4": 95.0})
         item = pystac.Item.from_file(str(chip_dir / f"{CHIP}.json"))
         assert takes_preview(item, chip_dir, slot) is expected
+
+    @pytest.mark.parametrize(("q3", "expected"), [(5.0, False), (15.0, True)])
+    def test_a_clearer_quarter_replaces_q3_only_beyond_the_tolerance(
+        self, tmp_path: Path, q3: float, expected: bool
+    ) -> None:
+        chip_dir = mosaic_chip(tmp_path, {"q1": 0.0, "q2": 50.0, "q3": q3, "q4": 50.0})
+        item = pystac.Item.from_file(str(chip_dir / f"{CHIP}.json"))
+        assert takes_preview(item, chip_dir, "q1") is expected
 
     def test_q3_does_not_retake_from_a_better_quarter(self, tmp_path: Path) -> None:
         chip_dir = mosaic_chip(

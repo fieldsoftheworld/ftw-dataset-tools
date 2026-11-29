@@ -2,8 +2,8 @@
 
 A resumed imagery run skips the chips it has already downloaded or previewed, so a
 mask rebuilt since (at a new resolution, say) would otherwise keep showing the old
-overlay, and a mosaic chip previewed before the preview followed the quarter with the
-least nodata keeps showing Q3. This redraws those overlays from the slot previews on
+overlay, and a mosaic chip previewed from Q3 before the preview moved off a much
+emptier Q3 keeps showing it. This redraws those overlays from the slot previews on
 disk; nothing is downloaded. Shared by the download and preview workflows and
 ``ftwd redraw-previews``.
 

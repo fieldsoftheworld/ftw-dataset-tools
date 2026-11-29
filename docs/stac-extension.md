@@ -127,9 +127,11 @@ its own; re-selecting one mode never touches the other.
 
 The parent's `start_datetime`/`end_datetime` span every selected image of both modes. The
 chip preview (`thumbnail`) comes from a scene (planting, else harvest) when one has a
-preview, else from the quarter with the least nodata (`ftw:q1_nodata_pct` to
-`ftw:q4_nodata_pct`, measured from the quarter's image when the chip has none), ties going
-to Q3, then Q2, Q4 and Q1; the slot that drew it is recorded as `ftw:preview_slot`.
+preview, else from Q3, unless Q3's nodata is at least 10 percentage points above the
+clearest quarter's (`ftw:q1_nodata_pct` to `ftw:q4_nodata_pct`, measured from the quarter's
+image when the chip has none). Then it comes from the clearest quarter, ties going to Q2,
+Q4, then Q1, and from the clearest quarter as well when the chip has no Q3 preview. The
+slot that drew it is recorded as `ftw:preview_slot`.
 Catalogs built when mosaic chips were always previewed from Q3 are brought up to date in
 place by `ftwd redraw-previews <catalog_dir>`, which redraws only the chips whose quarter
 changes (and overlays older than their mask) from the slot previews on disk.

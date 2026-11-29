@@ -731,7 +731,8 @@ at any zoom. `--thumbnail` renders `--style` over the tiles at `--tiles-url` wit
 ### redraw-previews
 
 Redraw a built dataset's stale chip overlays from the slot previews already on disk:
-mosaic chips previewed from another quarter than the one with the least nodata, and
+mosaic chips whose preview isn't drawn from the quarter chosen for it (Q3, unless its
+nodata is at least 10 percentage points above the clearest quarter's), and
 overlays older than their mask. Nothing is downloaded, and only those chips and their
 items are rewritten.
 

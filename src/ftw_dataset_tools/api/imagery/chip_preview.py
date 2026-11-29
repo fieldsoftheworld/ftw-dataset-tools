@@ -3,9 +3,10 @@
 When a slot draws the preview, the slot is recorded on the thumbnail asset
 (``ftw:preview_slot``) and read back from there, so no path has to guess the
 preview's source from the files on disk. A scene preview (planting, else harvest)
-wins over a mosaic's; of the quarters, the one with the least nodata draws it, so a
-chip whose Q3 mosaic is mostly empty is not previewed black. Ties go to Q3, then
-``QUARTER_PREVIEW_ORDER``.
+wins over a mosaic's. Of the quarters, Q3 draws it unless its nodata is at least
+``PREVIEW_QUARTER_TOLERANCE_PCT`` points above the clearest quarter's, so a chip whose
+Q3 mosaic is mostly empty is not previewed black. Then the clearest quarter draws it,
+ties going to ``QUARTER_PREVIEW_ORDER``.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from ftw_dataset_tools.api.assets import add_file_info
 from ftw_dataset_tools.api.imagery.nodata_analysis import image_nodata_pct
 from ftw_dataset_tools.api.imagery.slots import (
     MOSAIC_SLOTS,
+    QUARTER_PREVIEW_ORDER,
     THUMBNAIL_SLOTS,
     image_filename,
     quarter_nodata_property,
@@ -38,6 +40,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 __all__ = [
+    "PREVIEW_QUARTER_TOLERANCE_PCT",
     "PREVIEW_SLOT_FIELD",
     "best_slot_preview",
     "existing_preview",
@@ -48,6 +51,11 @@ __all__ = [
     "set_thumbnail",
     "takes_preview",
 ]
+
+#: Percentage points of nodata by which Q3 must be worse than the clearest quarter
+#: before the chip preview moves off it. Strict "least nodata" would move a third of
+#: some datasets' previews for differences under one point.
+PREVIEW_QUARTER_TOLERANCE_PCT = 10
 
 #: Thumbnail asset field naming the slot the chip preview was drawn from.
 PREVIEW_SLOT_FIELD = "ftw:preview_slot"
@@ -80,12 +88,20 @@ def quarter_nodata(
 def _slot_rank(
     slot: str, properties: Mapping | None, chip_dir: Path, chip_id: str
 ) -> tuple[float, int]:
-    """Sort key, best first: a scene, then the quarters by nodata (unknown last), then order."""
+    """Sort key, best first: a scene, then the quarters by nodata (unknown last), then order.
+
+    Q3 counts ``PREVIEW_QUARTER_TOLERANCE_PCT`` points clearer than it is, and loses an
+    exact tie at that margin, so it gives way only when at least that much worse.
+    """
     order = THUMBNAIL_SLOTS.index(slot)
     if slot not in MOSAIC_SLOTS:
-        return (-1.0, order)
+        return (-math.inf, order)
     nodata = quarter_nodata(properties, chip_dir, chip_id, slot)
-    return (math.inf if nodata is None else nodata, order)
+    if nodata is None:
+        return (math.inf, order)
+    if slot == QUARTER_PREVIEW_ORDER[0]:
+        return (nodata - PREVIEW_QUARTER_TOLERANCE_PCT, len(THUMBNAIL_SLOTS))
+    return (nodata, order)
 
 
 def best_slot_preview(
@@ -93,7 +109,8 @@ def best_slot_preview(
 ) -> str | None:
     """The best of ``THUMBNAIL_SLOTS`` with its own preview image on disk.
 
-    A scene first; else the quarter with the least nodata, read from the chip item's
+    A scene first; else Q3 unless the clearest quarter beats it by
+    ``PREVIEW_QUARTER_TOLERANCE_PCT`` points or more (see :func:`_slot_rank`), nodata read from the chip item's
     ``properties`` or measured (see :func:`quarter_nodata`). Without ``properties``
     the quarters rank in ``QUARTER_PREVIEW_ORDER``, with nothing measured.
     """

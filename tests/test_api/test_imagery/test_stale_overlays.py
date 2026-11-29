@@ -825,3 +825,15 @@ class TestQuarterPreviewMoves:
 
         assert redraw_catalog_previews(tmp_path, workers=1).redrawn == 1
         assert _thumbnail(chip_dir, CHIP_M).extra_fields[PREVIEW_SLOT_FIELD] == "q1"
+
+    def test_only_chips_beyond_the_tolerance_move(self, tmp_path: Path) -> None:
+        stays = mosaic_chip(tmp_path, {"q1": 0.0, "q2": 3.0, "q3": 5.0, "q4": 3.0})
+        moves = mosaic_chip(
+            tmp_path, {"q1": 0.0, "q2": 3.0, "q3": 15.0, "q4": 3.0}, chip_id="chip_far"
+        )
+        assert not quarter_preview_moves(stays / f"{CHIP_M}.json")
+        assert quarter_preview_moves(moves / "chip_far.json")
+
+        assert redraw_catalog_previews(tmp_path, workers=1).redrawn == 1
+        assert _thumbnail(stays, CHIP_M).extra_fields[PREVIEW_SLOT_FIELD] == "q3"
+        assert _thumbnail(moves, "chip_far").extra_fields[PREVIEW_SLOT_FIELD] == "q1"

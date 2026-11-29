@@ -39,7 +39,7 @@ MOSAIC_SOURCE = "sentinel-2-mosaic"
 QUARTER_PREVIEW_ORDER = ("q3", "q2", "q4", "q1")
 
 #: Slots the chip preview can be drawn from: a scene first (planting, else harvest),
-#: else the quarter with the least nodata (see ``chip_preview.best_slot_preview``).
+#: else Q3 unless another quarter is much clearer (see ``chip_preview.best_slot_preview``).
 THUMBNAIL_SLOTS = (*SCENE_SLOTS, *QUARTER_PREVIEW_ORDER)
 
 

@@ -22,7 +22,8 @@ def redraw_previews(catalog_dir: str, workers: int) -> None:
     """Redraw the chip overlays that are stale, from the slot previews on disk.
 
     A chip overlay is stale when its mask is newer than it, or when a mosaic chip's
-    preview is drawn from another quarter than the one with the least nodata.
+    preview is drawn from another quarter than the one chosen for it: Q3, unless its
+    nodata is at least 10 points above the clearest quarter's.
     Nothing is downloaded and other chips are left alone; the chip items of the
     redrawn chips get the new thumbnail (size, checksum and ftw:preview_slot).
 
