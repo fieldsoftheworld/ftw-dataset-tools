@@ -1713,6 +1713,142 @@ class TestFieldCounts:
             "(`ds_fields_filtered.parquet`) that makes the masks"
         ) in (tmp_path / "AGENTS.md").read_text()
 
+    def _with_narrow(
+        self,
+        tmp_path: Path,
+        *,
+        class_filter: bool,
+        hidden: bool,
+        strips: int = 1,
+        min_width: float = 1.5,
+    ) -> tuple[Path, Path, Path]:
+        """The full fields: a wheat field, its duplicate, wheat strips and pasture."""
+        import geopandas as gpd
+        from shapely.geometry import box
+
+        from ftw_dataset_tools.api import field_width, hidden_fields
+
+        coll_path, chips, fields = _collection_dir(tmp_path)
+        strip = [box(1 + k / 10, 0, 1 + k / 10 + 0.00001, 1) for k in range(strips)]  # ~1.1 m
+        shapes = [box(0, 0, 1, 1), box(0, 0, 1, 1), *strip, box(2, 0, 3, 1)]
+        gpd.GeoDataFrame(
+            {
+                "id": list(range(1, len(shapes) + 1)),
+                "hcat:code": [3301010101] * (len(shapes) - 1) + [3302000000],
+            },
+            geometry=shapes,
+            crs="EPSG:4326",
+        ).to_parquet(fields)
+        filtered = tmp_path / "ds_fields_filtered.parquet"
+        source = fields
+        if class_filter:  # the class filter keeps the wheat
+            gpd.read_parquet(fields).iloc[:-1].to_parquet(filtered)
+            source = filtered
+        field_width.drop_narrow_fields(source, filtered, min_width=min_width)
+        if hidden:
+            hidden_fields.drop_hidden_fields(filtered, filtered)
+        doc = json.loads(coll_path.read_text())
+        doc["assets"]["fields_filtered"] = {"href": "./ds_fields_filtered.parquet"}
+        coll_path.write_text(json.dumps(doc))
+        return coll_path, chips, filtered
+
+    def test_class_filter_narrow_and_hidden_fields_are_counted_apart(self, tmp_path: Path) -> None:
+        from ftw_dataset_tools.api.docs import write_docs
+
+        coll_path, chips, filtered = self._with_narrow(tmp_path, class_filter=True, hidden=True)
+        write_docs(tmp_path, coll_path, chips, filtered, [], {})
+
+        assert (
+            "4 field polygons from the source (`ds_fields.parquet`), 3 of which pass the "
+            "class filter, 1 left out because it is narrower than 1.5 m, 1 left out because "
+            "it lies under other fields, leaving 1 (`ds_fields_filtered.parquet`) that makes "
+            "the masks"
+        ) in (tmp_path / "AGENTS.md").read_text()
+
+    def test_dropped_narrow_fields_are_not_credited_to_a_class_filter(self, tmp_path: Path) -> None:
+        from ftw_dataset_tools.api.docs import write_docs
+
+        coll_path, chips, filtered = self._with_narrow(tmp_path, class_filter=False, hidden=True)
+        write_docs(tmp_path, coll_path, chips, filtered, [], {})
+
+        readme = (tmp_path / "README.md").read_text()
+        assert (
+            "4 field polygons from the source (`ds_fields.parquet`), 1 left out because it is "
+            "narrower than 1.5 m, 1 left out because it lies under other fields, leaving 2 "
+            "(`ds_fields_filtered.parquet`) that make the masks"
+        ) in readme
+        assert "class filter" not in readme
+
+    def test_dropped_narrow_fields_get_a_note(self, tmp_path: Path) -> None:
+        from ftw_dataset_tools.api.docs import write_docs
+
+        coll_path, chips, filtered = self._with_narrow(
+            tmp_path, class_filter=False, hidden=False, min_width=3.1
+        )
+        write_docs(tmp_path, coll_path, chips, filtered, [], {})
+
+        line = (
+            "1 field narrower than 3.1 m (twice the area over the perimeter) was left out of "
+            "the masks, boundary lines, per-chip outlines and chip statistics: strips that "
+            "narrow get almost no pixels in the masks but double the boundary lines beside "
+            "them. The full fields table (`fields`) still has it."
+        )
+        assert line in (tmp_path / "README.md").read_text()
+        assert line in (tmp_path / "AGENTS.md").read_text()
+        assert (
+            "leaving 3 (`ds_fields_filtered.parquet`) that make the masks"
+            in (tmp_path / "README.md").read_text()
+        )
+
+    def test_several_dropped_narrow_fields_are_plural(self, tmp_path: Path) -> None:
+        from ftw_dataset_tools.api.docs import write_docs
+
+        coll_path, chips, filtered = self._with_narrow(
+            tmp_path, class_filter=False, hidden=False, strips=2
+        )
+        write_docs(tmp_path, coll_path, chips, filtered, [], {})
+
+        agents = (tmp_path / "AGENTS.md").read_text()
+        assert (
+            "2 fields narrower than 1.5 m (twice the area over the perimeter) were left" in agents
+        )
+        assert "still has them." in agents
+        assert "2 left out because they are narrower than 1.5 m" in agents
+
+    def test_no_narrow_fields_dropped_says_nothing(self, tmp_path: Path) -> None:
+        from ftw_dataset_tools.api.docs import collect_stats, write_docs
+
+        coll_path, chips, filtered = self._with_narrow(
+            tmp_path, class_filter=False, hidden=False, strips=0
+        )
+        assert collect_stats(tmp_path, chips, filtered)["narrow_fields"]["dropped"] == 0
+        write_docs(tmp_path, coll_path, chips, filtered, [], {})
+
+        readme = (tmp_path / "README.md").read_text()
+        assert "left out" not in readme and "narrower than 1.5 m" not in readme
+        assert "class filter" not in readme
+        assert (
+            "3 field polygons from the source (`ds_fields.parquet`), all of them in "
+            "`ds_fields_filtered.parquet` and used for the masks"
+        ) in readme
+
+    def test_only_hidden_fields_dropped_after_a_narrow_drop_credits_no_class_filter(
+        self, tmp_path: Path
+    ) -> None:
+        from ftw_dataset_tools.api.docs import write_docs
+
+        coll_path, chips, filtered = self._with_narrow(
+            tmp_path, class_filter=False, hidden=True, strips=0
+        )
+        write_docs(tmp_path, coll_path, chips, filtered, [], {})
+
+        readme = (tmp_path / "README.md").read_text()
+        assert (
+            "3 field polygons from the source (`ds_fields.parquet`), 1 left out because it "
+            "lies under other fields, leaving 2"
+        ) in readme
+        assert "class filter" not in readme and "narrower than" not in readme
+
     def test_a_filtered_build_without_its_full_fields_file_says_it_was_filtered(
         self, tmp_path: Path
     ) -> None:

@@ -252,6 +252,9 @@ With `stages.masks.drop_hidden_fields`, the `fields_filtered` asset carries
 `ftw:hidden_fields_dropped` (integer): how many fields were left out of the masks,
 boundary lines, per-chip outlines and chip statistics because at least `hidden_field_share` of their area
 lay under fields the instance mask burns over them.
+With `stages.masks.min_field_width`, it also carries `ftw:narrow_fields_dropped`
+(integer): how many fields were left out of them because they are narrower than that
+many metres (twice the area over the perimeter).
 
 `license`, `providers`, `keywords`, `version` (from the
 [version extension](https://github.com/stac-extensions/version)) and `updated` are not
@@ -519,7 +522,7 @@ The output directory is a self-contained STAC collection. `collection.json` sits
 {name}/
 ├── collection.json                   # STAC collection root
 ├── {name}_fields.parquet             # Field boundaries in EPSG:4326
-├── {name}_fields_filtered.parquet    # Filtered fields (class filter, drop_hidden_fields)
+├── {name}_fields_filtered.parquet    # Filtered fields (class filter, min_field_width, drop_hidden_fields)
 ├── {name}_chips.parquet              # Chip definitions with field coverage stats
 ├── {name}_boundary_lines.parquet     # Boundary lines from vector data
 ├── items.parquet                     # Collection mirror (STAC items as Parquet; only if any chip has masks)

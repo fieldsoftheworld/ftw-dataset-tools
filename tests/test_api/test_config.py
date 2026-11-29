@@ -360,6 +360,27 @@ class TestFromDict:
         with pytest.raises(ConfigError, match=message):
             DatasetConfig.from_dict({"fields_file": "f.parquet", "stages": {"masks": masks_cfg}})
 
+    def test_min_field_width_is_off_by_default(self) -> None:
+        config = DatasetConfig.from_dict({"fields_file": "f.parquet"})
+
+        assert config.stages.masks.min_field_width is None
+        assert "min_field_width" not in config.config_dict()["stages"]["masks"]
+
+    def test_min_field_width_is_written(self) -> None:
+        masks_cfg = {"min_field_width": 1.5}
+        config = DatasetConfig.from_dict(
+            {"fields_file": "f.parquet", "stages": {"masks": masks_cfg}}
+        )
+
+        assert config.stages.masks.min_field_width == 1.5
+        assert config.config_dict()["stages"]["masks"]["min_field_width"] == 1.5
+
+    @pytest.mark.parametrize("width", [0, -1, "1.5", True, float("nan"), float("inf")])
+    def test_bad_min_field_width(self, width: object) -> None:
+        masks_cfg = {"min_field_width": width}
+        with pytest.raises(ConfigError, match="min_field_width must be a width in metres"):
+            DatasetConfig.from_dict({"fields_file": "f.parquet", "stages": {"masks": masks_cfg}})
+
     def test_masks_field_vectors_default_true(self) -> None:
         config = DatasetConfig.from_dict({"fields_file": "f.parquet"})
 

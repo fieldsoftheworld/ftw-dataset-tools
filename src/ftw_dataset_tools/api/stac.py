@@ -30,7 +30,13 @@ from pystac.extensions.version import VersionExtension
 from pystac.layout import TemplateLayoutStrategy
 from pystac.utils import datetime_to_str
 
-from ftw_dataset_tools.api import admin_names, field_embeddings, hidden_fields, land_cover
+from ftw_dataset_tools.api import (
+    admin_names,
+    field_embeddings,
+    field_width,
+    hidden_fields,
+    land_cover,
+)
 from ftw_dataset_tools.api.assets import (
     add_file_info,
     add_mask_classification,
@@ -1038,21 +1044,27 @@ def _create_collection(
 
 #: On the fields_filtered asset: how many fields were dropped as hidden.
 HIDDEN_FIELDS_DROPPED = "ftw:hidden_fields_dropped"
+#: On the fields_filtered asset: how many fields were dropped as narrower than min_field_width.
+NARROW_FIELDS_DROPPED = "ftw:narrow_fields_dropped"
 
 
 def _add_filtered_fields(collection: Collection, path: Path, *, checksums: bool) -> None:
-    """The fields_filtered asset; with the count of hidden fields when they were dropped.
+    """The fields_filtered asset; with the counts of hidden and narrow fields dropped.
 
-    Its title keeps naming the class filter unless hidden fields were dropped, which
-    the file records itself (see ``api/hidden_fields.py``).
+    Its title keeps naming the class filter unless hidden or narrow fields were
+    dropped, which the file records itself (see ``api/hidden_fields.py`` and
+    ``api/field_width.py``).
     """
-    hidden = hidden_fields.recorded(path)
+    counts = {
+        HIDDEN_FIELDS_DROPPED: hidden_fields.recorded(path),
+        NARROW_FIELDS_DROPPED: field_width.recorded(path),
+    }
+    counts = {key: record["dropped"] for key, record in counts.items() if record is not None}
     title = "Field polygons after the class filter"
-    if hidden is not None:
+    if counts:
         title = "Field polygons the masks were drawn from"
     _add_parquet_asset(collection, "fields_filtered", path, title, checksums=checksums)
-    if hidden is not None:
-        collection.assets["fields_filtered"].extra_fields[HIDDEN_FIELDS_DROPPED] = hidden["dropped"]
+    collection.assets["fields_filtered"].extra_fields.update(counts)
 
 
 def _create_chip_item(

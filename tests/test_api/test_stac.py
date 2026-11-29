@@ -837,6 +837,37 @@ class TestSingleCollectionLayout:
         assert asset.title == "Field polygons the masks were drawn from"
         assert asset.extra_fields[HIDDEN_FIELDS_DROPPED] == 1
 
+    def test_filtered_fields_asset_counts_dropped_narrow_fields(self, tmp_path: Path) -> None:
+        from datetime import UTC, datetime
+
+        import geopandas as gpd
+        import pystac
+        from shapely.geometry import box
+
+        from ftw_dataset_tools.api import field_width
+        from ftw_dataset_tools.api.stac import (
+            HIDDEN_FIELDS_DROPPED,
+            NARROW_FIELDS_DROPPED,
+            _add_filtered_fields,
+        )
+
+        extent = pystac.Extent(
+            pystac.SpatialExtent([[0, 0, 1, 1]]),
+            pystac.TemporalExtent([[datetime(2024, 1, 1, tzinfo=UTC), None]]),
+        )
+        path = tmp_path / "ds_fields_filtered.parquet"
+        gpd.GeoDataFrame(
+            {"id": [1, 2]}, geometry=[box(0, 0, 1, 1), box(1, 0, 1.00001, 1)], crs="EPSG:4326"
+        ).to_parquet(path)
+        field_width.drop_narrow_fields(path, path, min_width=1.5)
+        collection = pystac.Collection("ds", "d", extent)
+        _add_filtered_fields(collection, path, checksums=False)
+
+        asset = collection.assets["fields_filtered"]
+        assert asset.title == "Field polygons the masks were drawn from"
+        assert asset.extra_fields[NARROW_FIELDS_DROPPED] == 1
+        assert HIDDEN_FIELDS_DROPPED not in asset.extra_fields
+
     def test_no_items_means_no_mirror(self, tmp_path: Path) -> None:
         import json
 

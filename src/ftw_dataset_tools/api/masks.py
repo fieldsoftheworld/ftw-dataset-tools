@@ -865,8 +865,9 @@ class _MaskTask:
     boundary_width: float | None = None
     # Set when boundaries_path is a sorted copy: its column of source row numbers.
     boundaries_order_col: str | None = None
-    # HIDDEN_FIELDS_TAG for the fields file, written on every output.
-    hidden_fields_tag: str | None = None
+    # HIDDEN_FIELDS_TAG and NARROW_FIELDS_TAG for the fields file, written on every output,
+    # as (tag, value) pairs so the task stays hashable.
+    fields_tags: tuple[tuple[str, str], ...] = ()
 
 
 def _grid_raster_geometry(
@@ -1069,6 +1070,11 @@ BOUNDARY_WIDTH_TAG = "FTW_BOUNDARY_WIDTH_M"
 HIDDEN_FIELDS_TAG = "FTW_HIDDEN_FIELDS"
 # The fields file's Parquet metadata key api/hidden_fields.py records the drop under.
 HIDDEN_FIELDS_METADATA_KEY = "ftw:hidden_fields"
+# On masks burned from fields without the ones narrower than min_field_width: the
+# width in metres (see api/field_width.py), so a changed width rebuilds them.
+NARROW_FIELDS_TAG = "FTW_MIN_FIELD_WIDTH_M"
+# The fields file's Parquet metadata key api/field_width.py records the drop under.
+NARROW_FIELDS_METADATA_KEY = "ftw:narrow_fields"
 
 
 def hidden_fields_tag(fields_file: str | Path) -> str | None:
@@ -1083,6 +1089,24 @@ def hidden_fields_tag(fields_file: str | Path) -> str | None:
         {"share": record.get("share"), "crop_column": record.get("crop_column")},
         sort_keys=True,
     )
+
+
+def fields_tags(fields_file: str | Path) -> dict[str, str]:
+    """The tags recording how the masks' fields were filtered, for masks burned from them.
+
+    ``HIDDEN_FIELDS_TAG`` when hidden fields were dropped, ``NARROW_FIELDS_TAG`` when
+    narrow ones were; empty for fields neither drop wrote.
+    """
+    import pyarrow.parquet as pq
+
+    tags = {}
+    hidden = hidden_fields_tag(fields_file)
+    if hidden is not None:
+        tags[HIDDEN_FIELDS_TAG] = hidden
+    raw = (pq.read_schema(fields_file).metadata or {}).get(NARROW_FIELDS_METADATA_KEY.encode())
+    if raw is not None:
+        tags[NARROW_FIELDS_TAG] = f"{float(json.loads(raw)['min_width']):g}"
+    return tags
 
 
 def _width_tag(boundary_width: float | None) -> str | None:
@@ -1256,7 +1280,7 @@ def _create_masks_for_cell(
     label_extent: LabelExtent | None = None,
     boundary_width: float | None = None,
     boundaries_order_col: str | None = None,
-    hidden_tag: str | None = None,
+    filter_tags: dict[str, str] | None = None,
 ) -> list[tuple[MaskType, MaskResult]]:
     """Rasterize ``source_type`` once for a grid cell and write every output from it.
 
@@ -1314,8 +1338,8 @@ def _create_masks_for_cell(
             mask, tags = _output_layer(mask_type, source, label_extent)
             if boundary_width is not None:
                 tags = {**tags, BOUNDARY_WIDTH_TAG: _width_tag(boundary_width)}
-            if hidden_tag is not None:
-                tags = {**tags, HIDDEN_FIELDS_TAG: hidden_tag}
+            if filter_tags:
+                tags = {**tags, **filter_tags}
 
             # Instance ids are arbitrary and often global, so a viewer needs the chip's own
             # id range to stretch over: keeping the background out of the embedded statistics
@@ -1406,7 +1430,7 @@ def _create_masks_with_retry(
                 label_extent=task.label_extent,
                 boundary_width=task.boundary_width,
                 boundaries_order_col=task.boundaries_order_col,
-                hidden_tag=task.hidden_fields_tag,
+                filter_tags=dict(task.fields_tags),
             )
             return (results, None)
         except _PartialCellFailure as exc:
@@ -1720,7 +1744,7 @@ def _outputs_to_write(
     grid: Callable[[], tuple[CRS, Affine, int, int]] | None = None,
     label_extent: LabelExtent | None = None,
     boundary_width: float | None = None,
-    hidden_tag: str | None = None,
+    filter_tags: dict[str, str] | None = None,
 ) -> list[tuple[MaskType, str]]:
     """The (mask type, path) outputs of one cell's group that still need writing.
 
@@ -1748,7 +1772,7 @@ def _outputs_to_write(
                 grid,
                 _extent_tag(mask_type, label_extent),
                 _width_tag(boundary_width),
-                hidden_tag,
+                filter_tags,
             )
         ):
             existing[mask_type] += 1
@@ -1763,14 +1787,15 @@ def _reusable(
     grid: Callable[[], tuple[CRS, Affine, int, int]] | None,
     extent_tag: str | None,
     width_tag: str | None = None,
-    hidden_tag: str | None = None,
+    filter_tags: dict[str, str] | None = None,
 ) -> bool:
     """Whether a mask already on disk can stand for the one this run would write.
 
     A rerun with ``skip_existing`` must not keep a mask from a build on another grid
     (lon/lat instead of UTM or the reverse, another resolution, another origin), nor
     one burned with another label extent, or with one where this run has none, nor
-    one burned from fields with hidden fields dropped another way (or not at all).
+    one burned from fields with hidden or narrow fields dropped another way (or not at
+    all).
     """
     try:
         with rasterio.open(mask_path) as src:
@@ -1778,7 +1803,10 @@ def _reusable(
             if (
                 tags.get(LABEL_EXTENT_TAG) != extent_tag
                 or tags.get(BOUNDARY_WIDTH_TAG) != width_tag
-                or tags.get(HIDDEN_FIELDS_TAG) != hidden_tag
+                or any(
+                    tags.get(name) != (filter_tags or {}).get(name)
+                    for name in (HIDDEN_FIELDS_TAG, NARROW_FIELDS_TAG)
+                )
             ):
                 return False
             return grid is None or _on_grid(src, grid())
@@ -2021,7 +2049,7 @@ def create_masks(
 
     # Per-type tally of outputs left in place because skip_existing found them.
     existing: dict[MaskType, int] = dict.fromkeys(mask_types, 0)
-    hidden_tag = hidden_fields_tag(boundaries_path)
+    filter_tags = fields_tags(boundaries_path)
     work_items = _build_work_items(
         grid_cells,
         groups,
@@ -2039,7 +2067,7 @@ def create_masks(
             "utm": utm,
             "label_extent": extent,
             "boundary_width": boundary_width,
-            "hidden_fields_tag": hidden_tag,
+            "fields_tags": tuple(sorted(filter_tags.items())),
         },
         chip_dirs=chip_dirs,
         year=year,
@@ -2048,7 +2076,7 @@ def create_masks(
         crop_column=crop_column,
         label_extent=extent,
         boundary_width=boundary_width,
-        hidden_tag=hidden_tag,
+        filter_tags=filter_tags,
     )
 
     # Announce (and count progress against) the work that is actually queued:
