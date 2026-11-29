@@ -358,6 +358,70 @@ class TestUpdateCollection:
         product_urls = {p.url for p in field_embeddings.PRODUCTS.values()}
         assert not [link for link in doc["links"] if link["href"] in product_urls]
 
+    def test_names_the_dataset_license_and_leaves_the_embeddings_license(
+        self, tmp_path: Path
+    ) -> None:
+        root, doc = _published(tmp_path)
+        chips = _chips_with_admin_names(root / "ds_chips.parquet")
+        embeddings = _write_field_embeddings(
+            root / "ds_field_embeddings.parquet", ("aef", "olmoearth")
+        )
+        nicfi = "https://go.planet.com/nicfi-pla-2024"
+        doc["license"] = "other"
+        doc["links"].append({"rel": "license", "href": nicfi, "title": "License"})
+
+        backfill.update_collection(
+            doc, chips_file=chips, admin_names_added=True, field_embeddings_file=embeddings
+        )
+
+        titles = {link["href"]: link["title"] for link in _links(doc, "license")}
+        assert titles[nicfi] == (
+            "Non-commercial use only (Planet NICFI Participant License Agreement 2024)"
+        )
+        assert "Section 2" in titles[field_embeddings.OLMOEARTH.license]
+
+    def test_keeps_the_title_of_unnamed_terms(self, tmp_path: Path) -> None:
+        root, doc = _published(tmp_path)
+        chips = _chips_with_admin_names(root / "ds_chips.parquet")
+        doc["license"] = "other"
+        link = {"rel": "license", "href": "https://example.com/terms", "title": "License terms"}
+        doc["links"].append(dict(link))
+
+        backfill.update_collection(
+            doc, chips_file=chips, admin_names_added=True, field_embeddings_file=None
+        )
+
+        assert _links(doc, "license") == [link]
+
+    def test_titles_an_spdx_license_link_with_its_id(self, tmp_path: Path) -> None:
+        root, doc = _published(tmp_path)
+        chips = _chips_with_admin_names(root / "ds_chips.parquet")
+        doc["license"] = "CC-BY-4.0"
+        doc["links"].append({"rel": "license", "href": "https://x.example/t", "title": "License"})
+
+        backfill.update_collection(
+            doc, chips_file=chips, admin_names_added=True, field_embeddings_file=None
+        )
+
+        assert [link["title"] for link in _links(doc, "license")] == ["CC-BY-4.0"]
+
+    def test_leaves_an_unscoped_olmoearth_link_on_an_spdx_collection(self, tmp_path: Path) -> None:
+        root, doc = _published(tmp_path)
+        chips = _chips_with_admin_names(root / "ds_chips.parquet")
+        doc["license"] = "CC-BY-4.0"
+        olmoearth = {
+            "rel": "license",
+            "href": field_embeddings.OLMOEARTH.license,
+            "title": "OlmoEarth Artifact License",
+        }
+        doc["links"].append(dict(olmoearth))
+
+        backfill.update_collection(
+            doc, chips_file=chips, admin_names_added=True, field_embeddings_file=None
+        )
+
+        assert _links(doc, "license") == [olmoearth]
+
     def test_new_links_sit_before_the_child_links(self, tmp_path: Path) -> None:
         root, doc = _published(tmp_path)
         chips = _chips_with_admin_names(root / "ds_chips.parquet")

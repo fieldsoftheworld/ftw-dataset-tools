@@ -509,10 +509,8 @@ def _apply_collection_metadata(
     if metadata.license:
         collection.license = metadata.license
     if metadata.license_url:
-        from ftw_dataset_tools.api.chips_table import license_label  # heavy; only here
-
-        title = license_label(metadata.license, metadata.license_url) or "License"
-        collection.add_link(Link(rel="license", target=metadata.license_url, title=title))
+        link = {"rel": "license", "href": metadata.license_url, "title": "License"}
+        collection.add_link(Link.from_dict(titled_license_link(link, metadata.license)))
     if metadata.keywords:
         collection.keywords = list(metadata.keywords)
     if metadata.providers:
@@ -607,8 +605,27 @@ ASSET_LICENSE_KEY = "ftw:applies_to"
 
 
 def is_dataset_license_link(link: dict) -> bool:
-    """A ``license`` link for the dataset itself, not one covering a single asset."""
-    return link.get("rel") == "license" and ASSET_LICENSE_KEY not in link
+    """A ``license`` link for the dataset itself, not one covering a single asset.
+
+    Builds from 76a7ede to 08522e6 wrote the OlmoEarth link without ``ftw:applies_to``,
+    so an OlmoEarth href is never the dataset's, as in ``chips_table.license_fields``.
+    """
+    return (
+        link.get("rel") == "license"
+        and ASSET_LICENSE_KEY not in link
+        and "olmoearth" not in str(link.get("href") or "").lower()
+    )
+
+
+def titled_license_link(link: dict, license: str | None) -> dict:
+    """A dataset ``license`` link titled with its SPDX id or the name of its terms.
+
+    Keeps the link's own title when ``license_label`` doesn't name the terms.
+    """
+    from ftw_dataset_tools.api.chips_table import license_label  # heavy; only here
+
+    title = license_label(license, link.get("href"))
+    return {**link, "title": title} if title else link
 
 
 def gaul_link() -> Link:
@@ -692,8 +709,11 @@ def _restore_collection_metadata(collection: Collection, previous: dict) -> None
         VersionExtension.ext(collection, add_if_missing=True).version = previous["version"]
     for link in previous.get("links", []):
         # Asset licence links are added again with their asset, so they are not restored.
-        if link.get("rel") == "via" or is_dataset_license_link(link):
+        if link.get("rel") == "via":
             collection.add_link(Link.from_dict(link))
+        elif is_dataset_license_link(link):
+            titled = titled_license_link(link, previous.get("license"))
+            collection.add_link(Link.from_dict(titled))
     collection.extra_fields.update({k: v for k, v in previous.items() if k.startswith("ftw:")})
 
 

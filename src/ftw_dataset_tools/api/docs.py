@@ -684,13 +684,21 @@ def _via_link(collection: dict) -> tuple[str, str] | None:
 # Licenses that are not a resolvable SPDX identifier; only these fall back to a
 # ``rel: "license"`` link (or the bare code, when no such link exists).
 _NON_SPDX_LICENSES = {"other", "proprietary"}
+# The collection's license covers its field polygons; the field embeddings name their own.
+_LICENSE_SCOPE = "Field polygon license"
 
 
 def _license_rel_link(collection: dict) -> tuple[str, str] | None:
     """``(title, href)`` of the collection's ``license`` link, when it has one."""
     for link in collection.get("links") or []:
         # A link marked ftw:applies_to covers one asset (the OlmoEarth columns), not the dataset.
-        if link.get("rel") == "license" and link.get("href") and "ftw:applies_to" not in link:
+        # Older builds left that mark off the OlmoEarth link, so its href rules it out too.
+        if (
+            link.get("rel") == "license"
+            and link.get("href")
+            and "ftw:applies_to" not in link
+            and "olmoearth" not in str(link["href"]).lower()
+        ):
             return str(link.get("title") or "License terms"), str(link["href"])
     return None
 
@@ -709,7 +717,7 @@ def _license_link(collection: dict) -> str:
         return _link(license_id, f"https://spdx.org/licenses/{license_id}.html")
     rel_link = _license_rel_link(collection)
     if rel_link:
-        # Name the limit even for a collection whose license link is still titled "License".
+        # Name the terms even for a collection whose license link is still titled "License".
         from ftw_dataset_tools.api.chips_table import license_label  # heavy; only here
 
         title = license_label(license_id, rel_link[1]) or rel_link[0]
@@ -1165,7 +1173,7 @@ def _mask_config_lines(collection: dict, config_dict: dict, masks: dict) -> list
 def _readme_provenance(collection: dict, config_dict: dict) -> str:
     lines = _provider_lines(collection)
     if collection.get("license"):
-        lines.append(f"- License: {_license_link(collection)}")
+        lines.append(f"- {_LICENSE_SCOPE}: {_license_link(collection)}")
     via = _via_link(collection)
     if via:
         lines.append(f"- Derived from {_link(*via)}")
@@ -1355,7 +1363,7 @@ def _agents_overview(collection: dict, stats: dict) -> str:
         detail += f" Chips are pre-assigned to benchmark splits ({splits})."
     lines += ["", detail]
     if collection.get("license"):
-        lines.append(f"\nLicensed {_license_link(collection)}.")
+        lines.append(f"\n{_LICENSE_SCOPE}: {_license_link(collection)}.")
     return "\n".join(lines)
 
 
