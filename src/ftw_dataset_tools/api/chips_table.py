@@ -112,16 +112,63 @@ LICENSES = {
     "https://www.sg.ch/bauen/geoinformation/datenbezug/agb.html": "restricted",
 }
 
-# How a license link is titled for the categories that limit use; open terms keep "License".
+_INSPIRE_NO_CONDITIONS = "No conditions to access and use (INSPIRE)"
+_CATALONIA = (
+    "Open Licence for the Use of Information - Catalonia "
+    "(Llicència oberta d'ús d'informació - Catalunya)"
+)
+# The name each "other" license link's publisher gives its terms, in English where the
+# publisher gives one, with the original name in parentheses.
+LICENSE_NAMES = {
+    # inspire.ec.europa.eu registry label, code list "Conditions Applying To Access and Use"
+    "https://inspire.ec.europa.eu/metadata-codelist/ConditionsApplyingToAccessAndUse/"
+    "noConditionsApply": _INSPIRE_NO_CONDITIONS,
+    "http://inspire.ec.europa.eu/metadata-codelist/ConditionsApplyingToAccessAndUse/"
+    "noConditionsApply": _INSPIRE_NO_CONDITIONS,
+    # Redirects to data.gouv.fr's etalab-2.0 page; the text is titled in both languages
+    "https://etalab.gouv.fr/licence-ouverte-open-licence": "Open Licence 2.0 (Licence Ouverte 2.0)",
+    # Dutch only on the page
+    "https://data.vlaanderen.be/id/licentie/modellicentie-gratis-hergebruik/v1.0": (
+        "Modellicentie voor gratis hergebruik v1.0"
+    ),
+    "https://administraciodigital.gencat.cat/ca/dades/dades-obertes/informacio-practica/"
+    "llicencies/": _CATALONIA,
+    "https://web.gencat.cat/ca/generalitat/dades-indicadors/dades-obertes/llicencies": _CATALONIA,
+    # The page names no licence: its "Javno dostopni podatki" (publicly available data)
+    # section, run by the ministry
+    "https://rkg.gov.si/vstop/": (
+        "Javno dostopni podatki, Ministrstvo za kmetijstvo Republike Slovenije"
+    ),
+    "https://go.planet.com/nicfi-pla-2024": "Planet NICFI Participant License Agreement 2024",
+    # The record names no licence beyond its use limitation, so the agency
+    "https://www.geoportal.lt/metadata-catalog/catalog/search/resource/details.page"
+    "?uuid=%7B7AF3F5B2-DC58-4EC5-916C-813E994B2DCF%7D": "National Paying Agency, Lithuania",
+    "https://www.sg.ch/bauen/geoinformation/datenbezug/agb.html": (
+        "Nutzungsbedingungen für Geodaten des Kantons St.Gallen"
+    ),
+}
+
+# The limit put ahead of the name, as "<limit> (<name>)", for the categories that limit use.
 LICENSE_LABELS = {
     "non-commercial": "Non-commercial use only",
     "restricted": "Restricted use",
 }
+_NON_SPDX = frozenset({"other", "proprietary"})
 
 
 def license_label(license: str | None, license_url: str | None) -> str | None:
-    """A title saying how a dataset's terms limit use, or None for open or unknown terms."""
-    return LICENSE_LABELS.get(license_category(license, license_url))
+    """A title for a dataset's license link: the SPDX id, or the name of its terms.
+
+    Terms that limit use lead with the limit, e.g. "Non-commercial use only (<name>)".
+    None for terms LICENSE_NAMES doesn't name.
+    """
+    if license and license not in _NON_SPDX:
+        return license
+    name = LICENSE_NAMES.get(license_url) if license == "other" else None
+    if name is None:
+        return None
+    limit = LICENSE_LABELS.get(license_category(license, license_url))
+    return f"{limit} ({name})" if limit else name
 
 
 class ChipsTableError(Exception):

@@ -626,14 +626,42 @@ def test_license_categories() -> None:
     assert set(chips_table.LICENSE_LABELS) <= set(chips_table.LICENSE_CATEGORIES)
 
 
-def test_license_labels_name_only_the_limits() -> None:
+def test_every_other_license_has_a_name() -> None:
+    urls = {key for key in chips_table.LICENSES if key.startswith("http")}
+    assert urls == set(chips_table.LICENSE_NAMES)
+
+
+def test_license_labels_name_the_terms() -> None:
     label = chips_table.license_label
-    assert label("other", "https://go.planet.com/nicfi-pla-2024") == "Non-commercial use only"
-    assert label("other", "https://www.sg.ch/bauen/geoinformation/datenbezug/agb.html") == (
-        "Restricted use"
+    assert label("other", "https://go.planet.com/nicfi-pla-2024") == (
+        "Non-commercial use only (Planet NICFI Participant License Agreement 2024)"
     )
-    assert label("CC-BY-4.0", None) is None
+    assert label("other", "https://www.sg.ch/bauen/geoinformation/datenbezug/agb.html") == (
+        "Restricted use (Nutzungsbedingungen für Geodaten des Kantons St.Gallen)"
+    )
+    assert label("other", "https://etalab.gouv.fr/licence-ouverte-open-licence") == (
+        "Open Licence 2.0 (Licence Ouverte 2.0)"
+    )
+    assert label("CC-BY-4.0", None) == "CC-BY-4.0"
+    assert label("CC-BY-4.0", "https://etalab.gouv.fr/licence-ouverte-open-licence") == (
+        "CC-BY-4.0"
+    )
     assert label("other", "https://example.com/terms") is None
+    assert label("proprietary", "https://go.planet.com/nicfi-pla-2024") is None
+    assert label(None, None) is None
+
+
+def test_every_license_title_names_its_terms() -> None:
+    for url, name in chips_table.LICENSE_NAMES.items():
+        title = chips_table.license_label("other", url)
+        assert name in title
+        category = chips_table.license_category("other", url)
+        if category == "non-commercial":
+            assert title.startswith("Non-commercial use only (")
+        elif category == "restricted":
+            assert title.startswith("Restricted use (")
+        else:
+            assert title == name
 
 
 def test_license_links() -> None:

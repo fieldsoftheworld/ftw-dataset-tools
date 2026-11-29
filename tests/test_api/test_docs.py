@@ -968,7 +968,8 @@ class TestLicenseLink:
 
         text = _readme_provenance(collection, {})
 
-        assert f"[Non-commercial use only]({nma})" in text
+        title = "Non-commercial use only (National Paying Agency, Lithuania)"
+        assert f"- Field polygon license: [{title}]({nma})" in text
 
     def test_other_license_with_untitled_rel_link_uses_a_generic_title(self) -> None:
         from ftw_dataset_tools.api.docs import _readme_provenance
@@ -989,7 +990,7 @@ class TestLicenseLink:
 
         text = _readme_provenance(collection, {})
 
-        assert "License: other" in text
+        assert "Field polygon license: other" in text
         assert "[other]" not in text
 
     def test_agents_overview_links_the_license_too(self) -> None:
@@ -999,7 +1000,28 @@ class TestLicenseLink:
 
         agents = render_agents(collection, _stats(), [])
 
-        assert "[CC0-1.0](https://spdx.org/licenses/CC0-1.0.html)" in agents
+        assert "Field polygon license: [CC0-1.0](https://spdx.org/licenses/CC0-1.0.html)." in agents
+
+    def test_the_license_line_leaves_out_the_embeddings_license(self) -> None:
+        from ftw_dataset_tools.api.docs import _license_link
+
+        collection = {
+            "license": "other",
+            "links": [
+                {
+                    "rel": "license",
+                    "href": "https://x.example/olmoearth",
+                    "title": "OlmoEarth Artifact License",
+                    "ftw:applies_to": "field_embeddings",
+                },
+                {"rel": "license", "href": "https://rkg.gov.si/vstop/", "title": "License"},
+            ],
+        }
+
+        assert _license_link(collection) == (
+            "[Javno dostopni podatki, Ministrstvo za kmetijstvo Republike Slovenije]"
+            "(https://rkg.gov.si/vstop/)"
+        )
 
 
 class TestGrammar:
