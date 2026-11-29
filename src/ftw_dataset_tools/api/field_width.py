@@ -1,9 +1,9 @@
 """Drop the field polygons narrower than a given width.
 
 Some sources split strips off their parcels as records of their own: since 2023 the
-Netherlands cuts buffer strips 0.5-1 m wide off parcels along ditches, with the
-parcel's crop and nothing else to mark them. A strip that narrow gets no instance
-pixels in the masks, but its outline doubles the boundary line beside it.
+Netherlands cuts buffer strips 0.5-3 m wide off parcels along ditches, with the
+parcel's crop and nothing else to mark them. Strips that narrow get few or no instance
+pixels in 2.5 m masks, but their outlines double the boundary line beside them.
 
 :func:`drop_narrow_fields` drops each field whose width, taken as twice its area
 over its perimeter (exact for a long strip, half the side of a square), is below

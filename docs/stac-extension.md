@@ -253,8 +253,8 @@ With `stages.masks.drop_hidden_fields`, the `fields_filtered` asset carries
 boundary lines, per-chip outlines and chip statistics because at least `hidden_field_share` of their area
 lay under fields the instance mask burns over them.
 With `stages.masks.min_field_width`, it also carries `ftw:narrow_fields_dropped`
-(integer): how many fields were left out of them because they are narrower than that
-many metres (twice the area over the perimeter).
+(integer): how many fields were left out of the masks, boundary lines, per-chip outlines and chip
+statistics because they are narrower than that many metres (twice the area over the perimeter).
 
 `license`, `providers`, `keywords`, `version` (from the
 [version extension](https://github.com/stac-extensions/version)) and `updated` are not

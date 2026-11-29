@@ -1828,9 +1828,8 @@ class TestFieldCounts:
 
         line = (
             "1 field narrower than 3.1 m (twice the area over the perimeter) was left out of "
-            "the masks, boundary lines, per-chip outlines and chip statistics: strips that "
-            "narrow get almost no pixels in the masks but double the boundary lines beside "
-            "them. The full fields table (`fields`) still has it."
+            "the masks, boundary lines, per-chip outlines and chip statistics. The full fields "
+            "table (`fields`) still has it."
         )
         assert line in (tmp_path / "README.md").read_text()
         assert line in (tmp_path / "AGENTS.md").read_text()

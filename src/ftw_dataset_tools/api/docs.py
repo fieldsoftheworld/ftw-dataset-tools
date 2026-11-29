@@ -971,9 +971,8 @@ def _min_width_note(stats: dict) -> str | None:
     was = "was" if count == 1 else "were"
     return (
         f"{count:,} {fields} narrower than {width:g} m (twice the area over the perimeter) "
-        f"{was} left out of the masks, boundary lines, per-chip outlines and chip statistics: "
-        "strips that narrow get almost no pixels in the masks but double the boundary lines "
-        f"beside them. The full fields table (`fields`) still has {them}."
+        f"{was} left out of the masks, boundary lines, per-chip outlines and chip statistics. "
+        f"The full fields table (`fields`) still has {them}."
     )
 
 
