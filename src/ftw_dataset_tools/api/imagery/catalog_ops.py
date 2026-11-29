@@ -19,6 +19,7 @@ from ftw_dataset_tools.api.imagery.slots import (
     IMAGERY_SLOTS,
     MOSAIC_SLOTS,
     SLOTS_BY_MODE,
+    quarter_nodata_property,
 )
 from ftw_dataset_tools.api.imagery.thumbnails import PREVIEW_SUFFIX
 from ftw_dataset_tools.api.stac_items import write_item
@@ -87,11 +88,6 @@ SCENE_PROPERTIES = (
     "ftw:planting_cloud_cover",
     "ftw:harvest_cloud_cover",
 )
-
-
-def quarter_nodata_property(slot: str) -> str:
-    """The chip property mirroring a quarter child's ``ftw:nodata_pct``, e.g. ``ftw:q1_nodata_pct``."""
-    return f"ftw:{slot}_nodata_pct"
 
 
 #: One per quarter, copied from the quarter's child item, so chips can be filtered on

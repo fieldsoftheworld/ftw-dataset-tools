@@ -14,13 +14,13 @@ import pystac
 from shapely.geometry import shape
 from tqdm import tqdm
 
-from ftw_dataset_tools.api.imagery.catalog_ops import chip_item_files, iter_chip_dirs
+from ftw_dataset_tools.api.imagery.catalog_ops import iter_chip_dirs
 from ftw_dataset_tools.api.imagery.image_download import (
     download_and_clip_scene,
     on_reference_grid,
     process_downloaded_scene,
 )
-from ftw_dataset_tools.api.imagery.overlay_refresh import redraw_stale_overlays
+from ftw_dataset_tools.api.imagery.overlay_refresh import redraw_catalog_previews
 from ftw_dataset_tools.api.imagery.parallel import (
     DEFAULT_WORKERS,
     ParallelOutcome,
@@ -215,7 +215,7 @@ def download_imagery_for_catalog(
     if generate_thumbnails:
         # A skipped (already downloaded) chip keeps its overlay, though its mask
         # may have been rebuilt since.
-        redraw = redraw_stale_overlays(chip_item_files(catalog_dir), workers=workers)
+        redraw = redraw_catalog_previews(catalog_dir, workers=workers)
         result.previews_redrawn = redraw.redrawn
         result.previews_redraw_failed = redraw.failed
     return result

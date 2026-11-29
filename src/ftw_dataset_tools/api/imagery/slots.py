@@ -8,6 +8,7 @@ __all__ = [
     "IMAGERY_SLOTS",
     "MOSAIC_SLOTS",
     "MOSAIC_SOURCE",
+    "QUARTER_PREVIEW_ORDER",
     "SCENE_SLOTS",
     "SLOTS_BY_MODE",
     "THUMBNAIL_SLOTS",
@@ -17,6 +18,7 @@ __all__ = [
     "normalize_imagery_modes",
     "parse_child_id",
     "parse_image_stem",
+    "quarter_nodata_property",
     "slot_title",
 ]
 
@@ -31,9 +33,14 @@ SLOTS_BY_MODE = {"scenes": SCENE_SLOTS, "mosaics": MOSAIC_SLOTS}
 #: ``ftw:source`` of a quarterly mosaic child item.
 MOSAIC_SOURCE = "sentinel-2-mosaic"
 
-#: Slots the chip preview can be drawn from, in preference order: a scene first, else
-#: Q3, the main growing season across most of the northern-hemisphere cropland.
-THUMBNAIL_SLOTS = ("planting", "harvest", "q3")
+#: Quarters in the order that breaks a tie in nodata for the chip preview: Q3 first,
+#: the main growing season across most of the northern-hemisphere cropland and the
+#: quarter every preview was drawn from before, then outward from it.
+QUARTER_PREVIEW_ORDER = ("q3", "q2", "q4", "q1")
+
+#: Slots the chip preview can be drawn from: a scene first (planting, else harvest),
+#: else the quarter with the least nodata (see ``chip_preview.best_slot_preview``).
+THUMBNAIL_SLOTS = (*SCENE_SLOTS, *QUARTER_PREVIEW_ORDER)
 
 
 class InvalidImageryModeError(ValueError):
@@ -62,6 +69,11 @@ def normalize_imagery_modes(value: str | list[str] | tuple[str, ...]) -> tuple[s
             f"(got {unknown[0]!r})"
         )
     return tuple(mode for mode in IMAGERY_MODES if mode in raw)
+
+
+def quarter_nodata_property(slot: str) -> str:
+    """The chip property mirroring a quarter child's ``ftw:nodata_pct``, e.g. ``ftw:q1_nodata_pct``."""
+    return f"ftw:{slot}_nodata_pct"
 
 
 def child_item_id(chip_id: str, slot: str) -> str:

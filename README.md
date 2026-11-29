@@ -728,6 +728,17 @@ at any zoom. `--thumbnail` renders `--style` over the tiles at `--tiles-url` wit
 [chiitiler](https://github.com/Kanahiro/chiitiler) (`--server`, default
 `http://localhost:13579`) into a WebP, and refuses a blank image.
 
+### redraw-previews
+
+Redraw a built dataset's stale chip overlays from the slot previews already on disk:
+mosaic chips previewed from another quarter than the one with the least nodata, and
+overlays older than their mask. Nothing is downloaded, and only those chips and their
+items are rewritten.
+
+```bash
+ftwd redraw-previews my-dataset/
+```
+
 ### Reprojection
 
 For reprojecting GeoParquet files to a different CRS, use [geoparquet-io](https://geoparquet.io/):

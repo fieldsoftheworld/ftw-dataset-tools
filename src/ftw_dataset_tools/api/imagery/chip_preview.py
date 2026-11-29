@@ -3,18 +3,28 @@
 When a slot draws the preview, the slot is recorded on the thumbnail asset
 (``ftw:preview_slot``) and read back from there, so no path has to guess the
 preview's source from the files on disk. A scene preview (planting, else harvest)
-wins over the Q3 mosaic's.
+wins over a mosaic's; of the quarters, the one with the least nodata draws it, so a
+chip whose Q3 mosaic is mostly empty is not previewed black. Ties go to Q3, then
+``QUARTER_PREVIEW_ORDER``.
 """
 
 from __future__ import annotations
 
 import json
+import math
 from typing import TYPE_CHECKING
 
 import pystac
 
 from ftw_dataset_tools.api.assets import add_file_info
-from ftw_dataset_tools.api.imagery.slots import THUMBNAIL_SLOTS, slot_title
+from ftw_dataset_tools.api.imagery.nodata_analysis import image_nodata_pct
+from ftw_dataset_tools.api.imagery.slots import (
+    MOSAIC_SLOTS,
+    THUMBNAIL_SLOTS,
+    image_filename,
+    quarter_nodata_property,
+    slot_title,
+)
 from ftw_dataset_tools.api.imagery.thumbnails import (
     PREVIEW_MEDIA_TYPE,
     PREVIEW_SUFFIX,
@@ -24,6 +34,7 @@ from ftw_dataset_tools.api.imagery.thumbnails import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
 __all__ = [
@@ -31,6 +42,7 @@ __all__ = [
     "best_slot_preview",
     "existing_preview",
     "preview_slot",
+    "quarter_nodata",
     "redraw_chip_preview",
     "refresh_chip_preview",
     "set_thumbnail",
@@ -49,11 +61,48 @@ def existing_preview(chip_dir: Path, stem: str) -> Path | None:
     return path if path.exists() else None
 
 
-def best_slot_preview(chip_dir: Path, chip_id: str) -> str | None:
-    """The first of ``THUMBNAIL_SLOTS`` with its own preview image on disk."""
-    return next(
-        (s for s in THUMBNAIL_SLOTS if existing_preview(chip_dir, f"{chip_id}_{s}_image_s2")), None
-    )
+def quarter_nodata(
+    properties: Mapping | None, chip_dir: Path, chip_id: str, slot: str
+) -> float | None:
+    """A quarter's nodata percentage: as the chip item records it, else measured.
+
+    Measured from the quarter's clipped image on disk, and only with ``properties``
+    given. None when neither is available.
+    """
+    if properties is None:
+        return None
+    value = properties.get(quarter_nodata_property(slot))
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        return float(value)
+    return image_nodata_pct(chip_dir / image_filename(chip_id, slot))
+
+
+def _slot_rank(
+    slot: str, properties: Mapping | None, chip_dir: Path, chip_id: str
+) -> tuple[float, int]:
+    """Sort key, best first: a scene, then the quarters by nodata (unknown last), then order."""
+    order = THUMBNAIL_SLOTS.index(slot)
+    if slot not in MOSAIC_SLOTS:
+        return (-1.0, order)
+    nodata = quarter_nodata(properties, chip_dir, chip_id, slot)
+    return (math.inf if nodata is None else nodata, order)
+
+
+def best_slot_preview(
+    chip_dir: Path, chip_id: str, properties: Mapping | None = None
+) -> str | None:
+    """The best of ``THUMBNAIL_SLOTS`` with its own preview image on disk.
+
+    A scene first; else the quarter with the least nodata, read from the chip item's
+    ``properties`` or measured (see :func:`quarter_nodata`). Without ``properties``
+    the quarters rank in ``QUARTER_PREVIEW_ORDER``, with nothing measured.
+    """
+    available = [
+        s for s in THUMBNAIL_SLOTS if existing_preview(chip_dir, f"{chip_id}_{s}_image_s2")
+    ]
+    if not available:
+        return None
+    return min(available, key=lambda s: _slot_rank(s, properties, chip_dir, chip_id))
 
 
 def preview_slot(item: pystac.Item, chip_dir: Path) -> str | None:
@@ -75,7 +124,7 @@ def preview_slot(item: pystac.Item, chip_dir: Path) -> str | None:
             return recorded.get(PREVIEW_SLOT_FIELD, THUMBNAIL_SLOTS[0])
     if existing_preview(chip_dir, f"{item.id}_overlay") is not None:
         return THUMBNAIL_SLOTS[0]
-    return best_slot_preview(chip_dir, item.id)
+    return best_slot_preview(chip_dir, item.id, item.properties)
 
 
 def takes_preview(item: pystac.Item, chip_dir: Path, slot: str) -> bool:
@@ -83,7 +132,10 @@ def takes_preview(item: pystac.Item, chip_dir: Path, slot: str) -> bool:
     if slot not in THUMBNAIL_SLOTS:
         return False
     current = preview_slot(item, chip_dir)
-    return current is None or THUMBNAIL_SLOTS.index(slot) <= THUMBNAIL_SLOTS.index(current)
+    if current is None or current == slot:
+        return True
+    rank = _slot_rank(slot, item.properties, chip_dir, item.id)
+    return rank <= _slot_rank(current, item.properties, chip_dir, item.id)
 
 
 def refresh_chip_preview(
@@ -151,11 +203,12 @@ def redraw_chip_preview(
     """Draw the chip preview afresh from the best slot preview left on disk.
 
     For when the slot that drew it is gone: removes the old overlay and thumbnail,
-    then draws from the first of ``THUMBNAIL_SLOTS`` that still has a preview image.
+    then draws from the best slot that still has a preview image (see
+    :func:`best_slot_preview`).
     """
     (chip_dir / f"{item.id}_overlay{PREVIEW_SUFFIX}").unlink(missing_ok=True)
     item.assets.pop("thumbnail", None)
-    best = best_slot_preview(chip_dir, item.id)
+    best = best_slot_preview(chip_dir, item.id, item.properties)
     if best is None:
         return None
     return refresh_chip_preview(item, chip_dir, best, redraw=True, checksums=checksums)

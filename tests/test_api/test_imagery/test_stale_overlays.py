@@ -18,9 +18,16 @@ from rasterio.transform import from_bounds
 
 from ftw_dataset_tools.api.imagery import download_workflow, overlay_refresh
 from ftw_dataset_tools.api.imagery.chip_preview import PREVIEW_SLOT_FIELD, refresh_chip_preview
-from ftw_dataset_tools.api.imagery.overlay_refresh import overlay_is_stale, redraw_stale_overlays
+from ftw_dataset_tools.api.imagery.overlay_refresh import (
+    overlay_is_stale,
+    quarter_preview_moves,
+    redraw_catalog_previews,
+    redraw_stale_overlays,
+)
 from ftw_dataset_tools.api.imagery.thumbnails import ThumbnailError
 from ftw_dataset_tools.api.stac_items import write_item
+from tests.test_api.test_imagery.test_chip_preview import CHIP as CHIP_M
+from tests.test_api.test_imagery.test_chip_preview import SLOT_COLOURS, mosaic_chip
 
 CHIP = "chip_a"
 _BBOX = [10.0, 50.0, 10.01, 50.01]
@@ -693,3 +700,128 @@ class TestUnexpectedErrors:
         result = _resume(tmp_path)
 
         assert (result.previews_redrawn, result.previews_redraw_failed) == (0, 1)
+
+
+def _overlay_colour(chip_dir: Path, chip_id: str) -> tuple[int, ...]:
+    """The overlay's colour away from the mask's boundary pixels: its base preview's."""
+    with Image.open(chip_dir / f"{chip_id}_overlay.webp") as img:
+        return img.convert("RGB").getpixel((2, 2))
+
+
+def _near(colour: tuple[int, ...], slot: str) -> bool:
+    return all(abs(a - b) <= 6 for a, b in zip(colour, SLOT_COLOURS[slot], strict=True))
+
+
+class TestQuarterPreviewMoves:
+    """Mosaic chips previewed from Q3 move to the quarter with the least nodata."""
+
+    def test_an_empty_q3_preview_is_redrawn_from_the_best_quarter(self, tmp_path: Path) -> None:
+        chip_dir = mosaic_chip(tmp_path, {"q1": 20.0, "q2": 5.0, "q3": 100.0, "q4": 0.0})
+        assert _near(_overlay_colour(chip_dir, CHIP_M), "q3")
+        item_path = chip_dir / f"{CHIP_M}.json"
+        assert quarter_preview_moves(item_path)
+
+        result = redraw_catalog_previews(tmp_path, workers=1)
+
+        assert (result.redrawn, result.failed, result.removed) == (1, 0, 0)
+        thumbnail = _thumbnail(chip_dir, CHIP_M)
+        assert thumbnail.extra_fields[PREVIEW_SLOT_FIELD] == "q4"
+        assert thumbnail.href == f"./{CHIP_M}_overlay.webp"
+        overlay = chip_dir / f"{CHIP_M}_overlay.webp"
+        assert thumbnail.extra_fields["file:size"] == overlay.stat().st_size
+        assert _near(_overlay_colour(chip_dir, CHIP_M), "q4")
+        assert not quarter_preview_moves(item_path)
+        # A second pass finds nothing to do.
+        assert redraw_catalog_previews(tmp_path, workers=1).redrawn == 0
+
+    def test_only_chips_whose_quarter_changes_are_redrawn(self, tmp_path: Path) -> None:
+        moves = mosaic_chip(tmp_path, {"q1": 0.0, "q2": 50.0, "q3": 100.0, "q4": 50.0})
+        stays = mosaic_chip(
+            tmp_path, {"q1": 3.0, "q2": 3.0, "q3": 3.0, "q4": 3.0}, chip_id="chip_tie"
+        )
+        stays_overlay = stays / "chip_tie_overlay.webp"
+        before = stays_overlay.stat().st_mtime_ns
+
+        result = redraw_catalog_previews(tmp_path, workers=1)
+
+        assert result.redrawn == 1
+        assert _thumbnail(moves, CHIP_M).extra_fields[PREVIEW_SLOT_FIELD] == "q1"
+        assert _thumbnail(stays, "chip_tie").extra_fields[PREVIEW_SLOT_FIELD] == "q3"
+        assert stays_overlay.stat().st_mtime_ns == before
+
+    def test_all_quarters_empty_stays_on_q3(self, tmp_path: Path) -> None:
+        chip_dir = mosaic_chip(tmp_path, {"q1": 100.0, "q2": 100.0, "q3": 100.0, "q4": 100.0})
+        assert not quarter_preview_moves(chip_dir / f"{CHIP_M}.json")
+        assert redraw_catalog_previews(tmp_path, workers=1).redrawn == 0
+
+    def test_a_missing_quarter_is_skipped(self, tmp_path: Path) -> None:
+        chip_dir = mosaic_chip(
+            tmp_path, {"q1": 0.0, "q2": 40.0, "q3": 100.0, "q4": 30.0}, slots=("q2", "q3", "q4")
+        )
+        redraw_catalog_previews(tmp_path, workers=1)
+        assert _thumbnail(chip_dir, CHIP_M).extra_fields[PREVIEW_SLOT_FIELD] == "q4"
+
+    def test_a_chip_with_a_scene_preview_is_not_read(self, tmp_path: Path) -> None:
+        chip_dir = _chip(tmp_path)
+        _old_overlay(chip_dir)
+        os.utime(chip_dir / f"{CHIP}_overlay.webp")  # fresh, so only the slot could move it
+        (chip_dir / f"{CHIP}.json").write_text("not json")
+        assert not quarter_preview_moves(chip_dir / f"{CHIP}.json")
+
+    def test_a_chip_without_a_mask_does_not_move(self, tmp_path: Path) -> None:
+        chip_dir = mosaic_chip(tmp_path, {"q1": 0.0, "q3": 100.0})
+        (chip_dir / f"{CHIP_M}_semantic_3_class.tif").unlink()
+        assert not quarter_preview_moves(chip_dir / f"{CHIP_M}.json")
+
+    def test_a_resumed_download_moves_it_too(self, tmp_path: Path) -> None:
+        nodata = {"q1": 0.0, "q2": 50.0, "q3": 100.0, "q4": 50.0}
+        chip_dir = mosaic_chip(tmp_path, nodata)
+        for slot, pct in nodata.items():  # downloaded already, so nothing is fetched
+            child = _item(f"{CHIP_M}_{slot}_s2")
+            child.properties["ftw:nodata_pct"] = pct
+            child.add_asset("image", pystac.Asset(href=f"./{CHIP_M}_{slot}_image_s2.tif"))
+            (chip_dir / f"{CHIP_M}_{slot}_image_s2.tif").write_bytes(b"tif")
+            write_item(child, chip_dir / f"{child.id}.json")
+        result = _resume(tmp_path)
+        assert result.previews_redrawn == 1
+        assert _thumbnail(chip_dir, CHIP_M).extra_fields[PREVIEW_SLOT_FIELD] == "q1"
+
+    def test_a_failed_draw_falls_back_to_the_best_plain_preview(self, tmp_path: Path) -> None:
+        chip_dir = mosaic_chip(tmp_path, {"q1": 0.0, "q2": 50.0, "q3": 100.0, "q4": 50.0})
+        with patch.object(overlay_refresh, "generate_overlay_thumbnail", _failing_draw):
+            result = redraw_catalog_previews(tmp_path, workers=1)
+        assert (result.redrawn, result.failed) == (0, 1)
+        thumbnail = _thumbnail(chip_dir, CHIP_M)
+        assert thumbnail.href == f"./{CHIP_M}_q1_image_s2.webp"
+        assert not (chip_dir / f"{CHIP_M}_overlay.webp").exists()
+        assert not quarter_preview_moves(chip_dir / f"{CHIP_M}.json")
+
+    def test_an_overlay_older_than_its_mask_is_redrawn_from_the_best_quarter(
+        self, tmp_path: Path
+    ) -> None:
+        chip_dir = mosaic_chip(tmp_path, {"q1": 50.0, "q2": 0.0, "q3": 100.0, "q4": 50.0})
+        _age(chip_dir / f"{CHIP_M}_overlay.webp", chip_dir, CHIP_M)
+        assert overlay_is_stale(chip_dir, CHIP_M)
+
+        assert redraw_catalog_previews(tmp_path, workers=1).redrawn == 1
+        assert _thumbnail(chip_dir, CHIP_M).extra_fields[PREVIEW_SLOT_FIELD] == "q2"
+        assert _near(_overlay_colour(chip_dir, CHIP_M), "q2")
+
+    def test_unrecorded_nodata_is_measured_on_redraw(self, tmp_path: Path) -> None:
+        chip_dir = mosaic_chip(tmp_path, {"q1": None, "q2": None, "q3": None, "q4": None})
+        for slot, fill in (("q1", 1), ("q2", 0), ("q3", 0), ("q4", 0)):
+            with rasterio.open(
+                chip_dir / f"{CHIP_M}_{slot}_image_s2.tif",
+                "w",
+                driver="GTiff",
+                width=8,
+                height=8,
+                count=1,
+                dtype="uint16",
+                crs="EPSG:32633",
+                transform=from_bounds(0, 0, 80, 80, 8, 8),
+            ) as dst:
+                dst.write(np.full((8, 8), fill, dtype="uint16"), 1)
+
+        assert redraw_catalog_previews(tmp_path, workers=1).redrawn == 1
+        assert _thumbnail(chip_dir, CHIP_M).extra_fields[PREVIEW_SLOT_FIELD] == "q1"

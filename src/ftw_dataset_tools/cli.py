@@ -27,6 +27,7 @@ COMMAND_MODULES = (
     "export_coco",
     "get_grid",
     "inspect_fields",
+    "redraw_previews",
     "run",
     "select_images",
 )
