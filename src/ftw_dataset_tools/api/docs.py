@@ -1050,12 +1050,12 @@ def _readme_crops(stats: dict) -> str:
     covered = sum(share for _, _, share in crops)
     if stats.get("crop_basis") == "chips":
         lead = (
-            "The classes that are the dominant crop of the most chips. Each share is of "
+            "These classes are the dominant crop of the most chips. Each share is of "
             f"all chips; together these classes are dominant in {covered:.1%} of them:"
         )
     else:
         lead = (
-            "The classes covering most of the area of the fields that make the masks. Each "
+            "These classes cover most of the area of the fields that make the masks. Each "
             f"share is of that whole area; together these classes cover {covered:.1%} of it:"
         )
     return f"## Crops\n\nCrops are harmonized to the EuroCrops HCAT taxonomy. {lead}\n\n" + _table(
