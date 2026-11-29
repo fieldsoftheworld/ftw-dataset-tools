@@ -142,11 +142,44 @@ class TestCollectStats:
         assert stats["hidden_fields"]["dropped"] == 1
         line = (
             "1 field was left out of the masks, boundary lines, per-chip outlines and chip "
-            "statistics because at least 95% of each lay under fields drawn over it in the "
-            "instance mask"
+            "statistics because at least 95% of it lies under fields drawn over it in the "
+            "instance mask (duplicate or nested polygons the mask can't show). The full fields "
+            "table (`fields`) still has it."
         )
         assert line in render_agents({"title": "T", "links": []}, stats, [])
         assert line in render_readme({"links": []}, stats, [], {})
+
+    def test_several_dropped_hidden_fields_are_plural(self, tmp_path: Path) -> None:
+        import geopandas as gpd
+        from shapely.geometry import box
+
+        from ftw_dataset_tools.api import hidden_fields
+        from ftw_dataset_tools.api.docs import collect_stats, render_agents
+
+        _, chips, fields = _collection_dir(tmp_path)
+        gpd.GeoDataFrame(
+            {"id": [1, 2, 3]}, geometry=[box(0, 0, 1, 1)] * 3, crs="EPSG:4326"
+        ).to_parquet(fields)
+        hidden_fields.drop_hidden_fields(fields, fields)
+        stats = collect_stats(tmp_path, chips, fields)
+
+        text = render_agents({"title": "T", "links": []}, stats, [])
+        assert "2 fields were left out" in text
+        assert "at least 95% of each lies under" in text
+        assert "still has them." in text
+        assert "2 left out because they lie under other fields" in text
+
+    def test_nothing_dropped_says_nothing(self, tmp_path: Path) -> None:
+        from ftw_dataset_tools.api import hidden_fields
+        from ftw_dataset_tools.api.docs import collect_stats, render_agents
+
+        _, chips, fields = _collection_dir(tmp_path)
+        hidden_fields.drop_hidden_fields(fields, fields)  # the fixture has no hidden fields
+        stats = collect_stats(tmp_path, chips, fields)
+
+        assert stats["hidden_fields"]["dropped"] == 0
+        text = render_agents({"title": "T", "links": []}, stats, [])
+        assert "left out" not in text
 
     def test_split_type_from_collection_or_config(self, tmp_path: Path) -> None:
         from ftw_dataset_tools.api.docs import collect_stats
@@ -194,6 +227,29 @@ class TestWriteDocs:
         assert "read_parquet('items.parquet')" in agents
         assert "-- result:" in agents  # queries were executed and results inlined
         assert "```sql" in agents
+
+    def test_the_spatial_query_runs_in_a_fresh_session(self, tmp_path: Path, monkeypatch) -> None:
+        import re
+
+        import duckdb
+
+        from ftw_dataset_tools.api.docs import write_docs
+
+        coll_path, chips, fields = _collection_dir(tmp_path)
+        write_docs(tmp_path, coll_path, chips, fields, [], {})
+        agents = (tmp_path / "AGENTS.md").read_text()
+        block = agents.split("### Field polygons intersecting one chip", 1)[1]
+        sql = re.search(r"```sql\n(.*?)\n-- result: (.*?)\n", block, re.S)
+        assert sql.group(1).startswith("INSTALL spatial; LOAD spatial;")
+
+        monkeypatch.chdir(tmp_path)  # the docs say to run them from the collection directory
+        con = duckdb.connect()
+        try:
+            con.execute(sql.group(1).split(";\n", 1)[0] + ";")  # INSTALL / LOAD
+            rows = con.execute(sql.group(1).split("\n", 1)[1]).fetchall()
+        finally:
+            con.close()
+        assert str(rows[0][0]) == sql.group(2)
 
     def test_no_split_means_no_split_counts_or_query(self, tmp_path: Path) -> None:
         """The per-chip split is off by default: no split column, no ftw:split, no
@@ -1570,8 +1626,8 @@ class TestFieldCounts:
         write_docs(tmp_path, coll_path, chips, filtered, [], {})
 
         expected = (
-            "2 field polygons from the source (`ds_fields.parquet`), 1 of which pass the class "
-            "filter (`ds_fields_filtered.parquet`) and make the masks"
+            "2 field polygons from the source (`ds_fields.parquet`), 1 of which passes the "
+            "class filter (`ds_fields_filtered.parquet`) and makes the masks"
         )
         readme = (tmp_path / "README.md").read_text()
         assert f"This collection holds 2 chips and {expected}." in readme
@@ -1609,10 +1665,35 @@ class TestFieldCounts:
 
         readme = (tmp_path / "README.md").read_text()
         assert (
-            "3 field polygons from the source (`ds_fields.parquet`), 1 hidden under other "
-            "fields left out, leaving 2 (`ds_fields_filtered.parquet`) that make the masks"
+            "3 field polygons from the source (`ds_fields.parquet`), 1 left out because it "
+            "lies under other fields, leaving 2 (`ds_fields_filtered.parquet`) that make the masks"
         ) in readme
         assert "class filter" not in readme
+
+    def test_a_drop_that_found_nothing_credits_no_class_filter(self, tmp_path: Path) -> None:
+        import geopandas as gpd
+        from shapely.geometry import box
+
+        from ftw_dataset_tools.api import hidden_fields
+        from ftw_dataset_tools.api.docs import write_docs
+
+        coll_path, chips, fields = _collection_dir(tmp_path)
+        gpd.GeoDataFrame(
+            {"id": [1, 2]}, geometry=[box(0, 0, 1, 1), box(1, 0, 2, 1)], crs="EPSG:4326"
+        ).to_parquet(fields)
+        filtered = tmp_path / "ds_fields_filtered.parquet"
+        hidden_fields.drop_hidden_fields(fields, filtered)
+        doc = json.loads(coll_path.read_text())
+        doc["assets"]["fields_filtered"] = {"href": "./ds_fields_filtered.parquet"}
+        coll_path.write_text(json.dumps(doc))
+        write_docs(tmp_path, coll_path, chips, filtered, [], {})
+
+        readme = (tmp_path / "README.md").read_text()
+        assert (
+            "2 field polygons from the source (`ds_fields.parquet`), all of them in "
+            "`ds_fields_filtered.parquet` and used for the masks"
+        ) in readme
+        assert "class filter" not in readme and "left out" not in readme
 
     def test_class_filter_and_hidden_fields_are_counted_apart(self, tmp_path: Path) -> None:
         from ftw_dataset_tools.api.docs import write_docs
@@ -1622,7 +1703,7 @@ class TestFieldCounts:
 
         assert (
             "3 field polygons from the source (`ds_fields.parquet`), 2 of which pass the "
-            "class filter, 1 hidden under other fields left out, leaving 1 "
+            "class filter, 1 left out because it lies under other fields, leaving 1 "
             "(`ds_fields_filtered.parquet`) that makes the masks"
         ) in (tmp_path / "AGENTS.md").read_text()
 
