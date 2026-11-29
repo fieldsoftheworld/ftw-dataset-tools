@@ -1069,7 +1069,8 @@ class TestCollectionMetadata:
         links = [link for link in coll["links"] if link["rel"] == "license"]
         assert links and links[0]["href"] == "https://rkg.gov.si/vstop/"
         assert links[0]["title"] == (
-            "Javno dostopni podatki, Ministrstvo za kmetijstvo Republike Slovenije"
+            "Public data, no use restrictions, cite the source "
+            "(Javno dostopni podatki, ni omejitve uporabe, citiranje vira obvezno)"
         )
 
     def test_license_link_keeps_a_generic_title_for_unnamed_terms(self, tmp_path: Path) -> None:
@@ -1098,7 +1099,32 @@ class TestCollectionMetadata:
         coll = json.loads(result.collection_path.read_text())
         links = [link for link in coll["links"] if link["rel"] == "license"]
         assert [link["title"] for link in links] == [
-            "Javno dostopni podatki, Ministrstvo za kmetijstvo Republike Slovenije"
+            "Public data, no use restrictions, cite the source "
+            "(Javno dostopni podatki, ni omejitve uporabe, citiranje vira obvezno)"
+        ]
+
+    def test_a_rebuild_without_config_titles_an_spdx_license_with_its_id(
+        self, tmp_path: Path
+    ) -> None:
+        import json
+
+        config = self._config(license="CC-BY-4.0", license_url="https://x.example/terms")
+        first = build_catalog(tmp_path, config=config)
+        coll = json.loads(first.collection_path.read_text())
+        olmoearth = "https://data.source.coop/olmoearth/olmoearth-v1-3-embeddings/LICENSE.txt"
+        for link in coll["links"]:
+            if link["rel"] == "license":
+                link["title"] = "License"
+        # An OlmoEarth link as builds before ftw:applies_to wrote it
+        coll["links"].append({"rel": "license", "href": olmoearth, "title": "OlmoEarth"})
+        first.collection_path.write_text(json.dumps(coll))
+
+        result = build_catalog(tmp_path)
+
+        coll = json.loads(result.collection_path.read_text())
+        links = [link for link in coll["links"] if link["rel"] == "license"]
+        assert [(link["href"], link["title"]) for link in links] == [
+            ("https://x.example/terms", "CC-BY-4.0")
         ]
 
     def test_license_link_names_a_non_commercial_limit(self, tmp_path: Path) -> None:

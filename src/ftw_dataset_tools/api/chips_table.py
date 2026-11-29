@@ -113,12 +113,10 @@ LICENSES = {
 }
 
 _INSPIRE_NO_CONDITIONS = "No conditions to access and use (INSPIRE)"
-_CATALONIA = (
-    "Open Licence for the Use of Information - Catalonia "
-    "(Llicència oberta d'ús d'informació - Catalunya)"
-)
+_CATALONIA = "Llicència oberta d'ús d'informació - Catalunya"
 # The name each "other" license link's publisher gives its terms, in English where the
-# publisher gives one, with the original name in parentheses.
+# publisher gives one, with the original name in parentheses. Catalonia's page names its
+# licence in Catalan only (its English page is machine-translated).
 LICENSE_NAMES = {
     # inspire.ec.europa.eu registry label, code list "Conditions Applying To Access and Use"
     "https://inspire.ec.europa.eu/metadata-codelist/ConditionsApplyingToAccessAndUse/"
@@ -134,10 +132,11 @@ LICENSE_NAMES = {
     "https://administraciodigital.gencat.cat/ca/dades/dades-obertes/informacio-practica/"
     "llicencies/": _CATALONIA,
     "https://web.gencat.cat/ca/generalitat/dades-indicadors/dades-obertes/llicencies": _CATALONIA,
-    # The page names no licence: its "Javno dostopni podatki" (publicly available data)
-    # section, run by the ministry
+    # The page names no licence; the terms as the KMRS metadata record words them
+    # (eprostor.gov.si record 21ecba4a-1214-4617-8bf4-020d2f235a25)
     "https://rkg.gov.si/vstop/": (
-        "Javno dostopni podatki, Ministrstvo za kmetijstvo Republike Slovenije"
+        "Public data, no use restrictions, cite the source "
+        "(Javno dostopni podatki, ni omejitve uporabe, citiranje vira obvezno)"
     ),
     "https://go.planet.com/nicfi-pla-2024": "Planet NICFI Participant License Agreement 2024",
     # The record names no licence beyond its use limitation, so the agency

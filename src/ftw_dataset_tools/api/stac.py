@@ -599,8 +599,16 @@ ASSET_LICENSE_KEY = "ftw:applies_to"
 
 
 def is_dataset_license_link(link: dict) -> bool:
-    """A ``license`` link for the dataset itself, not one covering a single asset."""
-    return link.get("rel") == "license" and ASSET_LICENSE_KEY not in link
+    """A ``license`` link for the dataset itself, not one covering a single asset.
+
+    Builds from 76a7ede to 08522e6 wrote the OlmoEarth link without ``ftw:applies_to``,
+    so an OlmoEarth href is never the dataset's, as in ``chips_table.license_fields``.
+    """
+    return (
+        link.get("rel") == "license"
+        and ASSET_LICENSE_KEY not in link
+        and "olmoearth" not in str(link.get("href") or "").lower()
+    )
 
 
 def titled_license_link(link: dict, license: str | None) -> dict:

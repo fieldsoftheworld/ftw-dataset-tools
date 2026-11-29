@@ -405,6 +405,23 @@ class TestUpdateCollection:
 
         assert [link["title"] for link in _links(doc, "license")] == ["CC-BY-4.0"]
 
+    def test_leaves_an_unscoped_olmoearth_link_on_an_spdx_collection(self, tmp_path: Path) -> None:
+        root, doc = _published(tmp_path)
+        chips = _chips_with_admin_names(root / "ds_chips.parquet")
+        doc["license"] = "CC-BY-4.0"
+        olmoearth = {
+            "rel": "license",
+            "href": field_embeddings.OLMOEARTH.license,
+            "title": "OlmoEarth Artifact License",
+        }
+        doc["links"].append(dict(olmoearth))
+
+        backfill.update_collection(
+            doc, chips_file=chips, admin_names_added=True, field_embeddings_file=None
+        )
+
+        assert _links(doc, "license") == [olmoearth]
+
     def test_new_links_sit_before_the_child_links(self, tmp_path: Path) -> None:
         root, doc = _published(tmp_path)
         chips = _chips_with_admin_names(root / "ds_chips.parquet")

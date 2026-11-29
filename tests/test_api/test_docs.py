@@ -1019,9 +1019,26 @@ class TestLicenseLink:
         }
 
         assert _license_link(collection) == (
-            "[Javno dostopni podatki, Ministrstvo za kmetijstvo Republike Slovenije]"
-            "(https://rkg.gov.si/vstop/)"
+            "[Public data, no use restrictions, cite the source (Javno dostopni podatki, "
+            "ni omejitve uporabe, citiranje vira obvezno)](https://rkg.gov.si/vstop/)"
         )
+
+
+class TestUnscopedOlmoEarthLicense:
+    def test_an_unscoped_olmoearth_link_is_not_the_dataset_license(self) -> None:
+        from ftw_dataset_tools.api.docs import _license_link
+
+        olmoearth = "https://data.source.coop/olmoearth/olmoearth-v1-3-embeddings/LICENSE.txt"
+        collection = {
+            "license": "other",
+            "links": [
+                {"rel": "license", "href": olmoearth, "title": "OlmoEarth Artifact License"},
+                {"rel": "license", "href": "https://go.planet.com/nicfi-pla-2024"},
+            ],
+        }
+
+        assert "OlmoEarth" not in _license_link(collection)
+        assert "Planet NICFI" in _license_link(collection)
 
 
 class TestGrammar:
