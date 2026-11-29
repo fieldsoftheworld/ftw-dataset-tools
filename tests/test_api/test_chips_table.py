@@ -572,6 +572,26 @@ def test_published_datasets_walks_groups(world: World) -> None:
     ]
 
 
+def test_published_datasets_skips_a_collection_the_root_links(world: World) -> None:
+    # the all-chips collection, linked from the root, whose chips asset is this table
+    folder = world.catalog / "chips"
+    folder.mkdir()
+    chips = {"id": "chips", "assets": {"chips": {"href": "./chips.parquet"}}}
+    (folder / "collection.json").write_text(json.dumps(chips))
+    root = world.catalog / "catalog.json"
+    doc = json.loads(root.read_text())
+    doc["links"].insert(0, {"rel": "child", "href": "./chips/collection.json"})
+    root.write_text(json.dumps(doc))
+
+    assert chips_table.published_datasets(str(root)) == ["bb/bb_2022", "zz/aa_2021"]
+    assert [i.dataset for i in world.inputs()] == ["aa_2021", "bb_2022"]
+
+
+def test_a_catalog_without_datasets_is_an_error(world: World) -> None:
+    with pytest.raises(ChipsTableError, match="doesn't link any datasets"):
+        resolve_inputs(world.catalog / "zz" / "catalog.json")
+
+
 # --------------------------------------------------------------------------- #
 # License categories
 # --------------------------------------------------------------------------- #
