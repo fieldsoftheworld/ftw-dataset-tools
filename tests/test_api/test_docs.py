@@ -1626,8 +1626,8 @@ class TestFieldCounts:
         write_docs(tmp_path, coll_path, chips, filtered, [], {})
 
         expected = (
-            "2 field polygons from the source (`ds_fields.parquet`), 1 of which pass the class "
-            "filter (`ds_fields_filtered.parquet`) and make the masks"
+            "2 field polygons from the source (`ds_fields.parquet`), 1 of which passes the "
+            "class filter (`ds_fields_filtered.parquet`) and makes the masks"
         )
         readme = (tmp_path / "README.md").read_text()
         assert f"This collection holds 2 chips and {expected}." in readme
@@ -1669,6 +1669,31 @@ class TestFieldCounts:
             "lies under other fields, leaving 2 (`ds_fields_filtered.parquet`) that make the masks"
         ) in readme
         assert "class filter" not in readme
+
+    def test_a_drop_that_found_nothing_credits_no_class_filter(self, tmp_path: Path) -> None:
+        import geopandas as gpd
+        from shapely.geometry import box
+
+        from ftw_dataset_tools.api import hidden_fields
+        from ftw_dataset_tools.api.docs import write_docs
+
+        coll_path, chips, fields = _collection_dir(tmp_path)
+        gpd.GeoDataFrame(
+            {"id": [1, 2]}, geometry=[box(0, 0, 1, 1), box(1, 0, 2, 1)], crs="EPSG:4326"
+        ).to_parquet(fields)
+        filtered = tmp_path / "ds_fields_filtered.parquet"
+        hidden_fields.drop_hidden_fields(fields, filtered)
+        doc = json.loads(coll_path.read_text())
+        doc["assets"]["fields_filtered"] = {"href": "./ds_fields_filtered.parquet"}
+        coll_path.write_text(json.dumps(doc))
+        write_docs(tmp_path, coll_path, chips, filtered, [], {})
+
+        readme = (tmp_path / "README.md").read_text()
+        assert (
+            "2 field polygons from the source (`ds_fields.parquet`), all of them in "
+            "`ds_fields_filtered.parquet` and used for the masks"
+        ) in readme
+        assert "class filter" not in readme and "left out" not in readme
 
     def test_class_filter_and_hidden_fields_are_counted_apart(self, tmp_path: Path) -> None:
         from ftw_dataset_tools.api.docs import write_docs

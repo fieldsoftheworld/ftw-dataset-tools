@@ -740,9 +740,15 @@ def _field_count(stats: dict) -> str | None:
     if int((stats.get("hidden_fields") or {}).get("dropped", 0)):
         return _field_count_without_hidden(stats)
     if total is not None and all_file:
+        if not stats.get("class_filtered"):  # hidden fields were looked for, none dropped
+            return (
+                f"{_polygons(total)} from the source (`{all_file}`), all of them in "
+                f"`{used_file}` and used for the masks"
+            )
+        verbs = ("passes", "makes") if used == 1 else ("pass", "make")
         return (
             f"{_polygons(total)} from the source (`{all_file}`), {used:,} of which "
-            f"pass the class filter (`{used_file}`) and make the masks"
+            f"{verbs[0]} the class filter (`{used_file}`) and {verbs[1]} the masks"
         )
     if stats.get("class_filtered"):
         verbs = ("passes", "makes") if used == 1 else ("pass", "make")
