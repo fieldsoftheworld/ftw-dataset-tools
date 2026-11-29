@@ -764,7 +764,8 @@ def _field_count_without_hidden(stats: dict) -> str:
         steps.append(f"{_polygons(total)} from the source (`{all_file}`)")
     if stats.get("class_filtered") and passed is not None:
         steps.append(f"{passed:,} of which pass the class filter")
-    steps.append(f"{dropped:,} hidden under other fields left out")
+    lie = "it lies" if dropped == 1 else "they lie"
+    steps.append(f"{dropped:,} left out because {lie} under other fields")
     verb = "makes" if used == 1 else "make"
     return f"{', '.join(steps)}, leaving {used:,} (`{used_file}`) that {verb} the masks"
 
@@ -935,12 +936,14 @@ def _hidden_fields_note(stats: dict) -> str | None:
     if not hidden:
         return None
     count, share = int(hidden.get("dropped", 0)), float(hidden.get("share", 0))
-    fields = "field was" if count == 1 else "fields were"
+    fields, each, them = (
+        ("field was", "it", "it") if count == 1 else ("fields were", "each", "them")
+    )
     return (
         f"{count:,} {fields} left out of the masks, boundary lines, per-chip outlines and "
-        f"chip statistics because at least {share:.0%} of each lay under fields drawn over "
+        f"chip statistics because at least {share:.0%} of {each} lay under fields drawn over "
         "it in the instance mask (duplicate or nested polygons it could not show). The "
-        "full fields table (`fields`) still has them."
+        f"full fields table (`fields`) still has {them}."
     )
 
 
@@ -1475,7 +1478,10 @@ def _cell(value: Any) -> str:
 
 
 def _query_block(title: str, sql: str, rows: list[tuple]) -> str:
-    lines = [f"### {title}", "", "```sql", sql + ";"]
+    lines = [f"### {title}", "", "```sql"]
+    if "ST_" in sql:  # a fresh DuckDB session doesn't have the spatial functions
+        lines.append("INSTALL spatial; LOAD spatial;")
+    lines.append(sql + ";")
     if rows:
         lines += [f"-- result: {' | '.join(_cell(v) for v in row)}" for row in rows[:RESULT_ROWS]]
         if len(rows) > RESULT_ROWS:
