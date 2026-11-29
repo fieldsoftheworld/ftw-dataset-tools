@@ -8,7 +8,8 @@ documents instead, and leave everything else in them as it was:
 - ``chip_item_properties`` and ``update_item``: the ``ftw:admin*`` properties of each
   chip item, from the chips file;
 - ``update_collection``: the chips asset's size and columns, the GAUL link, the field
-  embeddings asset with its links, the field assets as their files now are (which
+  embeddings asset with its links, the dataset's license link titled with the name of its
+  terms (``chips_table.license_label``), the field assets as their files now are (which
   may have gained crop names, see ``crop_names.add_crop_names``), and a record of the
   backfill in ``ftw:config``;
 - ``rewrite_docs``: the styles, README.md and AGENTS.md, measured from the updated files,
@@ -262,7 +263,13 @@ def _update_collection(
     field_files = _checked_field_files(doc, field_files, crop_names)
     checksum = refresh_parquet_asset(doc, "chips", chips_file)
     _refresh_field_assets(doc, field_files, crop_names)
-    doc["links"] = [link for link in doc.get("links", []) if not _is_backfill_link(link)]
+    doc["links"] = [
+        stac.titled_license_link(link, doc.get("license"))
+        if stac.is_dataset_license_link(link)
+        else link
+        for link in doc.get("links", [])
+        if not _is_backfill_link(link)
+    ]
     doc.get("assets", {}).pop(stac.FIELD_EMBEDDINGS_ASSET, None)
 
     new_links = [stac.gaul_link().to_dict()] if admin_names_added else []

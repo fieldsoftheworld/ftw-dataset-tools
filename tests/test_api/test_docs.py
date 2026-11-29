@@ -968,7 +968,8 @@ class TestLicenseLink:
 
         text = _readme_provenance(collection, {})
 
-        assert f"[Non-commercial use only]({nma})" in text
+        title = "Non-commercial use only (National Paying Agency, Lithuania)"
+        assert f"- Field polygon license: [{title}]({nma})" in text
 
     def test_other_license_with_untitled_rel_link_uses_a_generic_title(self) -> None:
         from ftw_dataset_tools.api.docs import _readme_provenance
@@ -989,7 +990,7 @@ class TestLicenseLink:
 
         text = _readme_provenance(collection, {})
 
-        assert "License: other" in text
+        assert "Field polygon license: other" in text
         assert "[other]" not in text
 
     def test_agents_overview_links_the_license_too(self) -> None:
@@ -999,7 +1000,45 @@ class TestLicenseLink:
 
         agents = render_agents(collection, _stats(), [])
 
-        assert "[CC0-1.0](https://spdx.org/licenses/CC0-1.0.html)" in agents
+        assert "Field polygon license: [CC0-1.0](https://spdx.org/licenses/CC0-1.0.html)." in agents
+
+    def test_the_license_line_leaves_out_the_embeddings_license(self) -> None:
+        from ftw_dataset_tools.api.docs import _license_link
+
+        collection = {
+            "license": "other",
+            "links": [
+                {
+                    "rel": "license",
+                    "href": "https://x.example/olmoearth",
+                    "title": "OlmoEarth Artifact License",
+                    "ftw:applies_to": "field_embeddings",
+                },
+                {"rel": "license", "href": "https://rkg.gov.si/vstop/", "title": "License"},
+            ],
+        }
+
+        assert _license_link(collection) == (
+            "[Public data, no use restrictions, cite the source (Javno dostopni podatki, "
+            "ni omejitve uporabe, citiranje vira obvezno)](https://rkg.gov.si/vstop/)"
+        )
+
+
+class TestUnscopedOlmoEarthLicense:
+    def test_an_unscoped_olmoearth_link_is_not_the_dataset_license(self) -> None:
+        from ftw_dataset_tools.api.docs import _license_link
+
+        olmoearth = "https://data.source.coop/olmoearth/olmoearth-v1-3-embeddings/LICENSE.txt"
+        collection = {
+            "license": "other",
+            "links": [
+                {"rel": "license", "href": olmoearth, "title": "OlmoEarth Artifact License"},
+                {"rel": "license", "href": "https://go.planet.com/nicfi-pla-2024"},
+            ],
+        }
+
+        assert "OlmoEarth" not in _license_link(collection)
+        assert "Planet NICFI" in _license_link(collection)
 
 
 class TestGrammar:
