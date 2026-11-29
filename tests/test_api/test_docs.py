@@ -1601,7 +1601,7 @@ class TestCropShares:
         assert stats["crop_basis"] == "chips"
         assert stats["top_crops"] == [(3301010101, "Winter wheat", pytest.approx(0.5))]
         assert (
-            "These classes are the dominant crop of the most chips. Each share is of all chips; "
+            "These classes are dominant in the most chips. Each share is of all chips; "
             "together these classes are dominant in 50.0% of them"
         ) in docs._readme_crops(stats)
 

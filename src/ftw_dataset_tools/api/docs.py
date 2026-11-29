@@ -1050,7 +1050,7 @@ def _readme_crops(stats: dict) -> str:
     covered = sum(share for _, _, share in crops)
     if stats.get("crop_basis") == "chips":
         lead = (
-            "These classes are the dominant crop of the most chips. Each share is of "
+            "These classes are dominant in the most chips. Each share is of "
             f"all chips; together these classes are dominant in {covered:.1%} of them:"
         )
     else:
