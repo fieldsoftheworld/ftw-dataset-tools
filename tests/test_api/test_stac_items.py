@@ -211,3 +211,46 @@ class TestWriteItem:
 
         rels = [link["rel"] for link in json.loads(path.read_text())["links"]]
         assert "self" not in rels
+
+
+class TestWriteItemAtomic:
+    """A write killed part-way leaves the previous item, not a truncated one."""
+
+    def test_an_interrupted_write_keeps_the_old_item(self, tmp_path: Path, monkeypatch) -> None:
+        from ftw_dataset_tools.api import stac_items
+        from ftw_dataset_tools.api.stac_items import write_item
+
+        item, path = _parent(tmp_path)
+        write_item(item, path)
+        before = path.read_text()
+        real_write_text = Path.write_text
+
+        def killed_mid_write(self: Path, text: str, *args, **kwargs) -> int:
+            real_write_text(self, text[: len(text) // 2], *args, **kwargs)
+            raise KeyboardInterrupt
+
+        item.properties["changed"] = True
+        monkeypatch.setattr(Path, "write_text", killed_mid_write)
+        with pytest.raises(KeyboardInterrupt):
+            write_item(item, path)
+        monkeypatch.undo()
+
+        assert path.read_text() == before
+        assert json.loads(before)["id"] == item.id
+        assert list(path.parent.glob(".*.tmp")) == []
+        assert stac_items.write_item(item, path) == path
+        assert json.loads(path.read_text())["properties"]["changed"] is True
+
+    def test_a_read_only_item_is_refused(self, tmp_path: Path) -> None:
+        import stat
+
+        from ftw_dataset_tools.api.stac_items import write_item
+
+        item, path = _parent(tmp_path)
+        write_item(item, path)
+        path.chmod(stat.S_IRUSR)
+        try:
+            with pytest.raises(PermissionError):
+                write_item(item, path)
+        finally:
+            path.chmod(stat.S_IRUSR | stat.S_IWUSR)

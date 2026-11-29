@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import threading
 from pathlib import Path  # noqa: TC003 - used at runtime for path operations
 from urllib.parse import unquote, urlparse
 
@@ -73,8 +74,25 @@ def write_item(item: pystac.Item, path: Path) -> Path:
             asset["href"] = _relativize(href, base)
 
     base.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(document, indent=2) + "\n")
+    _write_atomic(path, json.dumps(document, indent=2) + "\n")
     return path
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Write ``text`` to a hidden file beside ``path``, then move it over ``path``.
+
+    A process killed mid-write leaves the old file (or none) instead of a truncated one.
+    A read-only ``path`` is refused, as a plain write would refuse it.
+    """
+    if path.exists() and not os.access(path, os.W_OK):
+        raise PermissionError(f"{path} is read-only")
+    scratch = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        scratch.write_text(text)
+        scratch.replace(path)
+    except BaseException:
+        scratch.unlink(missing_ok=True)
+        raise
 
 
 def update_parent_item(

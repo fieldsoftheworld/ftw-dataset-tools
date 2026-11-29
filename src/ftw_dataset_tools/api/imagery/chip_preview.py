@@ -99,9 +99,10 @@ def _slot_rank(
     nodata = quarter_nodata(properties, chip_dir, chip_id, slot)
     if nodata is None:
         return (math.inf, order)
+    # Rounded so float error can't decide the margin: 10.1 - 10 must equal 0.1.
     if slot == QUARTER_PREVIEW_ORDER[0]:
-        return (nodata - PREVIEW_QUARTER_TOLERANCE_PCT, len(THUMBNAIL_SLOTS))
-    return (nodata, order)
+        return (round(nodata - PREVIEW_QUARTER_TOLERANCE_PCT, 6), len(THUMBNAIL_SLOTS))
+    return (round(nodata, 6), order)
 
 
 def best_slot_preview(

@@ -136,6 +136,13 @@ class TestBestSlotPreview:
         chip_dir = mosaic_chip(tmp_path, {"q1": 1.0, "q2": 0.0, "q3": q3, "q4": 0.5})
         assert best_slot_preview(chip_dir, CHIP, _props(chip_dir)) == expected
 
+    @pytest.mark.parametrize(("q3", "best"), [(10.01, 0.01), (10.1, 0.1), (10.3, 0.3)])
+    def test_a_decimal_gap_of_exactly_the_tolerance_moves(
+        self, tmp_path: Path, q3: float, best: float
+    ) -> None:
+        chip_dir = mosaic_chip(tmp_path, {"q1": 50.0, "q2": best, "q3": q3, "q4": 50.0})
+        assert best_slot_preview(chip_dir, CHIP, _props(chip_dir)) == "q2"
+
     def test_without_q3_the_clearest_quarter_wins(self, tmp_path: Path) -> None:
         chip_dir = mosaic_chip(
             tmp_path, {"q1": 3.0, "q2": 2.5, "q3": 0.0, "q4": 3.0}, slots=("q1", "q2", "q4")

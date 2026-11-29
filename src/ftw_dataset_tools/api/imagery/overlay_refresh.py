@@ -29,11 +29,12 @@ for its quarters' nodata. The rule:
   The cost: a rebuild within that skew of the stamp does not read as newer, so it is
   missed for as long as the clocks disagree.
 
-The on-disk state only changes once the item is written: the overlay is drawn to a
-hidden temporary file, the item is written, and only then is the file moved into
-place (or the old overlay removed). An error, or an interrupt between those steps,
-leaves the chip stale, so the next run repairs it. The item write itself is not
-atomic: a process killed during it can leave the item JSON truncated. A temporary
+A chip only reads as done once its item is written, last: the overlay is drawn to a
+hidden temporary file, dated before the mask and moved into place (or the old overlay
+removed), then the item is written and only then is the overlay dated now. An error,
+or an interrupt between those steps, leaves an overlay older than its mask (or none),
+or an item still naming the old slot, so the chip stays stale and the next run
+repairs it. Item JSON is written atomically, so an interrupt never truncates it. A temporary
 file left by an interrupt is removed the next time its chip goes through this pass
 (every chip in the download workflow; the chips skipped as already rendered in the
 preview workflow).
@@ -224,12 +225,18 @@ def _draw(task: _RedrawTask) -> Path | None:
 
 
 def _install(task: _RedrawTask, scratch: Path) -> None:
-    """Point the item at the new overlay, write it, then move the overlay into place."""
-    overlay = _overlay(task.chip_dir, task.chip_id)
+    """Move the new overlay into place, still stale, then write the item and date it now.
+
+    Until the item is written the overlay is dated before the mask, so an interrupt
+    leaves the chip stale (see the module docstring).
+    """
+    overlay, mask = _overlay(task.chip_dir, task.chip_id), _mask(task.chip_dir, task.chip_id)
     set_thumbnail(task.item, task.slot, overlay, file_info_from=scratch, checksums=task.checksums)
-    write_item(task.item, task.item_path)
+    stale = (_mtime(mask) or 0.0) - 1.0
+    os.utime(scratch, (stale, stale))
     scratch.replace(overlay)
-    _stamp([overlay], _mask(task.chip_dir, task.chip_id))
+    write_item(task.item, task.item_path)
+    _stamp([overlay], mask)
 
 
 def _fall_back_to_plain(task: _RedrawTask) -> None:
@@ -241,8 +248,8 @@ def _fall_back_to_plain(task: _RedrawTask) -> None:
     chip_dir, chip_id = task.chip_dir, task.chip_id
     base = _slot_image(chip_dir, chip_id, task.slot)
     set_thumbnail(task.item, task.slot, base, checksums=task.checksums)
-    write_item(task.item, task.item_path)
     _overlay(chip_dir, chip_id).unlink(missing_ok=True)
+    write_item(task.item, task.item_path)
     best = _slot_image(chip_dir, chip_id, best_slot_preview(chip_dir, chip_id))
     _stamp([base, best], _mask(chip_dir, chip_id))
 

@@ -6,7 +6,7 @@ import os
 import threading
 import time
 from datetime import UTC, datetime
-from pathlib import Path  # noqa: TC003 - used at runtime in helpers
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -765,6 +765,8 @@ class TestQuarterPreviewMoves:
         chip_dir = _chip(tmp_path)
         _old_overlay(chip_dir)
         os.utime(chip_dir / f"{CHIP}_overlay.webp")  # fresh, so only the slot could move it
+        for slot in ("q1", "q3"):  # quarter previews too, so only the scene shortcut skips it
+            Image.new("RGB", (32, 32)).save(chip_dir / f"{CHIP}_{slot}_image_s2.webp", "WEBP")
         (chip_dir / f"{CHIP}.json").write_text("not json")
         assert not quarter_preview_moves(chip_dir / f"{CHIP}.json")
 
@@ -837,3 +839,41 @@ class TestQuarterPreviewMoves:
         assert redraw_catalog_previews(tmp_path, workers=1).redrawn == 1
         assert _thumbnail(stays, CHIP_M).extra_fields[PREVIEW_SLOT_FIELD] == "q3"
         assert _thumbnail(moves, "chip_far").extra_fields[PREVIEW_SLOT_FIELD] == "q1"
+
+    @pytest.mark.parametrize("step", ["move", "item"])
+    def test_an_interrupted_move_is_repaired(self, tmp_path: Path, step: str) -> None:
+        """Killed while moving the overlay in, or while writing the item after it."""
+        chip_dir = mosaic_chip(tmp_path, {"q1": 0.0, "q2": 50.0, "q3": 100.0, "q4": 50.0})
+        target = (
+            patch.object(Path, "replace", side_effect=KeyboardInterrupt)
+            if step == "move"
+            else patch.object(overlay_refresh, "write_item", side_effect=KeyboardInterrupt)
+        )
+        with target, pytest.raises(KeyboardInterrupt):
+            redraw_catalog_previews(tmp_path, workers=1)
+
+        assert _thumbnail(chip_dir, CHIP_M).extra_fields[PREVIEW_SLOT_FIELD] == "q3"
+        again = redraw_catalog_previews(tmp_path, workers=1)
+        assert (again.redrawn, again.failed) == (1, 0)
+        thumbnail = _thumbnail(chip_dir, CHIP_M)
+        overlay = chip_dir / f"{CHIP_M}_overlay.webp"
+        assert thumbnail.extra_fields[PREVIEW_SLOT_FIELD] == "q1"
+        assert thumbnail.extra_fields["file:size"] == overlay.stat().st_size
+        assert _near(_overlay_colour(chip_dir, CHIP_M), "q1")
+        assert not overlay_is_stale(chip_dir, CHIP_M)
+        assert redraw_catalog_previews(tmp_path, workers=1).redrawn == 0
+
+    def test_an_interrupted_item_write_on_a_scene_chip_is_repaired(self, tmp_path: Path) -> None:
+        """The overlay was moved in but the item not written: it stays older than the mask."""
+        chip_dir = _chip(tmp_path)
+        _old_overlay(chip_dir)
+        with (
+            patch.object(overlay_refresh, "write_item", side_effect=KeyboardInterrupt),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            redraw_catalog_previews(tmp_path, workers=1)
+        overlay = chip_dir / f"{CHIP}_overlay.webp"
+        assert overlay.read_bytes() != b"old overlay"  # the new one is in place
+        assert overlay_is_stale(chip_dir, CHIP)
+        assert redraw_catalog_previews(tmp_path, workers=1).redrawn == 1
+        assert _thumbnail(chip_dir).extra_fields["file:size"] == overlay.stat().st_size
