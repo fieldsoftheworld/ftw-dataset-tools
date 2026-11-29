@@ -142,8 +142,8 @@ class TestCollectStats:
         assert stats["hidden_fields"]["dropped"] == 1
         line = (
             "1 field was left out of the masks, boundary lines, per-chip outlines and chip "
-            "statistics because at least 95% of it lay under fields drawn over it in the "
-            "instance mask (duplicate or nested polygons it could not show). The full fields "
+            "statistics because at least 95% of it lies under fields drawn over it in the "
+            "instance mask (duplicate or nested polygons the mask can't show). The full fields "
             "table (`fields`) still has it."
         )
         assert line in render_agents({"title": "T", "links": []}, stats, [])
@@ -165,8 +165,21 @@ class TestCollectStats:
 
         text = render_agents({"title": "T", "links": []}, stats, [])
         assert "2 fields were left out" in text
-        assert "at least 95% of each lay under" in text
+        assert "at least 95% of each lies under" in text
         assert "still has them." in text
+        assert "2 left out because they lie under other fields" in text
+
+    def test_nothing_dropped_says_nothing(self, tmp_path: Path) -> None:
+        from ftw_dataset_tools.api import hidden_fields
+        from ftw_dataset_tools.api.docs import collect_stats, render_agents
+
+        _, chips, fields = _collection_dir(tmp_path)
+        hidden_fields.drop_hidden_fields(fields, fields)  # the fixture has no hidden fields
+        stats = collect_stats(tmp_path, chips, fields)
+
+        assert stats["hidden_fields"]["dropped"] == 0
+        text = render_agents({"title": "T", "links": []}, stats, [])
+        assert "left out" not in text
 
     def test_split_type_from_collection_or_config(self, tmp_path: Path) -> None:
         from ftw_dataset_tools.api.docs import collect_stats

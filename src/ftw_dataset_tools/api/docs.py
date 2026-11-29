@@ -737,7 +737,7 @@ def _field_count(stats: dict) -> str | None:
         return f"{_polygons(total)} from the source (`{all_file}`)" if total and all_file else None
     if not used_file:
         return _polygons(used)
-    if stats.get("hidden_fields"):
+    if int((stats.get("hidden_fields") or {}).get("dropped", 0)):
         return _field_count_without_hidden(stats)
     if total is not None and all_file:
         return (
@@ -763,7 +763,7 @@ def _field_count_without_hidden(stats: dict) -> str:
     if total is not None and all_file:
         steps.append(f"{_polygons(total)} from the source (`{all_file}`)")
     if stats.get("class_filtered") and passed is not None:
-        steps.append(f"{passed:,} of which pass the class filter")
+        steps.append(f"{passed:,} of which {'passes' if passed == 1 else 'pass'} the class filter")
     lie = "it lies" if dropped == 1 else "they lie"
     steps.append(f"{dropped:,} left out because {lie} under other fields")
     verb = "makes" if used == 1 else "make"
@@ -933,16 +933,17 @@ def _narrow_field_note(stats: dict, facts: dict) -> str | None:
 def _hidden_fields_note(stats: dict) -> str | None:
     """How many fields were dropped because the instance mask could not show them."""
     hidden = stats.get("hidden_fields")
-    if not hidden:
+    count = int((hidden or {}).get("dropped", 0))
+    if not count:  # the option was on but found nothing to drop
         return None
-    count, share = int(hidden.get("dropped", 0)), float(hidden.get("share", 0))
+    share = float(hidden.get("share", 0))
     fields, each, them = (
         ("field was", "it", "it") if count == 1 else ("fields were", "each", "them")
     )
     return (
         f"{count:,} {fields} left out of the masks, boundary lines, per-chip outlines and "
-        f"chip statistics because at least {share:.0%} of {each} lay under fields drawn over "
-        "it in the instance mask (duplicate or nested polygons it could not show). The "
+        f"chip statistics because at least {share:.0%} of {each} lies under fields drawn over "
+        "it in the instance mask (duplicate or nested polygons the mask can't show). The "
         f"full fields table (`fields`) still has {them}."
     )
 
