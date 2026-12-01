@@ -1640,27 +1640,31 @@ class TestMaskWriteIsAtomic:
         assert output_path.exists()
         assert [p.name for p in tmp_path.iterdir()] == ["mask.tif"]
 
-    def test_overviews_keep_mask_values(self, tmp_path) -> None:
-        """A chip larger than one block gets overviews; they must not average.
-
-        A checkerboard of 0 and 2 averages to 1 (a class it doesn't have) and
-        instance ids 10 and 30 to 20 (an id no field has).
-        """
+    @pytest.mark.parametrize(
+        ("scale", "offset", "dtype", "nodata"),
+        [
+            (2, 0, np.uint8, None),  # semantic classes 0 and 2 would average to 1
+            (20, 10, np.uint32, 0),  # instance ids 10 and 30 would average to 20
+            (0.5, 0, np.float32, None),  # distances 0 and 0.5 would average to 0.25
+        ],
+        ids=["semantic", "instance", "distance"],
+    )
+    def test_overviews_keep_mask_values(self, tmp_path, scale, offset, dtype, nodata) -> None:
+        """A chip larger than one block gets overviews; they must not average."""
         import rasterio
 
         from ftw_dataset_tools.api.masks import _write_mask_raster
 
         _, crs, transform = self._write_args()
-        checker = (np.indices((800, 800)).sum(axis=0) % 2).astype(np.uint8)
-        cases = [(checker * 2, None), (checker.astype(np.uint32) * 20 + 10, 0)]
-        for i, (mask, nodata) in enumerate(cases):
-            output_path = tmp_path / f"mask{i}.tif"
-            _write_mask_raster(mask, output_path, crs, transform, nodata=nodata)
+        checker = np.indices((800, 800)).sum(axis=0) % 2
+        mask = (checker * scale + offset).astype(dtype)
+        output_path = tmp_path / "mask.tif"
+        _write_mask_raster(mask, output_path, crs, transform, nodata=nodata)
 
-            with rasterio.open(output_path) as src:
-                assert src.overviews(1), "an 800 px chip should have overviews"
-                reduced = src.read(1, out_shape=(400, 400))
-            assert set(np.unique(reduced)) <= set(np.unique(mask))
+        with rasterio.open(output_path) as src:
+            assert src.overviews(1), "an 800 px chip should have overviews"
+            reduced = src.read(1, out_shape=(400, 400))
+        assert set(np.unique(reduced)) <= set(np.unique(mask))
 
     def test_failed_write_leaves_no_destination_file(self, tmp_path, monkeypatch) -> None:
         from ftw_dataset_tools.api import masks
