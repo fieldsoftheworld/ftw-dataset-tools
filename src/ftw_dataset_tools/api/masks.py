@@ -1186,8 +1186,11 @@ def _write_mask_raster(
     tmp_path = output_path.with_name(f".{output_path.name}.{os.getpid()}.tmp")
 
     try:
-        # Overviews are left to the COG driver default (OVERVIEWS=AUTO): none for
-        # single-tile chips, built automatically for larger rasters.
+        # The COG driver builds overviews for anything larger than one block (an
+        # 800 px chip is four), and its default resampling averages: class values
+        # blend into other classes and instance ids into ids no field has. Nearest
+        # keeps every overview pixel a value of the full-resolution mask, which
+        # matters because reduced-size reads such as the overlays use the overview.
         with rasterio.open(
             tmp_path,
             "w",
@@ -1201,6 +1204,7 @@ def _write_mask_raster(
             nodata=nodata,
             compress="deflate",
             blocksize=512,
+            overview_resampling="nearest",
         ) as dst:
             dst.write(mask, 1)
             if tags:
