@@ -1640,6 +1640,28 @@ class TestMaskWriteIsAtomic:
         assert output_path.exists()
         assert [p.name for p in tmp_path.iterdir()] == ["mask.tif"]
 
+    def test_overviews_keep_mask_values(self, tmp_path) -> None:
+        """A chip larger than one block gets overviews; they must not average.
+
+        A checkerboard of 0 and 2 averages to 1 (a class it doesn't have) and
+        instance ids 10 and 30 to 20 (an id no field has).
+        """
+        import rasterio
+
+        from ftw_dataset_tools.api.masks import _write_mask_raster
+
+        _, crs, transform = self._write_args()
+        checker = (np.indices((800, 800)).sum(axis=0) % 2).astype(np.uint8)
+        cases = [(checker * 2, None), (checker.astype(np.uint32) * 20 + 10, 0)]
+        for i, (mask, nodata) in enumerate(cases):
+            output_path = tmp_path / f"mask{i}.tif"
+            _write_mask_raster(mask, output_path, crs, transform, nodata=nodata)
+
+            with rasterio.open(output_path) as src:
+                assert src.overviews(1), "an 800 px chip should have overviews"
+                reduced = src.read(1, out_shape=(400, 400))
+            assert set(np.unique(reduced)) <= set(np.unique(mask))
+
     def test_failed_write_leaves_no_destination_file(self, tmp_path, monkeypatch) -> None:
         from ftw_dataset_tools.api import masks
 
