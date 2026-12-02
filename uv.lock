@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.12'",
@@ -802,6 +802,7 @@ dependencies = [
     { name = "geoarrow-pyarrow" },
     { name = "geopandas" },
     { name = "geoparquet-io" },
+    { name = "httpx" },
     { name = "matplotlib" },
     { name = "numpy" },
     { name = "obstore" },
@@ -846,6 +847,7 @@ requires-dist = [
     { name = "geoarrow-pyarrow", specifier = ">=0.2.0" },
     { name = "geopandas", specifier = ">=1.0.0" },
     { name = "geoparquet-io", specifier = ">=0.9.0" },
+    { name = "httpx", specifier = ">=0.28.1" },
     { name = "matplotlib", specifier = ">=3.7.0" },
     { name = "numpy", specifier = ">=1.24.0" },
     { name = "obstore", specifier = ">=0.8" },

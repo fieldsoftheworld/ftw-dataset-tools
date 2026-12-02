@@ -24,6 +24,7 @@ COMMAND_MODULES = (
     "create_subset",
     "dedupe_fields",
     "download_images",
+    "planet_basemaps",
     "export_coco",
     "get_grid",
     "inspect_fields",
