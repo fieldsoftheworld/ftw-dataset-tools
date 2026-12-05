@@ -75,7 +75,7 @@ from ftw_dataset_tools.api.source import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from ftw_dataset_tools.api.config import DatasetConfig
     from ftw_dataset_tools.api.source import SourceRecord
@@ -1041,7 +1041,7 @@ def stage_masks(ctx: PipelineContext) -> None:
         _log_skipped_masks(mask_type, mask_result)
 
     if masks_cfg.field_vectors:
-        _write_chip_fields(ctx, masks_cfg)
+        _write_chip_fields(ctx, masks_cfg, chip_dirs.values())
     elif removed := chip_fields.remove_chip_fields(ctx.output_dir):
         logger.info(f"Removed {removed} field outline file(s) from an earlier run")
 
@@ -1054,11 +1054,14 @@ def stage_masks(ctx: PipelineContext) -> None:
         )
 
 
-def _write_chip_fields(ctx: PipelineContext, masks_cfg: config_module.MasksConfig) -> None:
+def _write_chip_fields(
+    ctx: PipelineContext, masks_cfg: config_module.MasksConfig, chip_dirs: Iterable[Path]
+) -> None:
     logger.info("Writing each chip's field outlines...")
     result = chip_fields.write_chip_fields(
         ctx.field_polygons_path,
         ctx.output_dir,
+        chip_dirs,
         skip_existing=masks_cfg.skip_existing,
         workers=masks_cfg.workers or 8,
     )
