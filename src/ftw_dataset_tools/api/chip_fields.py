@@ -12,6 +12,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import duckdb
 import numpy as np
@@ -31,6 +32,9 @@ from ftw_dataset_tools.api.geo import (
 )
 from ftw_dataset_tools.api.logging_config import get_logger
 from ftw_dataset_tools.api.masks import MaskType
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 logger = get_logger(__name__)
 
@@ -52,6 +56,8 @@ class ChipFieldsResult:
     no_mask: list[str] = field(default_factory=list)
     # (chip, reason) for chips whose outlines could not be written
     failed: list[tuple[str, str]] = field(default_factory=list)
+    # chip folders on disk that aren't in the chips table, e.g. from an earlier run
+    not_in_table: int = 0
 
 
 def chip_fields_path(chip_dir: Path) -> Path:
@@ -270,28 +276,39 @@ def _write_chip(source: _Source, chip_dir: Path, mask_path: Path) -> tuple[str, 
 def write_chip_fields(
     fields_file: Path | str,
     collection_dir: Path | str,
+    chip_dirs: Iterable[Path],
     *,
     skip_existing: bool = False,
     workers: int = 8,
 ) -> ChipFieldsResult:
-    """Write ``<chip>_fields.parquet`` beside the masks of every chip under ``collection_dir``.
+    """Write ``<chip>_fields.parquet`` beside the masks of each chip in ``chip_dirs``.
 
+    ``chip_dirs`` are the chips table's chips, as the masks stage built them. Other chip
+    folders under ``collection_dir`` (left by a run that kept different chips) are left
+    alone and counted in ``not_in_table``, so they don't get outlines that look current.
     ``fields_file`` is the GeoParquet the masks were burned from. A chip without a mask
     gets no file. With ``skip_existing`` a file newer than its chip's mask and than
     ``fields_file`` is kept. A chip whose outlines fail is reported in ``failed``.
     """
-    # Imported here: api.imagery's package init imports stac, which imports this module.
-    from ftw_dataset_tools.api.imagery.catalog_ops import iter_chip_dirs
-
     fields_file = Path(fields_file)
     if not fields_file.is_file():
         raise ChipFieldsError(f"Cannot read {fields_file}: no such file")
-    chip_dirs = iter_chip_dirs(Path(collection_dir))
+    chip_dirs = sorted(set(chip_dirs))
     plans = [_plan(d, fields_file, skip_existing) for d in chip_dirs]
     todo = [(d, mask) for d, (step, mask) in zip(chip_dirs, plans, strict=True) if step == "write"]
     written = _write_chips(fields_file, todo, workers)
     outcomes = [written.get(d, (step, "")) for d, (step, _) in zip(chip_dirs, plans, strict=True)]
-    return _tally(chip_dirs, outcomes)
+    result = _tally(chip_dirs, outcomes)
+    result.not_in_table = _count_not_in_table(Path(collection_dir), chip_dirs)
+    return result
+
+
+def _count_not_in_table(collection_dir: Path, chip_dirs: list[Path]) -> int:
+    # Imported here: api.imagery's package init imports stac, which imports this module.
+    from ftw_dataset_tools.api.imagery.catalog_ops import iter_chip_dirs
+
+    wanted = {d.resolve() for d in chip_dirs}
+    return sum(d.resolve() not in wanted for d in iter_chip_dirs(collection_dir))
 
 
 def _write_chips(
@@ -337,6 +354,11 @@ def remove_chip_fields(collection_dir: Path | str) -> int:
 def summary_lines(result: ChipFieldsResult) -> list[str]:
     """What a run reports about the outlines, shared by `ftwd run` and create-masks."""
     lines = [f"Field outlines: {result.written} written, {result.skipped} kept"]
+    if result.not_in_table:
+        lines.append(
+            f"Field outlines: {result.not_in_table} chip folder(s) not in the chips table "
+            "left as they are"
+        )
     if result.no_mask:
         lines.append(f"Field outlines: {len(result.no_mask)} chip(s) have no mask to cut to")
     if result.failed:

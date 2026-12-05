@@ -1241,6 +1241,33 @@ class TestMasksStage:
         # Field outlines are on by default and sit beside the masks.
         assert (paths["semantic_2class"].parent / "cell_001_2024_fields.parquet").is_file()
 
+    def test_no_field_outlines_for_a_chip_not_in_the_table(
+        self, sample_geoparquet_4326: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A chip folder an earlier run left keeps its files and gets no fresh outlines."""
+        config = _config(
+            sample_geoparquet_4326,
+            tmp_path / "out",
+            year=2024,
+            stages={"masks": {"mask_types": ["semantic_2_class"], "workers": 1}},
+        )
+        ctx = pipeline.build_context(config)
+        self._write_stage_inputs(ctx)
+        pipeline.stage_masks(ctx)
+        chip = ctx.chips_base_dir / "other" / "cell_001_2024"
+        stale = chip.with_name("cell_999_2024")
+        stale.mkdir()
+        mask = stale / "cell_999_2024_semantic_2_class.tif"
+        mask.write_bytes((chip / "cell_001_2024_semantic_2_class.tif").read_bytes())
+
+        with caplog.at_level("INFO"):
+            pipeline.stage_masks(ctx)
+
+        assert (chip / "cell_001_2024_fields.parquet").is_file()
+        assert not (stale / "cell_999_2024_fields.parquet").exists()
+        assert mask.is_file()
+        assert "1 chip folder(s) not in the chips table" in caplog.text
+
     def test_matches_create_masks_when_year_is_derived(self, tmp_path: Path) -> None:
         """Without a year, the pipeline and create-masks write the same chip layout."""
         import shutil
@@ -2983,7 +3010,7 @@ class TestUniqueFieldIds:
         monkeypatch.setattr(chip_fields, "summary_lines", lambda _result: [])
         monkeypatch.setattr(field_embeddings, "is_current", lambda *_a, **_k: False)
         monkeypatch.setattr(field_embeddings, "add_field_embeddings", embeddings)
-        pipeline._write_chip_fields(ctx, ctx.config.stages.masks)
+        pipeline._write_chip_fields(ctx, ctx.config.stages.masks, [])
         pipeline._add_field_embeddings(ctx)
         assert seen == {"outlines": filtered, "embeddings": full}
         for ids in seen.values():

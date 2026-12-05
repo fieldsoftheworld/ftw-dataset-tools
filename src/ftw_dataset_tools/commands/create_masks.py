@@ -247,8 +247,21 @@ def create_masks_cmd(
                 click.echo(f"  ... and {len(result.masks_skipped) - 10} more")
 
         if field_vectors:
+            # The masks' chips, so folders of chips no longer in the table get no outlines.
+            chip_dirs = masks.build_chip_dirs(
+                chips_file,
+                stac.chips_base_dir_for(output_dir),
+                min_coverage=min_coverage,
+                year=year,
+                grid_id_col=grid_id_col,
+                coverage_col=coverage_col,
+            )
             outlines = chip_fields.write_chip_fields(
-                boundaries_file, output_dir, skip_existing=skip_existing, workers=num_workers or 8
+                boundaries_file,
+                output_dir,
+                chip_dirs.values(),
+                skip_existing=skip_existing,
+                workers=num_workers or 8,
             )
             for line in chip_fields.summary_lines(outlines):
                 click.echo(f"  {line}")

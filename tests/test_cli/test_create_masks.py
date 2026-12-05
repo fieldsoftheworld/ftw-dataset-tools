@@ -202,6 +202,38 @@ class TestCreateMasksCommand:
         item = json.loads(outlines.with_name("grid_001_2024.json").read_text())
         assert ("field_boundaries" in item["assets"]) is (not flag)
 
+    def test_no_field_outlines_for_a_chip_not_in_the_table(
+        self,
+        sample_chips_with_coverage: Path,
+        sample_boundaries_geoparquet: Path,
+        sample_boundary_lines_geoparquet: Path,
+        tmp_path: Path,
+    ) -> None:
+        out = tmp_path / "masks"
+        args = _create_masks_args(
+            sample_chips_with_coverage,
+            sample_boundaries_geoparquet,
+            sample_boundary_lines_geoparquet,
+            out,
+            "--year",
+            "2024",
+        )
+        assert CliRunner().invoke(cli, args).exit_code == 0
+        chip = out / "chips" / "other" / "grid_001_2024"
+        # An earlier run's chip the table no longer has, with its mask still on disk.
+        stale = chip.with_name("grid_999_2024")
+        stale.mkdir()
+        mask = next(chip.glob("grid_001_2024_*.tif"))
+        mask_copy = stale / mask.name.replace("grid_001", "grid_999")
+        mask_copy.write_bytes(mask.read_bytes())
+
+        result = CliRunner().invoke(cli, args)
+
+        assert result.exit_code == 0, result.output
+        assert (chip / "grid_001_2024_fields.parquet").is_file()
+        assert not (stale / "grid_999_2024_fields.parquet").exists()
+        assert "1 chip folder(s) not in the chips table" in result.output
+
     def test_boundary_width_reaches_the_masks(
         self,
         sample_chips_with_coverage: Path,
