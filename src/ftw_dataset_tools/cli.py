@@ -11,6 +11,7 @@ from ftw_dataset_tools.commands.cli_logging import configure_cli_logging
 COMMAND_MODULES = (
     "add_field_embeddings",
     "add_land_cover",
+    "background_candidates",
     "chips_land_cover",
     "chips_table",
     "chips_tiles",
@@ -30,6 +31,7 @@ COMMAND_MODULES = (
     "inspect_fields",
     "redraw_previews",
     "run",
+    "select_background",
     "select_images",
 )
 _COMMANDS = {module.replace("_", "-"): module for module in COMMAND_MODULES}

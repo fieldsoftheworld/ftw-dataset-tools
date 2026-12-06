@@ -546,8 +546,11 @@ def reprojector(src_crs: CRS | str, dst_crs: CRS | str) -> Callable[[np.ndarray]
     transformer = Transformer.from_crs(src_crs, dst_crs, always_xy=True)
 
     def apply(coords: np.ndarray) -> np.ndarray:
-        x, y = transformer.transform(coords[:, 0], coords[:, 1])
-        return np.column_stack([x, y])
+        # pyproj takes a one-element array for a scalar point, which NumPy deprecates;
+        # a second copy of the point keeps it on the array path.
+        padded = np.vstack([coords, coords]) if len(coords) == 1 else coords
+        x, y = transformer.transform(padded[:, 0], padded[:, 1])
+        return np.column_stack([x, y])[: len(coords)]
 
     return apply
 

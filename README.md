@@ -770,6 +770,51 @@ at any zoom. `--thumbnail` renders `--style` over the tiles at `--tiles-url` wit
 [chiitiler](https://github.com/Kanahiro/chiitiler) (`--server`, default
 `http://localhost:13579`) into a WebP, and refuses a blank image.
 
+### background-candidates and select-background
+
+Background chips are grid cells with no field, so their masks are all background.
+`background-candidates` finds them for one dataset: the cells of its region, given as GAUL
+2024 units (an ISO3 code, `gaul1:<code>` or `gaul2:<code>`), plus a sea band of `--band-km`
+(default 2) around it, that no field kept by the class filter overlaps:
+
+```bash
+ftwd background-candidates dk-2023.parquet --region DNK \
+    --class-filter filters/denmark_filter.yaml -o dk_2023_background.parquet
+```
+
+Cells overlapping land outside the region are left out, and so are sea cells nearer other
+land than the region's (the halfway line in shared seas). `--exclude-region` leaves units
+out of the region, such as islands the dataset doesn't cover; regions crossing the
+antimeridian are refused. Polygons with no class count as background. Each cell gets
+`background_class` (`land` when at least 99% of it is on land, `coastal`, or `ocean`),
+`land_pct`, `distance_to_land_km`, `source_polygons` (polygons of any class overlapping
+it), `unfiltered_coverage_pct` (the share they cover) and `distance_to_field_km` (from the
+cell's centre to the bounding-box centre of the nearest polygon of any class), reported only: far
+land can be true background, so leave units the source doesn't cover out of the region instead. Lakes outside every GAUL unit come out as `ocean`.
+
+`select-background` takes one source's candidates across its years. Each cell gets one
+year by a hash of its id, so the years are mixed and a cell appears once; each year takes
+land cells, then coastal, then ocean up to the land and coastal taken. By default it takes
+all of them: there is no default share of background chips, as it is to be decided by an
+experiment. `--target-fraction` caps each year at that share of its chips. `--exclude` lists chip ids to
+leave out (`id`, and `year` to leave one out in that year only), such as chips of other
+datasets. The output has `id`, `source_dataset`, `year`, the candidate columns and
+`stale`.
+
+`--previous` freezes an earlier selection (its committed output): every chip in it is
+kept with its year, and new picks, for a year added to the source or to top up a target,
+come only from cells not in it. A previous chip that is no longer a candidate or is now
+excluded is kept with `stale` set and listed as needing a decision; `--drop-stale` leaves
+those out and prints their ids. Keep the `--exclude` file committed too: chips rejected in
+the visual review and dropped stale chips go into it, so no later run picks them again.
+
+```bash
+ftwd select-background \
+    --candidates at_2022 2022 at_2022_background.parquet 14628 \
+    --candidates at_2023 2023 at_2023_background.parquet 14901 \
+    -o at_background.parquet
+```
+
 ### redraw-previews
 
 Redraw a built dataset's stale chip overlays from the slot previews already on disk:

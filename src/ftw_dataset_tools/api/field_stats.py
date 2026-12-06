@@ -77,6 +77,7 @@ __all__ = [
     "CRSMismatchError",
     "FieldStatsResult",
     "add_field_stats",
+    "fetch_grid_cells",
 ]
 
 
@@ -459,6 +460,25 @@ def _fetch_grid_cells(
         WHERE NOT (bbox.xmin <= {xmax} AND bbox.xmax >= {xmin}
                    AND bbox.ymin <= {ymax} AND bbox.ymax >= {ymin})
     """)
+
+
+def fetch_grid_cells(
+    conn: duckdb.DuckDBPyConnection,
+    bounds: tuple[float, float, float, float],
+    *,
+    grid_source: str = DEFAULT_FTW_GRID_SOURCE,
+    km_size: float = DEFAULT_CHIP_KM_SIZE,
+    min_chip_area: float | None = DEFAULT_MIN_CHIP_AREA,
+) -> int:
+    """Load the remote grid's chips over lon/lat ``bounds`` into table grid_table.
+
+    The chips are cut and joined as the chips stage does, and those below
+    ``min_chip_area`` are dropped. Returns the number of chips loaded.
+    """
+    _fetch_grid_cells(conn, grid_source, bounds, km_size, min_chip_area)
+    if min_chip_area is not None:
+        _drop_undersized_chips(conn, "geometry", min_chip_area, km_size, is_geographic=True)
+    return conn.execute("SELECT COUNT(*) FROM grid_table").fetchone()[0]
 
 
 def _cut_remote_grid(conn: duckdb.DuckDBPyConnection, km_size: float) -> None:

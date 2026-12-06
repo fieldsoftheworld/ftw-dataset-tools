@@ -1087,3 +1087,27 @@ class TestSizeFilterAtUtmSeam:
         """Documented limit: below the default, the seam counts as a cluster edge."""
         lost, _ = self._interior_border_drops(tmp_path, 1)
         assert lost > 0
+
+
+def test_fetch_grid_cells_drops_undersized_chips(tmp_path: Path, monkeypatch) -> None:
+    from ftw_dataset_tools.api import field_stats
+
+    grid = _ftw_grid_source(tmp_path / "grid.parquet")
+    cells = gpd.read_parquet(grid)
+    # A chip clipped to 10 m wide, as at a UTM zone boundary.
+    sliver = gpd.GeoDataFrame(
+        {"gzd": ["33U"], "mgrs_10km": ["33UXP00"], "id": ["ftw-33UXP0600"]},
+        geometry=[box(_SQ_X0 + 6000, _SQ_Y0, _SQ_X0 + 6010, _SQ_Y0 + 2000)],
+        crs=_UTM_CRS,
+    ).to_crs("EPSG:4326")
+    pd.concat([cells, sliver]).to_parquet(grid)
+    gpio.read(str(grid)).add_bbox().write(str(grid))
+    monkeypatch.setattr(field_stats, "configure_source_coop_s3", lambda _conn: None)
+    conn = duckdb.connect()
+    conn.execute("INSTALL spatial; LOAD spatial;")
+
+    count = field_stats.fetch_grid_cells(conn, (-180, -90, 180, 90), grid_source=str(grid))
+
+    ids = {row[0] for row in conn.execute("SELECT id FROM grid_table").fetchall()}
+    assert count == 9
+    assert "ftw-33UXP0600" not in ids
