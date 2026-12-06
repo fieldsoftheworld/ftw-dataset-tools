@@ -849,7 +849,10 @@ class TestSourceCodeFixes:
         assert sorted(cells) == ["ftw-03XUA9800", "ftw-03XVA9800"]
         assert cells["ftw-03XUA9800"][3].equals(_union(SRC_03X[0]))
         assert cells["ftw-03XVA9800"][3].equals(_union(SRC_03X[2]))
-        assert any(m.startswith("Dropped 1 1km cells in 03X") for m in caplog.messages)
+        assert any(
+            m.startswith("Dropped 1 1km slivers in 03X") and "left out of the grid" in m
+            for m in caplog.messages
+        )
 
     def test_miscoded_cells_are_recoded(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -923,3 +926,72 @@ class TestCellCheck:
 
         with pytest.raises(GridCellError):
             create_ftw_grid(tmp_path / "in", tmp_path / "out")
+
+
+class TestSliverGuard:
+    """Only small rows are dropped as slivers; a full-size duplicate stops the build."""
+
+    def test_full_size_miscoded_cell_raises(self, tmp_path: Path) -> None:
+        from ftw_dataset_tools.api.ftw_grid import GridCellError, create_ftw_grid
+
+        src = tmp_path / "m.parquet"
+        gpd.GeoDataFrame(
+            {"GZD": ["32U", "32U"], "MGRS": ["32UPE0000", "32UPE0500"]},
+            geometry=[pe_cell("32UPE0000"), pe_cell("32UPE0000")],
+            crs="EPSG:4326",
+        ).to_parquet(src)
+
+        with pytest.raises(GridCellError, match="larger than a sliver") as exc_info:
+            create_ftw_grid(src, tmp_path / "g.parquet")
+        assert exc_info.value.examples == ["32UPE0500 -> 32UPE0000"]
+
+
+class TestColumnsMatchCode:
+    """Ids come from the columns where filled, so they must agree with the code."""
+
+    def test_easting_column_disagreeing_with_code_raises(self, tmp_path: Path) -> None:
+        from ftw_dataset_tools.api.ftw_grid import MGRSColumnMismatchError, create_ftw_grid
+
+        src = _mgrs_cells(tmp_path, ["32UPE0000", "32UPE0100"], ["0", "3"], ["0", "0"])
+
+        with pytest.raises(MGRSColumnMismatchError) as exc_info:
+            create_ftw_grid(src, tmp_path / "grid.parquet", km_size=2)
+        assert (exc_info.value.count, exc_info.value.example) == (1, "32UPE0100")
+
+    def test_full_format_northing_disagreeing_with_code_raises(self, tmp_path: Path) -> None:
+        from ftw_dataset_tools.api.ftw_grid import MGRSColumnMismatchError, create_ftw_grid
+
+        src = _mgrs_cells(tmp_path, ["32UPE0001"], ["600000mE"], ["5902000mN"])
+
+        with pytest.raises(MGRSColumnMismatchError):
+            create_ftw_grid(src, tmp_path / "grid.parquet", km_size=2)
+
+    def test_square_column_disagreeing_with_code_raises(self, tmp_path: Path) -> None:
+        from ftw_dataset_tools.api.ftw_grid import MGRSColumnMismatchError, create_ftw_grid
+
+        src = TestSquareFallback._cells(tmp_path, ["PF", "PE"], None)
+
+        with pytest.raises(MGRSColumnMismatchError, match="32UPE5284"):
+            create_ftw_grid(src, tmp_path / "grid.parquet", km_size=2)
+
+
+class TestMixedBboxInputs:
+    """A partition fed by files with and without a bbox column gets a bbox for every cell."""
+
+    def test_bbox_filled_when_only_some_files_have_it(self, tmp_path: Path) -> None:
+        from ftw_dataset_tools.api.ftw_grid import create_ftw_grid
+
+        (tmp_path / "in").mkdir()
+        for name, code, covering in (("a", "32UPE0000", True), ("b", "32UPE0200", False)):
+            gpd.GeoDataFrame(
+                {"GZD": ["32U"], "MGRS": [code]}, geometry=[pe_cell(code)], crs="EPSG:4326"
+            ).to_parquet(tmp_path / "in" / f"{name}.parquet", write_covering_bbox=covering)
+
+        create_ftw_grid(tmp_path / "in", tmp_path / "out", km_size=2)
+
+        conn = duckdb.connect()
+        rows = conn.execute(
+            "SELECT id, bbox.xmin IS NOT NULL FROM read_parquet("
+            f"'{tmp_path / 'out' / 'gzd=32U' / 'ftw_32U.parquet'}') ORDER BY id"
+        ).fetchall()
+        assert rows == [("ftw-32UPE0000", True), ("ftw-32UPE0200", True)]

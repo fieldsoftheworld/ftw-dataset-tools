@@ -29,14 +29,22 @@ REQUIRED_COLUMNS = {"gzd", "mgrs"}
 BAND_LETTERS = "CDEFGHJKLMNPQRSTUVWX"
 
 # Largest bbox side of an output cell, as a multiple of km_size. UTM squares are rotated
-# against lat/lon by up to ~6 degrees (in 31X-37X), so a correct 2 km cell's bbox reaches
-# ~2.19 km; a cell that merged two places is far larger.
+# against lat/lon by up to ~6 degrees (in 31X-37X), so a correct cell's bbox is wider than
+# the cell: the widest in grid v0.3 is ftw-35XMN2254 at 2.188 km by _check_cells' measure
+# (2.185 km for ftw-35XML0260 by a plain bbox-in-km measure), 0.5% under the limit. A cell
+# that merged two places is far larger.
 MAX_CELL_EXTENT = 1.1
+
+# Largest 1km row that may be dropped as a sliver (km2). The Source Coop grid's slivers
+# along 100km square edges reach 0.006 km2; a real 1km cell clipped by a GZD edge can be
+# smaller, but those carry their own code, so they never reach the sliver test.
+MAX_SLIVER_KM2 = 0.01
 
 __all__ = [
     "CreateFTWGridResult",
     "GridCellError",
     "InvalidKmSizeError",
+    "MGRSColumnMismatchError",
     "MGRSCoordinateError",
     "MultipleGZDError",
     "create_ftw_grid",
@@ -84,18 +92,33 @@ class MGRSCoordinateError(ValueError):
 
 
 class GridCellError(Exception):
-    """Raised when output cells are not single polygons of about km_size across.
+    """Raised when cells would come out wrong: an output cell that is not a single polygon
+    of about km_size across, or a 1km cell coded as another existing cell that is too big
+    to be a sliver.
 
     Such a cell joins 1km cells from two places under one id. Writing it would publish a
     wrong id, and dropping it would remove the land it covers, so the build stops.
     """
 
-    def __init__(self, count: int, examples: list[str], max_km: float) -> None:
+    def __init__(self, count: int, examples: list[str], problem: str) -> None:
         self.count = count
         self.examples = examples
+        super().__init__(f"{count:,} {problem} (e.g. {', '.join(examples)})")
+
+
+class MGRSColumnMismatchError(ValueError):
+    """Raised when a 1km cell's kmSQ_ID/EASTING/NORTHING columns disagree with its code.
+
+    The id comes from the columns where they are filled, while the GZD and code fixes
+    check the code against the geometry, so the two must agree.
+    """
+
+    def __init__(self, count: int, example: str | None) -> None:
+        self.count = count
+        self.example = example
         super().__init__(
-            f"{count:,} grid cell(s) are not a single polygon at most {max_km:g} km across "
-            f"(e.g. {', '.join(examples)})"
+            f"{count:,} 1km cell(s) have a 100km square or easting/northing in their columns "
+            f"that differs from their MGRS code (e.g. {example!r})"
         )
 
 
@@ -150,8 +173,8 @@ def create_ftw_grid(
     Each 1km cell's GZD comes from its geometry, not from its GZD column: the Source Coop
     MGRS grid files some cells under another GZD's label (e.g. 06K cells in the 18K file).
     A cell whose code points at another 100km square or 1km cell than its geometry is
-    recoded from its geometry, or dropped if it is a sliver of a cell that is already
-    there (see ``_fix_source_cells``).
+    recoded from its geometry, or dropped if it is a sliver whose true cell is already
+    there, leaving the strip it covered out of the grid (see ``_fix_source_cells``).
 
     Args:
         input_path: Path to either:
@@ -172,7 +195,9 @@ def create_ftw_grid(
         FileNotFoundError: If input path doesn't exist
         InvalidKmSizeError: If km_size doesn't divide 100 evenly
         MultipleGZDError: If single file input contains more than one GZD
-        GridCellError: If an output cell is not a single polygon of about km_size
+        GridCellError: If an output cell is not a single polygon of about km_size, or a
+            miscoded 1km cell whose true cell exists is larger than a sliver
+        MGRSColumnMismatchError: If kmSQ_ID/EASTING/NORTHING disagree with the MGRS code
         ValueError: If folder input but no output_path specified
     """
     input_p = Path(input_path).resolve()
@@ -238,7 +263,8 @@ def _create_ftw_grid_single(
     logger.info(f"GZD: {gzd}")
 
     try:
-        total_cells = _grid_from_table(conn, col_map, km_size, input_path, logging.INFO)
+        bbox_col = get_bbox_column_name(input_path)
+        total_cells = _grid_from_table(conn, col_map, km_size, bbox_col, logging.INFO)
     except Exception:
         conn.close()
         raise
@@ -295,9 +321,10 @@ def _create_ftw_grid_partitioned(
     total_cells = 0
     for i, (gzd, files) in enumerate(sorted(files_by_gzd.items())):
         conn = _load_gzd(gzd, files)
+        bbox_col = _shared_bbox_column(files)
         try:
             col_map = _normalize_columns(conn)
-            total_cells += _grid_from_table(conn, col_map, km_size, files[0], logging.DEBUG)
+            total_cells += _grid_from_table(conn, col_map, km_size, bbox_col, logging.DEBUG)
             arrow_table = _grid_arrow_table(conn)
         finally:
             conn.close()
@@ -308,7 +335,7 @@ def _create_ftw_grid_partitioned(
 
         # Create gpio.Table and write with bbox if needed
         table = gpio.Table(arrow_table)
-        if not has_bbox_column(files[0]):
+        if bbox_col is None:
             table = table.add_bbox()
         table.write(str(gzd_folder / f"ftw_{gzd}.parquet"))
 
@@ -398,6 +425,12 @@ def _load_gzd(gzd: str, files: list[Path]) -> duckdb.DuckDBPyConnection:
     return conn
 
 
+def _shared_bbox_column(files: list[Path]) -> str | None:
+    """The bbox column all the files declare, or None if any lacks it or they differ."""
+    names = {get_bbox_column_name(f) for f in files}
+    return names.pop() if len(names) == 1 else None
+
+
 def _parquet_columns(conn: duckdb.DuckDBPyConnection, path: Path) -> dict[str, str]:
     """Lowercase to actual column names of a parquet file."""
     columns = conn.execute(f"DESCRIBE SELECT * FROM '{sql_path(path)}'").fetchall()
@@ -425,12 +458,13 @@ def _grid_from_table(
     conn: duckdb.DuckDBPyConnection,
     col_map: dict[str, str],
     km_size: int,
-    input_path: Path,
+    bbox_col: str | None,
     level: int,
 ) -> int:
     """Fix the mgrs_1km table's cells, aggregate them into ftw_grid and check the cells.
 
-    Returns the number of grid cells. ``level`` is the log level for progress lines.
+    Returns the number of grid cells. ``bbox_col`` is the input's bbox column, if every
+    input file has it; ``level`` is the log level for progress lines.
     """
     gzd_col, mgrs_col, kmsq_col, easting_col, northing_col = _source_columns(col_map)
     _fix_source_cells(conn, gzd_col, mgrs_col, kmsq_col, easting_col, northing_col)
@@ -442,7 +476,7 @@ def _grid_from_table(
         kmsq_col,
         easting_col,
         northing_col,
-        get_bbox_column_name(input_path),
+        bbox_col,
         level,
     )
     _check_cells(conn, km_size)
@@ -515,9 +549,11 @@ def _fix_source_cells(
     - whole GZDs filed under another GZD's label, in both the GZD column and the code
       (06K cells in the 18K file, 33W in 33C, ...). They get the GZD of their centroid.
     - slivers along 100km square edges whose code names the neighbouring square (or
-      another row of 1km cells), up to 0.006 km2. Their geometry belongs to a cell
-      that the grid already has, so they are dropped: that cell keeps its extent, and
-      the sliver no longer lands in a cell 100km away.
+      another row of 1km cells), up to 0.006 km2, while the cell their centroid lies in
+      exists as its own row. They are dropped, so they no longer land in a cell 100km
+      away, and the true cell keeps its extent. No other row covers a sliver's strip, so
+      the grid leaves it out (3.5 km2 in all over the Source Coop grid). A row like this
+      bigger than MAX_SLIVER_KM2 raises GridCellError instead.
     - cells coded as another cell that does not exist elsewhere (195 cells in 21L all
       coded 21LYL5093). They get the code of their centroid.
 
@@ -539,7 +575,7 @@ def _fix_source_cells(
             FROM points
         )
         SELECT rid, label, gzd, gzd || substr(code, length(label) + 1) AS code,
-            {_square_code_sql("utm_zone", "ST_X(p)", "ST_Y(p)")} AS geo_code
+            {_square_code_sql("utm_zone", "ST_X(p)", "ST_Y(p)")} AS geo_code, {epsg} AS epsg
         FROM utm
     """)
     _relabel_gzds(conn, gzd_col, mgrs_col)
@@ -573,27 +609,31 @@ def _recode_cells(
     conn.execute(f"""
         CREATE OR REPLACE TEMP TABLE cell_recode AS
         WITH bad AS (
-            SELECT rid, code, gzd || geo_code AS true_code FROM cell_fix
+            SELECT rid, code, gzd || geo_code AS true_code, epsg FROM cell_fix
             WHERE regexp_full_match({tail}, '[A-Z]{{2}}[0-9]{{4}}') AND {tail} <> geo_code
         )
-        SELECT *, true_code IN (
+        SELECT bad.*, true_code IN (
             SELECT code FROM cell_fix
             WHERE code IN (SELECT true_code FROM bad) AND {tail} = geo_code
-        ) AS sliver
-        FROM bad
+        ) AS true_exists,
+        ST_Area(ST_Transform(m.geometry, 'EPSG:4326', bad.epsg, always_xy := true)) / 1e6 AS km2
+        FROM bad JOIN mgrs_1km m ON m.rowid = bad.rid
     """)
-    slivers, recoded, example, gzds = conn.execute(
-        "SELECT count(*) FILTER (sliver), count(*) FILTER (NOT sliver), "
-        "ANY_VALUE(code || ' -> ' || true_code) FILTER (NOT sliver), "
+    _refuse_large_duplicates(conn)
+    slivers, km2, recoded, example, gzds = conn.execute(
+        "SELECT count(*) FILTER (true_exists), coalesce(sum(km2) FILTER (true_exists), 0), "
+        "count(*) FILTER (NOT true_exists), "
+        "ANY_VALUE(code || ' -> ' || true_code) FILTER (NOT true_exists), "
         "string_agg(DISTINCT left(true_code, length(true_code) - 6), ', ') FROM cell_recode"
     ).fetchone()
     if slivers:
         conn.execute(
-            "DELETE FROM mgrs_1km WHERE rowid IN (SELECT rid FROM cell_recode WHERE sliver)"
+            "DELETE FROM mgrs_1km WHERE rowid IN (SELECT rid FROM cell_recode WHERE true_exists)"
         )
         logger.warning(
-            f"Dropped {slivers:,} 1km cells in {gzds} coded as another 100km square or cell "
-            "whose geometry belongs to a cell that is already there (slivers along square edges)"
+            f"Dropped {slivers:,} 1km slivers in {gzds}: strips along 100km square edges coded "
+            "as the neighbouring square or cell. No other cell covers them, so the "
+            f"{km2:.4f} km2 they covered is left out of the grid"
         )
     if recoded:
         sets = [f'"{mgrs_col}" = r.true_code']
@@ -602,11 +642,26 @@ def _recode_cells(
         sets += [f'"{col}" = NULL' for col in (easting_col, northing_col) if col]
         conn.execute(f"""
             UPDATE mgrs_1km SET {", ".join(sets)}
-            FROM cell_recode r WHERE mgrs_1km.rowid = r.rid AND NOT r.sliver
+            FROM cell_recode r WHERE mgrs_1km.rowid = r.rid AND NOT r.true_exists
         """)
         logger.warning(
             f"Recoded {recoded:,} 1km cells in {gzds} from their geometry, which their code "
             f"did not match (e.g. {example})"
+        )
+
+
+def _refuse_large_duplicates(conn: duckdb.DuckDBPyConnection) -> None:
+    """Refuse miscoded rows whose true cell exists but which are too big to be slivers."""
+    count, examples = conn.execute(
+        f"SELECT count(*), list(code || ' -> ' || true_code ORDER BY code)[1:5] "
+        f"FROM cell_recode WHERE true_exists AND km2 > {MAX_SLIVER_KM2}"
+    ).fetchone()
+    if count:
+        raise GridCellError(
+            count,
+            examples,
+            "1km cell(s) are coded as another cell, and the cell their geometry lies in "
+            f"already exists, but they are larger than a sliver ({MAX_SLIVER_KM2} km2)",
         )
 
 
@@ -626,7 +681,9 @@ def _check_cells(conn: duckdb.DuckDBPyConnection, km_size: int) -> None:
             OR {width} > {max_km} OR {height} > {max_km}
     """).fetchone()
     if count:
-        raise GridCellError(count, examples, max_km)
+        raise GridCellError(
+            count, examples, f"grid cell(s) are not a single polygon at most {max_km:g} km across"
+        )
 
 
 def _mgrs_digits(gzd_col: str, mgrs_col: str, offset: int) -> str:
@@ -721,6 +778,33 @@ def _check_coordinates(
         raise MGRSCoordinateError(count, example)
 
 
+def _check_columns_match_code(
+    conn: duckdb.DuckDBPyConnection,
+    gzd_col: str,
+    mgrs_col: str,
+    kmsq_expr: str,
+    easting_expr: str,
+    northing_expr: str,
+) -> None:
+    """Refuse cells whose id from the columns differs from the id in their MGRS code.
+
+    Ids come from kmSQ_ID/EASTING/NORTHING where filled, but the code is what
+    _fix_source_cells checks against the geometry. Cells with no well-formed 1km code
+    are not compared.
+    """
+    code_e, code_n = (_mgrs_digits(gzd_col, mgrs_col, offset) for offset in (3, 5))
+    code_square = f'SUBSTRING("{mgrs_col}", LENGTH("{gzd_col}") + 1, 2)'
+    count, example = conn.execute(f"""
+        SELECT count(*), ANY_VALUE("{mgrs_col}") FROM mgrs_1km
+        WHERE ({code_e}) IS NOT NULL AND (
+            ({kmsq_expr}) <> {code_square} OR ({easting_expr}) <> ({code_e})
+            OR ({northing_expr}) <> ({code_n})
+        )
+    """).fetchone()
+    if count:
+        raise MGRSColumnMismatchError(count, example)
+
+
 def _build_and_execute_query(
     conn: duckdb.DuckDBPyConnection,
     km_size: int,
@@ -742,6 +826,7 @@ def _build_and_execute_query(
         conn, gzd_col, mgrs_col, easting_col, northing_col, level
     )
     _check_coordinates(conn, mgrs_col, kmsq_expr, easting_expr, northing_expr)
+    _check_columns_match_code(conn, gzd_col, mgrs_col, kmsq_expr, easting_expr, northing_expr)
 
     # Build bbox expressions if input has bbox
     bbox_parsed = ""

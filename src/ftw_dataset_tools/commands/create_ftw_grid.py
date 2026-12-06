@@ -46,9 +46,11 @@ def create_ftw_grid_cmd(
     output folder with gzd= partitions.
 
     Each 1km cell goes to the GZD its geometry lies in, whatever its GZD column
-    says, and a cell whose MGRS code doesn't match its geometry is recoded (or
-    dropped if it's a sliver of a cell that is already there). The command fails
-    if a grid cell comes out as more than one polygon or larger than the cell size.
+    says, and a cell whose MGRS code doesn't match its geometry is recoded, or
+    dropped if it's a sliver whose true cell is already there (the strip it covered
+    is then left out of the grid). The command fails if a grid cell comes out as
+    more than one polygon or larger than the cell size, if such a "sliver" is
+    larger than 0.01 km2, or if kmSQ_ID/EASTING/NORTHING disagree with the code.
 
     Required columns: GZD (or gzd), MGRS (or mgrs)
 
@@ -115,7 +117,7 @@ def create_ftw_grid_cmd(
         ftw_grid.InvalidKmSizeError,
         ftw_grid.MultipleGZDError,
         ftw_grid.GridCellError,
-        ValueError,
+        ValueError,  # includes MGRSCoordinateError and MGRSColumnMismatchError
     ) as e:
         if pbar:
             pbar.close()
