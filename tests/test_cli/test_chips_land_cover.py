@@ -78,3 +78,15 @@ class TestChipsLandCoverCommand:
         )
 
         assert result.exit_code == 2
+
+    def test_an_unreadable_chips_file_is_a_clean_error(self, tmp_path: Path) -> None:
+        bad = tmp_path / "chips.parquet"
+        bad.write_text("not parquet")
+
+        result = CliRunner().invoke(
+            cli, ["chips-land-cover", str(bad), str(tmp_path / "o.parquet")]
+        )
+
+        assert result.exit_code == 1
+        assert "Error: Cannot read the chips table" in result.output
+        assert "Traceback" not in result.output

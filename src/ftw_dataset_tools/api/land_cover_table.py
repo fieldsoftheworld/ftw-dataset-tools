@@ -206,9 +206,17 @@ def _load_keys(
 ) -> str:
     """Create the ``keys`` table (distinct id, year) and return the geometry column."""
     try:
-        geom_col = land_cover._check_chips(chips_path, id_col)
+        return _read_keys(con, chips_path, id_col, year_col, dataset_col)
     except ValueError as err:
         raise LandCoverTableError(str(err)) from err
+    except (duckdb.Error, pa.ArrowException) as err:
+        raise LandCoverTableError(f"Cannot read the chips table {chips_path}: {err}") from err
+
+
+def _read_keys(
+    con: duckdb.DuckDBPyConnection, chips_path: Path, id_col: str, year_col: str, dataset_col: str
+) -> str:
+    geom_col = land_cover._check_chips(chips_path, id_col)
     year = _year_sql(parquet_columns(chips_path), year_col, dataset_col)
     con.execute(f"""
         CREATE TABLE rows AS
@@ -568,7 +576,9 @@ def _write_failures(failures: list[dict], path: Path) -> Path | None:
         path.unlink(missing_ok=True)
         return None
     failures.sort(key=lambda row: (row["id"], row["year"]))
-    pq.write_table(pa.Table.from_pylist(failures, schema=_FAILURE_SCHEMA), path)
+    tmp = path.with_name(path.name + ".tmp")
+    pq.write_table(pa.Table.from_pylist(failures, schema=_FAILURE_SCHEMA), tmp)
+    tmp.replace(path)
     return path
 
 
