@@ -406,10 +406,10 @@ def test_region_across_the_antimeridian_is_refused(tmp_path: Path) -> None:
     con.execute(f"""
         CREATE TABLE gaul AS SELECT 'FJI' AS iso3_code, 1 AS gaul1_code, 2 AS gaul2_code,
             ST_GeomFromText('{fiji.wkt}') AS geometry""")
-    con.execute(f"""
-        CREATE TABLE g2 AS SELECT *, {{'xmin': ST_XMin(geometry)::FLOAT,
+    con.execute("""
+        CREATE TABLE g2 AS SELECT *, {'xmin': ST_XMin(geometry)::FLOAT,
             'ymin': ST_YMin(geometry)::FLOAT, 'xmax': ST_XMax(geometry)::FLOAT,
-            'ymax': ST_YMax(geometry)::FLOAT}} AS geometry_bbox FROM gaul""")
+            'ymax': ST_YMax(geometry)::FLOAT} AS geometry_bbox FROM gaul""")
     write_geoparquet(gaul, conn=con, query="SELECT * FROM g2")
     fields = write_fields(tmp_path / "fields.parquet")
 

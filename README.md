@@ -755,7 +755,14 @@ be dropped. Lakes outside every GAUL unit come out as `ocean`.
 of its id, so the years are mixed and a cell appears once; each year takes land cells,
 then coastal, then ocean up to the land and coastal taken. `--exclude` lists chip ids to
 leave out (`id`, and `year` to leave one out in that year only), such as chips of other
-datasets. The output has `id`, `source_dataset`, `year` and the candidate columns.
+datasets. The output has `id`, `source_dataset`, `year`, the candidate columns and
+`stale`.
+
+`--previous` freezes an earlier selection (its output, or a table with `id`, `year` and
+`source_dataset`): every chip in it is kept with its year, and new picks, for a year
+added to the source or to top up a target, come only from cells not in it. A previous
+chip that is no longer a candidate or is now excluded is kept with `stale` set and
+listed as needing a decision; `--drop-stale` leaves those out.
 
 ```bash
 ftwd select-background \

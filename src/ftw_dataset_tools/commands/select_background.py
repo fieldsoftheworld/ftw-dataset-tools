@@ -46,11 +46,29 @@ from ftw_dataset_tools.api.background import BackgroundError
         "and year to leave an id out in that year only."
     ),
 )
+@click.option(
+    "--previous",
+    "previous_file",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help=(
+        "The previous selection (this command's output, or Parquet/CSV with id, year and "
+        "source_dataset). Its chips are kept as they are; new picks never repeat its ids."
+    ),
+)
+@click.option(
+    "--drop-stale",
+    is_flag=True,
+    default=False,
+    help="Leave out previous chips that are no longer candidates or are now excluded.",
+)
 def select_background_cmd(
     candidates: tuple[tuple[str, int, str, int], ...],
     output_file: str,
     target_fraction: float,
     exclude_file: str | None,
+    previous_file: str | None,
+    drop_stale: bool,
 ) -> None:
     """Select the background chips of one source from its candidates.
 
@@ -71,15 +89,31 @@ def select_background_cmd(
         for name, year, path, chips in candidates
     ]
     try:
-        exclude = background_sample.read_exclude_file(exclude_file) if exclude_file else None
+        exclude = _read_exclude(exclude_file)
         result = background_sample.select_background(
-            datasets, output_file, target_fraction=target_fraction, exclude=exclude
+            datasets,
+            output_file,
+            target_fraction=target_fraction,
+            exclude=exclude,
+            previous=previous_file,
+            drop_stale=drop_stale,
         )
     except BackgroundError as err:
         raise click.ClickException(str(err)) from err
     for selection in result.datasets:
         click.echo(background_sample.selection_summary(selection))
+    _report_decisions(result, drop_stale)
     click.echo(f"Wrote {result.total:,} background chips to {result.output_path}")
+
+
+def _read_exclude(path: str | None) -> dict | None:
+    return background_sample.read_exclude_file(path) if path else None
+
+
+def _report_decisions(result: background_sample.SelectionResult, drop_stale: bool) -> None:
+    action = "left out" if drop_stale else "kept"
+    for chip_id, year, reason in result.needs_decision:
+        click.echo(f"Needs a decision: {chip_id} ({year}) is {reason}; {action}")
 
 
 # Alias for registration

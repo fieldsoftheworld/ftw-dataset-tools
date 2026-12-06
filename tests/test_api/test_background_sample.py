@@ -280,3 +280,130 @@ class TestReadExcludeFile:
     def test_missing_file(self, tmp_path: Path) -> None:
         with pytest.raises(BackgroundError, match="not found"):
             read_exclude_file(tmp_path / "none.csv")
+
+
+class TestFrozenSelection:
+    def write(self, tmp_path: Path, years: range, classes: dict[str, str]) -> list:
+        return [
+            DatasetCandidates(
+                f"xx_{y}", y, write_candidates(tmp_path / f"c{y}.parquet", classes), 4000
+            )
+            for y in years
+        ]
+
+    def test_adding_a_year_keeps_every_previous_chip(self, tmp_path: Path) -> None:
+        classes = dict.fromkeys(ids("00", 1200), "land")
+        first = select_background(
+            self.write(tmp_path, range(2020, 2023), classes), tmp_path / "first.parquet"
+        )
+        before = selected(first.output_path)
+
+        second = select_background(
+            self.write(tmp_path, range(2020, 2024), classes),
+            tmp_path / "second.parquet",
+            previous=first.output_path,
+        )
+
+        after = selected(second.output_path)
+        kept = before.merge(after, on=["id", "year", "source_dataset"])
+        assert len(kept) == len(before)
+        new = after[~after["id"].isin(before["id"])]
+        assert set(new["year"]) == {2023}
+        assert after["id"].is_unique
+        assert second.datasets[0].carried == (before["year"] == 2020).sum()
+        assert not second.needs_decision
+
+    def test_previous_chip_keeps_its_year_against_the_hash(self, tmp_path: Path) -> None:
+        classes = dict.fromkeys(ids("00", 50), "land")
+        chip = next(i for i in classes if assigned_year(i, [2020, 2021]) == 2021)
+        previous = tmp_path / "previous.csv"
+        previous.write_text(f"id,year,source_dataset\n{chip},2020,xx_2020\n")
+
+        result = select_background(
+            self.write(tmp_path, range(2020, 2022), classes),
+            tmp_path / "out.parquet",
+            previous=previous,
+        )
+
+        frame = selected(result.output_path)
+        assert frame.loc[frame["id"] == chip, "year"].tolist() == [2020]
+
+    def test_previous_chip_no_longer_a_candidate_needs_a_decision(self, tmp_path: Path) -> None:
+        classes = dict.fromkeys(ids("00", 50), "land")
+        first = select_background(
+            self.write(tmp_path, range(2020, 2021), classes), tmp_path / "first.parquet"
+        )
+        gone = selected(first.output_path)["id"].iloc[0]
+        remaining = {i: c for i, c in classes.items() if i != gone}
+        datasets = self.write(tmp_path, range(2020, 2021), remaining)
+
+        kept = select_background(datasets, tmp_path / "a.parquet", previous=first.output_path)
+        dropped = select_background(
+            datasets, tmp_path / "b.parquet", previous=first.output_path, drop_stale=True
+        )
+
+        assert kept.needs_decision == ((gone, 2020, "no longer a candidate"),)
+        frame = gpd.read_parquet(kept.output_path)
+        row = frame[frame["id"] == gone].iloc[0]
+        assert row["stale"]
+        assert row.geometry is not None  # as recorded in the previous selection
+        assert "1 previous chips need a decision" in selection_summary(kept.datasets[0])
+        assert gone not in set(selected(dropped.output_path)["id"])
+        assert dropped.needs_decision == kept.needs_decision
+
+    def test_previous_chip_now_excluded_needs_a_decision(self, tmp_path: Path) -> None:
+        classes = dict.fromkeys(ids("00", 50), "land")
+        datasets = self.write(tmp_path, range(2020, 2021), classes)
+        first = select_background(datasets, tmp_path / "first.parquet")
+        chip = selected(first.output_path)["id"].iloc[0]
+
+        result = select_background(
+            datasets, tmp_path / "out.parquet", previous=first.output_path, exclude={2020: {chip}}
+        )
+
+        assert result.needs_decision == ((chip, 2020, "excluded"),)
+
+    def test_deterministic_with_a_previous_selection(self, tmp_path: Path) -> None:
+        classes = {i: ("land", "coastal", "ocean")[k % 3] for k, i in enumerate(ids("00", 600))}
+        first = select_background(
+            self.write(tmp_path, range(2020, 2022), classes), tmp_path / "first.parquet"
+        )
+        datasets = self.write(tmp_path, range(2020, 2023), classes)
+
+        a = select_background(datasets, tmp_path / "a.parquet", previous=first.output_path)
+        b = select_background(datasets[::-1], tmp_path / "b.parquet", previous=first.output_path)
+
+        pd.testing.assert_frame_equal(selected(a.output_path), selected(b.output_path))
+
+    @pytest.mark.parametrize(
+        ("text", "match"),
+        [
+            ("id,year\na,2020\n", "no source_dataset column"),
+            ("id,year,source_dataset\na,2020,x\na,2020,x\n", "more than once"),
+            ("id,year,source_dataset\na,2019,x\n", "years without a candidates file"),
+        ],
+    )
+    def test_rejects_bad_previous_files(self, tmp_path: Path, text: str, match: str) -> None:
+        previous = tmp_path / "previous.csv"
+        previous.write_text(text)
+        datasets = self.write(tmp_path, range(2020, 2021), {"a": "land"})
+        with pytest.raises(BackgroundError, match=match):
+            select_background(datasets, tmp_path / "out.parquet", previous=previous)
+
+    def test_missing_previous_file(self, tmp_path: Path) -> None:
+        datasets = self.write(tmp_path, range(2020, 2021), {"a": "land"})
+        with pytest.raises(BackgroundError, match="Previous selection not found"):
+            select_background(datasets, tmp_path / "o.parquet", previous=tmp_path / "x.csv")
+
+
+def test_take_counts_chips_already_selected() -> None:
+    pool = pd.DataFrame(
+        [(i, "ocean") for i in ids("30", 50)] + [(i, "land") for i in ids("10", 50)],
+        columns=["id", "background_class"],
+    )
+    picked = take(pool, 20, {"land": 4, "ocean": 1})
+    # 15 more fill the target; all land, so no ocean is needed.
+    assert Counter(picked["background_class"]) == {"land": 15}
+    picked = take(pool[pool["background_class"] == "ocean"], 20, {"land": 4, "ocean": 1})
+    # Ocean is capped at land + coastal (4), one of which is taken already.
+    assert Counter(picked["background_class"]) == {"ocean": 3}

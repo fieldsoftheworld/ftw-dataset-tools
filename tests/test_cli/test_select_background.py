@@ -76,3 +76,21 @@ def test_two_datasets_in_one_year_is_a_click_error(tmp_path: Path) -> None:
 
     assert result.exit_code == 1
     assert "One dataset per year" in result.output
+
+
+def test_previous_chip_needing_a_decision_is_listed(tmp_path: Path) -> None:
+    classes = dict.fromkeys(ids("00", 50), "land")
+    a = write_candidates(tmp_path / "a.parquet", classes)
+    previous = tmp_path / "previous.csv"
+    previous.write_text("id,year,source_dataset\nftw-gone,2020,xx_2020\n")
+    out = tmp_path / "out.parquet"
+    args = ["select-background", "--candidates", "xx_2020", "2020", str(a), "1000"]
+    args += ["--previous", str(previous), "-o", str(out)]
+
+    kept = CliRunner().invoke(cli, args)
+    dropped = CliRunner().invoke(cli, [*args, "--drop-stale"])
+
+    assert kept.exit_code == 0, kept.output
+    assert "Needs a decision: ftw-gone (2020) is no longer a candidate; kept" in kept.output
+    assert "ftw-gone (2020) is no longer a candidate; left out" in dropped.output
+    assert "ftw-gone" not in set(gpd.read_parquet(out)["id"])

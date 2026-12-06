@@ -4,18 +4,23 @@ The candidates of one source (one file per year, from
 :func:`~ftw_dataset_tools.api.background.find_background_candidates`) are sampled to
 about ``target_fraction`` of each year's chips (fieldsoftheworld/benchmark-data-catalog#62):
 
-* Each cell gets one year, chosen by rendezvous hashing of its id over the source's
+* The selection is frozen: given the previous selection (the committed record), every
+  chip in it is kept with its year, whatever the hashes would pick now, and new picks
+  come only from cells not in it in any year. Adding a year or topping up never
+  changes a chip already chosen. A previous chip that is no longer a candidate (the
+  register now has a field there) or is now excluded is kept and reported as needing
+  a decision; it is left out only when asked (``drop_stale``).
+* Each new cell gets one year, chosen by rendezvous hashing of its id over the source's
   years (the year with the largest hash of ``year:id``), so a cell that is empty every
-  year appears once, the years are mixed evenly, and adding a year to a source moves
-  only the cells that the new year wins (about 1 in n + 1).
+  year appears once and the years are mixed evenly.
 * A cell that is not a candidate in its year stays out; it is not moved to another
   year. This favours cells that never hold a field over land that is a field in some
   years (rotation, fallow), which is intended: they make cleaner negatives.
 * Cells listed as excluded for their year (chips of another dataset that year) stay out.
 * Each year takes land cells first, then coastal, then ocean, with ocean capped at
-  the land and coastal cells taken, up to its target.
+  the land and coastal cells, up to its target; previous chips count toward both.
 * Within a class, cells are taken in the order of a hash of their id, so a rerun picks
-  the same cells, and new candidates only displace picked cells they outrank.
+  the same cells.
 
 Hashes are sha256 of a salted chip id.
 """
@@ -59,13 +64,20 @@ class DatasetCandidates:
 
 @dataclass(frozen=True)
 class DatasetSelection:
-    """What was available to and taken for one dataset."""
+    """What was available to and taken for one dataset.
+
+    ``selected`` counts every chip in the output for the dataset, the ``carried`` ones
+    from the previous selection included. ``needs_decision`` lists the previous chips
+    that are no longer candidates or are now excluded, with the reason.
+    """
 
     dataset: str
     year: int
     target: int
     available: dict[str, int]
     selected: dict[str, int]
+    carried: int = 0
+    needs_decision: tuple[tuple[str, str], ...] = ()
 
     @property
     def total(self) -> int:
@@ -83,14 +95,22 @@ class SelectionResult:
     def total(self) -> int:
         return sum(d.total for d in self.datasets)
 
+    @property
+    def needs_decision(self) -> tuple[tuple[str, int, str], ...]:
+        """(id, year, reason) of every previous chip that needs a decision."""
+        return tuple((i, d.year, why) for d in self.datasets for i, why in d.needs_decision)
+
 
 def selection_summary(selection: DatasetSelection) -> str:
     """One line per dataset for a run summary."""
     taken = ", ".join(f"{selection.selected[c]:,}/{selection.available[c]:,} {c}" for c in CLASSES)
-    return (
+    line = (
         f"{selection.dataset}: {selection.total:,} background chips of a target of "
-        f"{selection.target:,} ({taken})"
+        f"{selection.target:,} ({taken}), {selection.carried:,} kept from the previous selection"
     )
+    if selection.needs_decision:
+        line += f"; {len(selection.needs_decision):,} previous chips need a decision"
+    return line
 
 
 def hash_key(chip_id: str, salt: str) -> int:
@@ -109,20 +129,25 @@ def target_count(chip_count: int, fraction: float) -> int:
     return int(chip_count * fraction + 0.5)
 
 
-def take(pool: pd.DataFrame, target: int) -> pd.DataFrame:
+def take(pool: pd.DataFrame, target: int, already: Mapping[str, int] | None = None) -> pd.DataFrame:
     """Up to ``target`` rows of ``pool``: land, then coastal, then ocean up to land + coastal.
 
     ``pool`` needs ``id`` and ``background_class``; rows are taken by the hash of the id.
+    ``already`` counts chips per class that are selected already: they fill the target
+    and count toward the ocean cap.
     """
     import pandas as pd
 
+    already = already or {}
     pool = pool.assign(_order=[hash_key(i, _ORDER_SALT) for i in pool["id"]])
     pool = pool.sort_values(["_order", "id"])
     by_class = {cls: pool[pool["background_class"] == cls] for cls in CLASSES}
-    land = by_class["land"].head(target)
-    coastal = by_class["coastal"].head(target - len(land))
-    taken = len(land) + len(coastal)
-    ocean = by_class["ocean"].head(min(target - taken, taken))
+    room = target - sum(already.values())
+    land = by_class["land"].head(max(room, 0))
+    coastal = by_class["coastal"].head(max(room - len(land), 0))
+    room -= len(land) + len(coastal)
+    cap = already.get("land", 0) + already.get("coastal", 0) + len(land) + len(coastal)
+    ocean = by_class["ocean"].head(max(min(room, cap - already.get("ocean", 0)), 0))
     return pd.concat([land, coastal, ocean]).drop(columns="_order")
 
 
@@ -168,32 +193,69 @@ def _pool(
     return pool[~pool["id"].isin(excluded)]
 
 
+@dataclass(frozen=True)
+class _Previous:
+    """The previous selection's chips of one year, and every id it holds."""
+
+    rows: pd.DataFrame  # id, source_dataset, background_class (None when not recorded)
+    all_ids: frozenset[str]
+
+
+def _carry(
+    previous: _Previous, candidates: pd.DataFrame, excluded: Collection[str]
+) -> tuple[pd.DataFrame, list[tuple[str, str]]]:
+    """The previous chips with their current class and a ``stale`` flag, and the reasons."""
+    rows = previous.rows.drop(columns="background_class").merge(candidates, on="id", how="left")
+    reasons = []
+    for chip_id, cls in zip(rows["id"], rows["background_class"], strict=True):
+        if chip_id in excluded:
+            reasons.append((chip_id, "excluded"))
+        elif not isinstance(cls, str):
+            reasons.append((chip_id, "no longer a candidate"))
+    stale_ids = {i for i, _ in reasons}
+    rows = rows.assign(stale=rows["id"].isin(stale_ids))
+    old_class = previous.rows.set_index("id")["background_class"]
+    rows["background_class"] = rows["background_class"].fillna(rows["id"].map(old_class))
+    return rows, reasons
+
+
+def _counts(frame: pd.DataFrame) -> dict[str, int]:
+    counts = frame["background_class"].value_counts().reindex(CLASSES, fill_value=0)
+    return {c: int(n) for c, n in counts.items()}
+
+
 def _select_dataset(
     con: duckdb.DuckDBPyConnection,
     d: DatasetCandidates,
     years: Sequence[int],
     excluded: Collection[str],
     fraction: float,
+    previous: _Previous,
+    drop_stale: bool,
 ) -> tuple[pd.DataFrame, DatasetSelection]:
     import pandas as pd
 
-    pool = _pool(_read_candidates(con, Path(d.candidates_file)), d.year, years, excluded)
+    candidates = _read_candidates(con, Path(d.candidates_file))
+    carried, reasons = _carry(previous, candidates, excluded)
+    if drop_stale:
+        carried = carried[~carried["stale"]]
+    pool = _pool(candidates, d.year, years, excluded)
+    pool = pool[~pool["id"].isin(previous.all_ids)]
     target = target_count(d.chip_count, fraction)
-    picked = take(pool, target)
-    counts = {
-        name: frame["background_class"].value_counts().reindex(CLASSES, fill_value=0)
-        for name, frame in (("available", pool), ("selected", picked))
-    }
+    new = take(pool, target, _counts(carried)).assign(source_dataset=d.dataset, stale=False)
+    picked = pd.concat([carried, new], ignore_index=True)
     selection = DatasetSelection(
         dataset=d.dataset,
         year=d.year,
         target=target,
-        available={c: int(n) for c, n in counts["available"].items()},
-        selected={c: int(n) for c, n in counts["selected"].items()},
+        available=_counts(pool),
+        selected=_counts(picked),
+        carried=len(carried),
+        needs_decision=tuple(reasons),
     )
     logger.info(selection_summary(selection))
-    rows = pd.DataFrame({"id": picked["id"].to_numpy(), "source_dataset": d.dataset})
-    return rows.assign(year=d.year), selection
+    rows = picked[["id", "source_dataset", "stale"]].assign(year=d.year, file=d.candidates_file)
+    return rows, selection
 
 
 def _write_selection(
@@ -201,23 +263,93 @@ def _write_selection(
     datasets: Sequence[DatasetCandidates],
     picked: pd.DataFrame,
     output_path: Path,
+    previous_columns: Collection[str],
 ) -> Path:
+    """Write the picks: current chips from their candidates file, stale ones as recorded."""
+    picked = picked.assign(file=picked["file"].map(str))
     con.register("_picked", picked)
     columns = ", ".join(f"c.{c}" for c in CANDIDATE_COLUMNS)
     union = " UNION ALL BY NAME ".join(
-        f"SELECT '{d.dataset.replace(chr(39), chr(39) * 2)}' AS source_dataset, * "
+        f"SELECT '{sql_path(d.candidates_file)}' AS _file, * "
         f"FROM read_parquet('{sql_path(d.candidates_file)}')"
         for d in datasets
     )
+    stale = _stale_query(previous_columns) if picked["stale"].any() else ""
     query = f"""
-        SELECT p.id, p.source_dataset, p.year, {columns}, c.geometry
-        FROM _picked p JOIN ({union}) c
-          ON c.id = p.id AND c.source_dataset = p.source_dataset
-        ORDER BY p.source_dataset, p.id"""
+        SELECT id, source_dataset, year, {", ".join(CANDIDATE_COLUMNS)}, geometry, stale
+        FROM (
+            SELECT p.id, p.source_dataset, p.year, p.stale, {columns}, c.geometry
+            FROM _picked p JOIN ({union}) c ON c.id = p.id AND c._file = p.file
+            WHERE NOT p.stale
+            {stale}
+        )
+        ORDER BY source_dataset, year, id"""
     try:
         return write_geoparquet(output_path, conn=con, query=query)
     finally:
         con.unregister("_picked")
+
+
+def _stale_query(previous_columns: Collection[str]) -> str:
+    """UNION part for the stale previous chips, with the columns the previous file records."""
+    recorded = [c for c in (*CANDIDATE_COLUMNS, "geometry") if c in previous_columns]
+    columns = "".join(f", v.{c}" for c in recorded)
+    return f"""UNION ALL BY NAME
+        SELECT p.id, p.source_dataset, p.year, p.stale{columns}
+        FROM _picked p JOIN _previous v ON v.id = p.id AND v.year = p.year WHERE p.stale"""
+
+
+def _load_previous(
+    con: duckdb.DuckDBPyConnection, path: str | Path | None, years: Sequence[int]
+) -> list[str]:
+    """Table ``_previous`` from the previous selection file; returns its columns.
+
+    Raises:
+        BackgroundError: If the file is missing, lacks ``id``, ``year`` or
+            ``source_dataset``, repeats an id, or holds a year not being selected.
+    """
+    if path is None:
+        con.execute(
+            "CREATE TEMP TABLE _previous (id VARCHAR, year BIGINT, source_dataset VARCHAR, "
+            "background_class VARCHAR)"
+        )
+        return ["id", "year", "source_dataset", "background_class"]
+    path = Path(path)
+    if not path.is_file():
+        raise BackgroundError(f"Previous selection not found: {path}")
+    reader = "read_csv" if path.suffix.lower() == ".csv" else "read_parquet"
+    con.execute(f"CREATE TEMP TABLE _previous AS SELECT * FROM {reader}('{sql_path(path)}')")
+    columns = [row[0] for row in con.execute("DESCRIBE _previous").fetchall()]
+    _check_previous(con, path, columns, years)
+    return columns
+
+
+def _check_previous(
+    con: duckdb.DuckDBPyConnection, path: Path, columns: list[str], years: Sequence[int]
+) -> None:
+    missing = {"id", "year", "source_dataset"} - set(columns)
+    if missing:
+        raise BackgroundError(f"{path} has no {', '.join(sorted(missing))} column")
+    repeated = con.execute("SELECT count(*) - count(DISTINCT id) FROM _previous").fetchone()[0]
+    if repeated:
+        raise BackgroundError(f"{path} lists {repeated:,} chip ids more than once")
+    recorded = con.execute("SELECT list(DISTINCT year ORDER BY year) FROM _previous").fetchone()[0]
+    other = sorted(set(recorded or ()) - set(years))
+    if other:
+        raise BackgroundError(
+            f"{path} has chips in years without a candidates file: {other}; pass every year"
+        )
+
+
+def _previous_for(con: duckdb.DuckDBPyConnection, year: int, columns: list[str]) -> _Previous:
+    cls = "CAST(background_class AS VARCHAR)" if "background_class" in columns else "NULL"
+    rows = con.execute(
+        f"SELECT CAST(id AS VARCHAR) AS id, CAST(source_dataset AS VARCHAR) AS source_dataset, "
+        f"{cls}::VARCHAR AS background_class FROM _previous WHERE year = ? ORDER BY id",
+        [year],
+    ).fetchdf()
+    ids = {row[0] for row in con.execute("SELECT CAST(id AS VARCHAR) FROM _previous").fetchall()}
+    return _Previous(rows=rows, all_ids=frozenset(ids))
 
 
 def select_background(
@@ -226,6 +358,8 @@ def select_background(
     *,
     target_fraction: float = DEFAULT_TARGET_FRACTION,
     exclude: Mapping[int | None, Collection[str]] | None = None,
+    previous: str | Path | None = None,
+    drop_stale: bool = False,
 ) -> SelectionResult:
     """Write the background chips selected from one source's candidates across its years.
 
@@ -233,14 +367,20 @@ def select_background(
         datasets: The source's datasets, one per year; their years are the years the
             cells are spread over.
         output_file: GeoParquet of the selected cells: ``id``, ``source_dataset``,
-            ``year``, the candidate columns and ``geometry``.
+            ``year``, the candidate columns, ``geometry`` and ``stale`` (a previous
+            chip that is no longer a candidate or is now excluded).
         target_fraction: Background chips per dataset as a share of its chips.
         exclude: Chip ids to leave out, by year; ids under ``None`` are left out in
             every year.
+        previous: The previous selection (Parquet or CSV with ``id``, ``year`` and
+            ``source_dataset``; this function's output works). Its chips are kept as
+            they are and no new pick repeats one of its ids. Stale chips are written
+            with the columns the file records.
+        drop_stale: Leave the stale previous chips out instead of keeping them.
 
     Raises:
         BackgroundError: If the inputs are unusable (no datasets, two in one year, a
-            missing or malformed candidates file, a fraction outside (0, 1]).
+            missing or malformed candidates or previous file, a fraction outside (0, 1]).
     """
     import pandas as pd
 
@@ -250,13 +390,24 @@ def select_background(
     con = duckdb.connect(":memory:")
     try:
         ensure_spatial_loaded(con)
+        previous_columns = _load_previous(con, previous, years)
         frames, selections = [], []
         for d in sorted(datasets, key=lambda d: d.year):
             excluded = set(exclude.get(d.year, ())) | set(exclude.get(None, ()))
-            rows, selection = _select_dataset(con, d, years, excluded, target_fraction)
+            rows, selection = _select_dataset(
+                con,
+                d,
+                years,
+                excluded,
+                target_fraction,
+                _previous_for(con, d.year, previous_columns),
+                drop_stale,
+            )
             frames.append(rows)
             selections.append(selection)
-        output_path = _write_selection(con, datasets, pd.concat(frames), Path(output_file))
+        output_path = _write_selection(
+            con, datasets, pd.concat(frames), Path(output_file), previous_columns
+        )
     finally:
         con.close()
     return SelectionResult(output_path=output_path, datasets=tuple(selections))
