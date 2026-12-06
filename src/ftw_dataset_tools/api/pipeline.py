@@ -18,7 +18,7 @@ convention, so any stage can be re-run on its own as long as its inputs exist:
 from __future__ import annotations
 
 import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -201,6 +201,8 @@ class PipelineContext:
     splits_result: splits.CreateSplitsResult | None = None
     boundaries_result: boundaries.CreateBoundariesResult | None = None
     masks_results: dict[str, masks.CreateMasksResult] = field(default_factory=dict)
+    # Background chips whose masks hold field pixels (stages.chips.background_cells).
+    labelled_background_chips: list[str] = field(default_factory=list)
     stac_result: stac.STACGenerationResult | None = None
     selection_result: Any = None
     download_result: Any = None
@@ -854,7 +856,13 @@ def stage_chips(ctx: PipelineContext) -> None:
         f"{ctx.chips_result.cells_with_coverage:,} with coverage"
     )
     if background:
-        background_chips.drop_cells_with_fields(ctx.chips_path)
+        dropped = background_chips.drop_cells_with_fields(ctx.chips_path)
+        if dropped:
+            ctx.chips_result = replace(
+                ctx.chips_result,
+                total_cells=ctx.chips_result.total_cells - len(dropped),
+                cells_with_coverage=ctx.chips_result.cells_with_coverage - len(dropped),
+            )
     extent_file = ctx.config.stages.masks.label_extent
     if extent_file is not None:
         ctx.label_extent_result = label_extent.apply_label_extent(ctx.chips_path, extent_file)
@@ -1068,6 +1076,14 @@ def stage_masks(ctx: PipelineContext) -> None:
         ctx.masks_results[subdir_by_type[mask_type]] = mask_result
         logger.info(f"Created {mask_result.total_created} {mask_type.value} masks")
         _log_skipped_masks(mask_type, mask_result)
+
+    if ctx.config.stages.chips.background_cells is not None:
+        ctx.labelled_background_chips = background_chips.warn_labelled_chips(
+            (item_id, path)
+            for item_id, chip_dir in chip_dirs.items()
+            for path in sorted(chip_dir.glob(f"{item_id}_*.tif"))
+            if any(path.stem.endswith(t.value) for t in requested_types)
+        )
 
     if masks_cfg.field_vectors:
         _write_chip_fields(ctx, masks_cfg, chip_dirs.values())

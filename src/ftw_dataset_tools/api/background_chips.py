@@ -19,7 +19,9 @@ around the fields (fieldsoftheworld/benchmark-data-catalog#62):
   cells), so the admin2 split can place them.
 
 Masks, STAC and imagery then run as for any chip; the masks of a cell without fields
-are all background.
+are all background. A field just outside a cell can still reach its masks where the
+mask grid snaps outward past the cell or boundary lines are burned wide; the masks
+stage names every background chip whose masks are not all background, for the review.
 """
 
 from __future__ import annotations
@@ -29,13 +31,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import duckdb
+import numpy as np
+import rasterio
 
 from ftw_dataset_tools.api.chips_io import parquet_columns, write_chips
 from ftw_dataset_tools.api.geo import ensure_spatial_loaded, sql_path, write_geoparquet
 from ftw_dataset_tools.api.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
 logger = get_logger(__name__)
 
@@ -185,5 +189,32 @@ def drop_cells_with_fields(
         logger.warning(
             f"Dropped {len(hit):,} background cells that hold a field (not background any "
             f"more; keep them out through the exclude record): {_ids(hit)}"
+        )
+    return hit
+
+
+def chips_with_labels(mask_paths: Iterable[tuple[str, Path]]) -> list[str]:
+    """The chip ids (sorted) whose masks hold any pixel other than 0.
+
+    ``mask_paths`` gives (chip id, mask file). Background is 0 in every mask type of a
+    background chip: presence-only and label-extent configs are refused.
+    """
+    hit = set()
+    for chip_id, path in mask_paths:
+        if chip_id in hit:
+            continue
+        with rasterio.open(path) as src:
+            if np.any(src.read(1)):
+                hit.add(chip_id)
+    return sorted(hit)
+
+
+def warn_labelled_chips(mask_paths: Iterable[tuple[str, Path]]) -> list[str]:
+    """Log the background chips whose masks are not all background; returns their ids."""
+    hit = chips_with_labels(mask_paths)
+    if hit:
+        logger.warning(
+            f"{len(hit):,} background chips have field pixels in their masks (a field next to "
+            f"the cell); check them in the review: {_ids(hit)}"
         )
     return hit

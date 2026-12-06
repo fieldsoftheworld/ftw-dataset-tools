@@ -81,6 +81,7 @@ NEAREST_COLUMN = "admin_nearest_km"
 #: How far from a chip's centre the nearest-unit fallback looks, in km.
 NEAREST_MAX_KM = 25.0
 _KM_PER_DEGREE = 111.0
+_NEAREST_SQUARE_DEG = 5.0
 
 #: GAUL's placeholders for a unit without a name.
 UNNAMED = ("Administrative Unit Not Available", "Not Available")
@@ -234,11 +235,34 @@ def _load_near_units(con: duckdb.DuckDBPyConnection, source: str) -> None:
     _read_units(con, source, "_near_units", (xmin - dx, ymin - dy, xmax + dx, ymax + dy))
 
 
+def _near_hits(centres: np.ndarray, units: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(centre index, unit index, metres) of every unit within NEAREST_MAX_KM of a centre.
+
+    One azimuthal equidistant projection per 5-degree square of centres, centred on
+    them, so the distances hold wherever the chips lie.
+    """
+    lonlat = shapely.get_coordinates(centres)
+    squares = np.floor(lonlat / _NEAREST_SQUARE_DEG).astype(int)
+    parts: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    for square in np.unique(squares, axis=0):
+        mine = np.flatnonzero((squares == square).all(axis=1))
+        lon, lat = (float(v) for v in lonlat[mine].mean(axis=0))
+        crs = pyproj.CRS.from_proj4(f"+proj=aeqd +lat_0={lat} +lon_0={lon} +datum=WGS84 +units=m")
+        project = reprojector("EPSG:4326", crs)
+        points = shapely.transform(centres[mine], project)
+        geoms = shapely.transform(units, project)
+        pi, ui = shapely.STRtree(geoms).query(
+            points, predicate="dwithin", distance=NEAREST_MAX_KM * 1000
+        )
+        parts.append((mine[pi], ui, shapely.distance(points[pi], geoms[ui])))
+    return tuple(np.concatenate(p) for p in zip(*parts, strict=True))  # type: ignore[return-value]
+
+
 def _pick_nearest(con: duckdb.DuckDBPyConnection) -> None:
     """Add the nearest unit within NEAREST_MAX_KM of each unnamed chip's centre to ``_picked``.
 
-    Distances are measured in an azimuthal equidistant projection centred on those chips,
-    so they hold in km near them; ties (to the centimetre) go to the lowest ``gaul2_code``.
+    Distances come from :func:`_near_hits`; ties (to the centimetre) go to the lowest
+    ``gaul2_code``.
     """
     import pandas as pd
 
@@ -249,17 +273,10 @@ def _pick_nearest(con: duckdb.DuckDBPyConnection) -> None:
     if todo.empty or units.empty:
         return
     centres = shapely.from_wkb(todo["wkb"].map(bytes).to_numpy())
-    lon, lat = (float(v) for v in shapely.get_coordinates(centres).mean(axis=0))
-    crs = pyproj.CRS.from_proj4(f"+proj=aeqd +lat_0={lat} +lon_0={lon} +datum=WGS84 +units=m")
-    project = reprojector("EPSG:4326", crs)
-    points = shapely.transform(centres, project)
-    geoms = shapely.transform(shapely.from_wkb(units["wkb"].map(bytes).to_numpy()), project)
-    pi, ui = shapely.STRtree(geoms).query(
-        points, predicate="dwithin", distance=NEAREST_MAX_KM * 1000
-    )
+    unit_geoms = shapely.from_wkb(units["wkb"].map(bytes).to_numpy())
+    pi, ui, dist = _near_hits(centres, unit_geoms)
     if not len(pi):
         return
-    dist = shapely.distance(points[pi], geoms[ui])
     # Rounded to the centimetre, so units that touch at the nearest point tie.
     hits = pd.DataFrame(
         {

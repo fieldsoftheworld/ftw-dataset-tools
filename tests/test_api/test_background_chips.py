@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import duckdb
 import geopandas as gpd
 import numpy as np
+import pandas as pd
 import pytest
 import rasterio
 from shapely.geometry import box
@@ -151,6 +152,13 @@ class TestWriteBackgroundGrid:
         with pytest.raises(BackgroundCellsError, match=r"stale.*ftw-32UNA0003"):
             write_background_grid(selection, 2023, tmp_path / "g.parquet")
 
+    def test_refuses_a_cell_listed_twice(self, tmp_path: Path) -> None:
+        selection = write_selection(tmp_path)
+        frame = gpd.read_parquet(selection)
+        pd.concat([frame, frame.iloc[:1]]).to_parquet(selection)
+        with pytest.raises(BackgroundCellsError, match="twice"):
+            write_background_grid(selection, 2023, tmp_path / "g.parquet")
+
     def test_refuses_several_datasets_in_a_year(self, tmp_path: Path) -> None:
         selection = write_selection(tmp_path)
         frame = gpd.read_parquet(selection)
@@ -211,6 +219,7 @@ class TestBackgroundConfig:
             ({"grid_file": "grid.parquet"}, {}, "grid_file"),
             ({}, {"presence_only": True}, "presence_only"),
             ({}, {"label_extent": "extent.parquet"}, "label_extent"),
+            ({"field_embeddings": True}, {}, "field_embeddings"),
         ],
     )
     def test_refuses_settings_that_drop_or_blur_background(
@@ -219,6 +228,12 @@ class TestBackgroundConfig:
         data = self._data(**chips)
         data["stages"]["masks"] = masks
         with pytest.raises(ConfigError, match=match):
+            DatasetConfig.from_dict(data)
+
+    def test_refuses_a_scale(self) -> None:
+        data = self._data()
+        data["stages"]["scale"] = {"percent": 50}
+        with pytest.raises(ConfigError, match=r"stages\.scale"):
             DatasetConfig.from_dict(data)
 
     def test_needs_a_year(self) -> None:
@@ -264,6 +279,36 @@ class TestBackgroundPipeline:
             "ftw-32UNA0001": "land",
             "ftw-32UNA0002": "ocean",
         }
+
+    def test_chips_result_counts_the_kept_cells(self, tmp_path: Path) -> None:
+        ctx = self._run(tmp_path)
+        assert ctx.chips_result.total_cells == 2
+        assert ctx.chips_result.cells_with_coverage == 0
+
+    def test_a_field_next_to_a_cell_is_reported(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # A cell a few metres east of the second field: no coverage, but the mask grid
+        # snaps outward past the cell and reaches the field's boundary.
+        cells = {"ftw-32UNA0001": ("land", box(9.51505, 50.000, 9.52505, 50.010))}
+        selection = write_selection(tmp_path, cells)
+        ctx = pipeline.build_context(background_config(tmp_path, selection))
+        with caplog.at_level(logging.WARNING):
+            pipeline.run_pipeline(ctx, ["reproject", "chips", "boundaries", "masks"])
+        assert chip_ids(ctx.chips_path) == ["ftw-32UNA0001"]
+        assert ctx.labelled_background_chips == ["ftw-32UNA0001_2023"]
+        assert any("field pixels" in m and "ftw-32UNA0001" in m for m in caplog.messages)
+
+    def test_clean_masks_report_nothing(self, tmp_path: Path) -> None:
+        assert self._run(tmp_path).labelled_background_chips == []
+
+    def test_a_selection_whose_cells_all_hold_fields_builds_no_chip(self, tmp_path: Path) -> None:
+        cells = {"ftw-32UNA0003": CELLS["ftw-32UNA0003"]}
+        selection = write_selection(tmp_path, cells)
+        ctx = pipeline.build_context(background_config(tmp_path, selection))
+        pipeline.run_pipeline(ctx, ["reproject", "chips", "boundaries", "masks", "stac"])
+        assert chip_ids(ctx.chips_path) == []
+        assert ctx.stac_result.total_items == 0
 
     def test_masks_of_every_type_are_all_background(self, tmp_path: Path) -> None:
         ctx = self._run(tmp_path)

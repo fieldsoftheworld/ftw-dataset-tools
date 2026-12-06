@@ -332,3 +332,23 @@ class TestNearestFallback:
         drop_admin_names(chips)
 
         assert NEAREST_COLUMN not in gpd.read_parquet(chips).columns
+
+    def test_chips_far_apart_each_measure_near_themselves(self, tmp_path: Path) -> None:
+        far_coast = ("JPN", "Japan", "Hokkaido", "Far", 21, box(140.0, 43.0, 140.1, 43.05))
+        gaul = write_gaul(tmp_path / "gaul.parquet", [*COAST, far_coast])
+        # Each ~0.025 degrees of longitude east of its coast: about 1.6 km at 55N and
+        # 2.0 km at 43N. One projection for both would distort them by far more.
+        chips = write_chips(
+            tmp_path / "chips.parquet",
+            {
+                "dk": box(10.12, 55.075, 10.13, 55.085),
+                "jp": box(140.12, 43.02, 140.13, 43.03),
+            },
+        )
+
+        add_admin_names(chips, source=str(gaul), nearest=True)
+
+        km = dict(duckdb.sql(f"SELECT id, {NEAREST_COLUMN} FROM '{chips}'").fetchall())
+        assert km["dk"] == pytest.approx(1.6, abs=0.1)
+        assert km["jp"] == pytest.approx(2.03, abs=0.1)
+        assert read_names(chips)["jp"][3] == "Far"

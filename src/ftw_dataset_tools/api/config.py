@@ -313,8 +313,8 @@ class ChipsConfig:
     coverage_batch_size: int = field_stats.DEFAULT_COVERAGE_BATCH_SIZE
     # Background selection (select-background output; path resolved relative to the
     # config file) whose cells of the config's year become the chips instead of the
-    # grid cells under the fields. Needs min_coverage 0 and drop_border_chips false;
-    # see api/background_chips.py. Optional.
+    # grid cells under the fields. Needs min_coverage 0, drop_border_chips and
+    # field_embeddings false and no scale; see api/background_chips.py. Optional.
     background_cells: str | None = None
 
 
@@ -896,6 +896,8 @@ class DatasetConfig:
             ("drop_border_chips", chips.drop_border_chips, "set it to false"),
             ("presence_only", self.stages.masks.presence_only, "background needs full labels"),
             ("label_extent", self.stages.masks.label_extent is not None, "as for presence_only"),
+            ("field_embeddings", chips.field_embeddings, "no background chip holds a field"),
+            ("stages.scale", self.stages.scale.percent < 100, "it would drop selected cells"),
         ]
         for key, bad, why in problems:
             if bad:
