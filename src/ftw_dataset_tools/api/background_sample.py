@@ -51,7 +51,7 @@ from ftw_dataset_tools.api.geo import ensure_spatial_loaded, sql_path, write_geo
 from ftw_dataset_tools.api.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Collection, Iterable, Mapping, Sequence
 
     import pandas as pd
 
@@ -158,11 +158,14 @@ class Owners:
             if d.dataset not in self._coverage or chip_id in self._coverage[d.dataset]
         ]
 
-    def owner(self, chip_id: str, candidate_of: DatasetCandidates) -> str:
-        """The dataset the cell goes to; ``candidate_of`` (which has it as a candidate) covers it."""
+    def uncovered(self, d: DatasetCandidates, chip_ids: Iterable[str]) -> list[str]:
+        """The ids of ``d``'s candidates that its own coverage leaves out."""
+        coverage = self._coverage.get(d.dataset)
+        return [] if coverage is None else [i for i in chip_ids if i not in coverage]
+
+    def owner(self, chip_id: str) -> str:
+        """The dataset the cell goes to: computed over every dataset covering it."""
         covering = self.covering(chip_id)
-        if candidate_of not in covering:
-            covering.append(candidate_of)
         year = assigned_year(chip_id, sorted({d.year for d in covering}))
         same_year = [d.dataset for d in covering if d.year == year]
         return max(same_year, key=lambda name: (hash_key(f"{name}:{chip_id}", _DATASET_SALT), name))
@@ -259,8 +262,19 @@ def _read_coverage(con: duckdb.DuckDBPyConnection, d: DatasetCandidates) -> set[
 def _pool(
     candidates: pd.DataFrame, d: DatasetCandidates, owners: Owners, excluded: Collection[str]
 ) -> pd.DataFrame:
-    """The candidates that go to dataset ``d`` and are not excluded."""
-    mine = [owners.owner(i, d) == d.dataset for i in candidates["id"]]
+    """The candidates that go to dataset ``d`` and are not excluded.
+
+    Raises:
+        BackgroundError: If ``d``'s coverage leaves out some of its candidates (a stale
+            or foreign coverage file), as the cell's owner would then be ambiguous.
+    """
+    uncovered = owners.uncovered(d, candidates["id"])
+    if uncovered:
+        raise BackgroundError(
+            f"{d.dataset}: {len(uncovered):,} candidates are not in its coverage file "
+            f"(e.g. {uncovered[0]}); write both from the same background-candidates run"
+        )
+    mine = [owners.owner(i) == d.dataset for i in candidates["id"]]
     pool = candidates[mine]
     return pool[~pool["id"].isin(excluded)]
 
@@ -515,9 +529,11 @@ def select_background(
             )
             frames.append(rows)
             selections.append(selection)
-        output_path = _write_selection(
-            con, datasets, pd.concat(frames), Path(output_file), previous_columns
-        )
+        picked = pd.concat(frames)
+        repeated = sorted(set(picked["id"][picked["id"].duplicated()]))
+        if repeated:  # a guard: ownership and the frozen ids should make this impossible
+            raise BackgroundError(f"{len(repeated):,} cells picked twice, e.g. {repeated[0]}")
+        output_path = _write_selection(con, datasets, picked, Path(output_file), previous_columns)
     finally:
         con.close()
     return SelectionResult(output_path=output_path, datasets=tuple(selections))

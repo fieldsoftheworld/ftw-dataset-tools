@@ -115,6 +115,11 @@ def _pick_dataset(datasets: list[str], run: str | None, name: str, year: int) ->
     if not datasets:
         raise BackgroundCellsError(f"{name} selects no background cells in {year}")
     if len(datasets) == 1:
+        if run is not None and run != datasets[0] and not run.startswith(f"{datasets[0]}_"):
+            logger.warning(
+                f"{name}: the run's name ({run}) is not its dataset of {year} ({datasets[0]}); "
+                f"the chips carry source_dataset {datasets[0]}"
+            )
         return None
     matches = [d for d in datasets if run is not None and (run == d or run.startswith(f"{d}_"))]
     if matches:

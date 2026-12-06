@@ -185,10 +185,13 @@ class TestWriteBackgroundGrid:
         assert rest.source_dataset == "xx_2023"
         assert set(chip_ids(rest.path)) == set(frame["id"]) - set(moved)
 
-    def test_a_single_dataset_year_ignores_the_run_name(self, tmp_path: Path) -> None:
+    def test_a_single_dataset_year_warns_of_another_run_name(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
         selection = write_selection(tmp_path)
         grid = write_background_grid(selection, 2023, tmp_path / "g.parquet", dataset="other")
         assert grid.source_dataset == "xx_2023"
+        assert "run's name (other) is not its dataset" in caplog.text
 
 
 class TestDropCellsWithFields:

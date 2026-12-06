@@ -598,6 +598,38 @@ class TestPooledSource:
         pd.testing.assert_frame_equal(selected(first.output_path), selected(again.output_path))
         assert sum(d.carried for d in again.datasets) == 100
 
+    def test_rejects_candidates_outside_their_coverage(self, tmp_path: Path) -> None:
+        cells = ids("00", 10)
+        datasets = [
+            DatasetCandidates(
+                "es_cat_2024",
+                2024,
+                write_candidates(tmp_path / "cat.parquet", dict.fromkeys(cells, "land")),
+                10,
+                write_ids(tmp_path / "cells.parquet", cells[:5]),
+            ),
+            DatasetCandidates(
+                "es_2025",
+                2025,
+                write_candidates(tmp_path / "es.parquet", dict.fromkeys(cells, "land")),
+                10,
+            ),
+        ]
+        with pytest.raises(BackgroundError, match="5 candidates are not in its coverage"):
+            select_background(datasets, tmp_path / "out.parquet")
+
+    def test_split_datasets_of_one_year_keep_all_their_candidates(self, tmp_path: Path) -> None:
+        # A union source split by canton: disjoint candidates, each its own coverage.
+        parts = {"ch_ag_2025": ids("00", 300), "ch_zh_2025": ids("10", 300)}
+        datasets = []
+        for name, cells in parts.items():
+            path = write_candidates(tmp_path / f"{name}.parquet", dict.fromkeys(cells, "land"))
+            datasets.append(DatasetCandidates(name, 2025, path, 10, path))
+        frame = selected(select_background(datasets, tmp_path / "out.parquet").output_path)
+        assert len(frame) == 600
+        for name, cells in parts.items():
+            assert set(frame[frame["source_dataset"] == name]["id"]) == set(cells)
+
     def test_rejects_an_unreadable_coverage_file(self, tmp_path: Path) -> None:
         bad = tmp_path / "cells.parquet"
         bad.write_text("not parquet")
