@@ -419,3 +419,14 @@ def test_region_across_the_antimeridian_is_refused(tmp_path: Path) -> None:
         find_background_candidates(
             fields, ["FJI"], tmp_path / "o.parquet", gaul_source=str(gaul), grid_source="none"
         )
+
+
+def test_land_counts_as_far_when_the_fields_file_is_empty(
+    tmp_path: Path, world: dict, caplog: pytest.LogCaptureFixture
+) -> None:
+    fields = write_fields(tmp_path / "fields.parquet", [])
+
+    result = find_background_candidates(fields, ["AAA"], tmp_path / "out.parquet", **world)
+
+    assert result.far_land == result.candidates["land"] > 0
+    assert "has no polygons" in caplog.text

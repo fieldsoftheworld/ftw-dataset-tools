@@ -470,6 +470,7 @@ def field_distance(
         return np.zeros(0)
     centres = _field_centres(con, fields)
     if not len(centres):
+        logger.warning(f"{fields.path.name} has no polygons, so no cell has a distance to one")
         return np.full(len(cells), np.nan)
     centres = chip_grid.reprojector(fields.crs, crs)(centres)
     points = shapely.get_coordinates(shapely.centroid(cells))
@@ -715,5 +716,6 @@ def _result(
         with_field=int(hits["kept_hit"].sum()),
         candidates={c: int((frame["background_class"] == c).sum()) for c in CLASSES},
         class_filter_catch=int((frame["source_polygons"] > 0).sum()),
-        far_land=int((land & (frame["distance_to_field_km"] > FAR_FROM_FIELDS_KM)).sum()),
+        # NaN (a fields file without polygons) is as far as it gets.
+        far_land=int((land & ~(frame["distance_to_field_km"] <= FAR_FROM_FIELDS_KM)).sum()),
     )
