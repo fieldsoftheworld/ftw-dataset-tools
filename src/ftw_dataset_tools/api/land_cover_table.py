@@ -15,9 +15,22 @@ with the chip's Impact Observatory class shares as flat columns:
 A chip whose tile has no IO map gets nulls. Each chip is read once per map: the keys
 (at_2024, at_2025) that both resolve to IO 2023 share one read.
 
+Values can differ slightly from the per-dataset ``ftw:landcover_*`` of :mod:`land_cover`:
+a chip across a zone or latitude-band edge reads every tile it touches (a tile without
+the map year leaves its part as nodata), the tile is the id's zone with the band of the
+chip's centre, footprints across the antimeridian are unwrapped, and values outside
+``IO_CLASSES`` count as nodata.
+
 The run is resumable: rows are written to ``<output>.parts/`` as they finish, and a rerun
-skips the keys already there. A chip that still cannot be read after a few attempts is
-written to ``<output stem>_failures.parquet`` instead and retried by the next run.
+skips the keys already there, provided the parts' manifest (format version, ftwd version,
+source, columns) matches. A finished run without failures deletes the parts, so running
+it again recomputes everything. A chip that still cannot be read after a few attempts is
+written to ``<output stem>_failures.parquet`` instead and retried by the next run; a map
+that cannot be opened fails the rest of its task at once, and ``max_failed_tasks`` tasks
+in a row without a read stop the run.
+
+For the full root chips table (3.09M rows), loading and planning peak at about 5 GB of
+memory (measured 4.6 GB).
 """
 
 from __future__ import annotations

@@ -721,14 +721,30 @@ IO has, with `landcover_year_exact: false`; IO covers 2017-2023, so 2024 and 202
 (`water`, `trees`, `flooded_vegetation`, `crops`, `built_area`, `bare_ground`, `snow_ice`,
 `clouds`, `rangeland`; they sum to 100), `landcover_nodata_pct` is the share of the chip's
 pixels without a class, and `landcover_dominant` is the IO name of the largest class. A
-chip whose tile has no IO map gets nulls. The year is the `--year-col` column, or else
-the trailing `_YYYY` of `--dataset-col`. Years that resolve to the same map share one
-read, and a chip across a grid-zone or latitude-band edge reads every tile it touches.
+chip whose tile has no IO map gets nulls. The year is the `--year-col` column, or the
+trailing `_YYYY` of `--dataset-col` where that column is absent or null. Years that resolve
+to the same map share one read.
+
+The values can differ slightly from a dataset's own `ftw:landcover_*` (from
+`add-land-cover`): a chip across a grid-zone or latitude-band edge reads every tile it
+touches (`add-land-cover` reads one, so the part in the other tile counts as nodata
+there), the tile is the id's zone with the band of the chip's centre (some ids carry a
+wrong band letter), chips across the antimeridian are read whole, and values outside IO's
+legend count as nodata. Where a second tile has no map for the year, its part of the chip
+counts as nodata (the run logs how many chips this affects).
 
 The run is resumable: finished rows wait in `<output>.parts/` until the end, and a rerun
-skips them (`--no-resume` starts over). A chip that still fails to read after a few
-attempts is listed in `<output stem>_failures.parquet` and the command exits with an
-error; rerun it to retry those chips.
+skips them (`--no-resume` starts over). The parts folder records the code and settings
+that wrote it, and a run with different ones refuses to resume it. Once a run finishes
+without failures the parts are deleted, so running it again recomputes everything. A chip
+that still fails to read after a few attempts is listed in `<output stem>_failures.parquet`
+and the command exits with an error; rerun it to retry those chips. When an IO map can't
+be opened, the rest of its read task fails at once, and after `--max-failed-tasks`
+(default 20) tasks in a row read nothing the run stops, keeping what it finished.
+
+On the full root chips table (3.09M rows, 2.49M chip reads) the run takes about 70
+minutes with `--workers 32` on a large instance, and loading and planning use about 5 GB
+of memory.
 
 ### chips-tiles
 
