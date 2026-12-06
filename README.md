@@ -705,6 +705,48 @@ a split value other than train, val or test; a `--local` predefined dataset whos
 has no `split`; a predefined dataset no chip of which has a split; and a presence-only chip
 in a frozen val or test admin2 unit.
 
+### chips-land-cover
+
+Write the Impact Observatory land cover of every (id, year) in a chips table, such as the
+root chips table above, for the catalog to join on:
+
+```bash
+ftwd chips-land-cover staging/chips/chips.parquet work/chips_land_cover.parquet --workers 32
+```
+
+Each distinct (id, year) is one row, sorted by both, with the same IO maps as
+`add-land-cover`: `landcover_year` is the map read (the chip's year, or the nearest year
+IO has, with `landcover_year_exact: false`; IO covers 2017-2023, so 2024 and 2025 read
+2023), `landcover_<class>_pct` is each IO class's share of the chip's valid pixels
+(`water`, `trees`, `flooded_vegetation`, `crops`, `built_area`, `bare_ground`, `snow_ice`,
+`clouds`, `rangeland`; they sum to 100), `landcover_nodata_pct` is the share of the chip's
+pixels without a class, and `landcover_dominant` is the IO name of the largest class. A
+chip whose tile has no IO map gets nulls. The year is the `--year-col` column, or the
+trailing `_YYYY` of `--dataset-col` where that column is absent or null. Years that resolve
+to the same map share one read.
+
+The values can differ slightly from a dataset's own `ftw:landcover_*` (from
+`add-land-cover`): a chip across a grid-zone or latitude-band edge reads every tile it
+touches (`add-land-cover` reads one, so the part in the other tile counts as nodata
+there), the tile is the id's zone with the band of the chip's centre (some ids carry a
+wrong band letter), chips across the antimeridian are read whole, and values outside IO's
+legend count as nodata. Where a second tile has no map for the year, its part of the chip
+counts as nodata (the run logs how many chips this affects).
+
+The run is resumable: finished rows wait in `<output>.parts/` until the end, and a rerun
+skips them (`--no-resume` starts over). The parts folder records the code and settings
+that wrote it, and a run with different ones refuses to resume it. Once a run finishes
+without failures the parts are deleted, so running it again recomputes everything. A chip
+that still fails to read after a few attempts is listed in `<output stem>_failures.parquet`
+and the command exits with an error; rerun it to retry those chips. When an IO map can't
+be opened, the rest of its read task fails at once, and when tasks on `--max-failed-tasks`
+(default 20) different maps in a row read nothing the run stops, keeping what it
+finished. One bad map alone never stops the run; its chips go to the failures file.
+
+On the full root chips table (3.09M rows, 2.49M chip reads) the run takes about 70
+minutes with `--workers 32` on a large instance, and loading and planning use about 5 GB
+of memory.
+
 ### chips-tiles
 
 Tile the root chips table into PMTiles, every chip location at every zoom (needs

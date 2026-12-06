@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -27,7 +28,7 @@ import numpy as np
 import rasterio
 from rasterio.features import bounds as geometry_bounds
 from rasterio.features import geometry_mask
-from rasterio.warp import transform_geom
+from rasterio.warp import Resampling, reproject, transform_bounds, transform_geom
 from rasterio.windows import Window
 
 from ftw_dataset_tools.api.chips_io import (
@@ -101,6 +102,12 @@ NO_YEAR_REASON = "no dataset year"
 
 _BAND_LETTERS = "CDEFGHJKLMNPQRSTUVWX"
 
+# An FTW chip id starts with its UTM zone: ``ftw-33UVP8466`` is in zone 33.
+_CHIP_ID_ZONE = re.compile(r"^ftw-(0?[1-9]|[1-5]\d|60)[C-HJ-NP-X][A-HJ-NP-Z]{2}\d+$")
+
+# GDAL settings for reading the COGs: no directory listing on open.
+GDAL_ENV = {"GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR"}
+
 
 # ---- year and tile selection ----------------------------------------------
 
@@ -150,6 +157,46 @@ def gzd_for_point(lon: float, lat: float) -> str | None:
     return f"{zone:02d}{band}"
 
 
+def gzd_for_chip(chip_id: str, lon: float, lat: float) -> str | None:
+    """Grid zone designator of a chip whose centre is at (``lon``, ``lat``).
+
+    The zone comes from an FTW chip id when there is one (``ftw-33UVP8466``), since the
+    chip's grid follows it also at zone seams and in the Norway/Svalbard exceptions;
+    the latitude band always comes from the centre. The band letter of an id is not
+    used: some published ids carry the wrong one (``ftw-33CWM6472`` lies at 64.6 N, in
+    band W).
+    """
+    from_point = gzd_for_point(lon, lat)
+    found = _CHIP_ID_ZONE.match(chip_id)
+    if found is None or from_point is None:
+        return from_point
+    return f"{int(found.group(1)):02d}{from_point[-1]}"
+
+
+def unwrap_antimeridian(geometry: dict) -> dict:
+    """``geometry`` with longitudes made continuous across the antimeridian.
+
+    A lon/lat polygon that crosses 180 degrees is stored with longitudes near both +180
+    and -180, so its bounds and centroid span the globe. When the bounds are wider than
+    180 degrees, the negative longitudes are shifted by +360 (e.g. -179.9 -> 180.1), so
+    the shape is contiguous; other geometries are returned unchanged.
+    """
+    west, _, east, _ = geometry_bounds(geometry)
+    if east - west <= 180:
+        return geometry
+    return {
+        "type": geometry["type"],
+        "coordinates": _shift_negative(geometry["coordinates"]),
+    }
+
+
+def _shift_negative(coords: object) -> object:
+    if isinstance(coords, (list, tuple)) and coords and isinstance(coords[0], (int, float)):
+        lon, *rest = coords
+        return [lon + 360 if lon < 0 else lon, *rest]
+    return [_shift_negative(c) for c in coords]  # type: ignore[union-attr]
+
+
 def _zone_exception(zone: int, band: str, lon: float) -> int:
     if band == "V" and 3 <= lon < 12:
         return 32
@@ -173,16 +220,23 @@ class TileSource(Protocol):
 
 
 class IOLulcSource:
-    """IO annual LULC v02 on Microsoft Planetary Computer, with signed hrefs."""
+    """IO annual LULC v02 on Microsoft Planetary Computer.
 
-    def __init__(self, stac_url: str = STAC_API_URL) -> None:
+    Hrefs are signed when indexed, unless ``sign`` is False: a run longer than the
+    signature's lifetime (about an hour) signs each href when it opens it, with
+    :func:`signed_href`.
+    """
+
+    def __init__(self, stac_url: str = STAC_API_URL, *, sign: bool = True) -> None:
         self.stac_url = stac_url
+        self.sign = sign
 
     def index(self, bbox: tuple[float, float, float, float]) -> TileIndex:
         import planetary_computer
         from pystac_client import Client
 
-        client = Client.open(self.stac_url, modifier=planetary_computer.sign_inplace)
+        modifier = planetary_computer.sign_inplace if self.sign else None
+        client = Client.open(self.stac_url, modifier=modifier)
         search = client.search(collections=[PRODUCT], bbox=list(bbox))
         index: TileIndex = {}
         for item in search.items():
@@ -192,20 +246,37 @@ class IOLulcSource:
         return index
 
 
+def signed_href(href: str) -> str:
+    """``href`` with a current Planetary Computer signature; other hrefs as they are.
+
+    Signatures are cached and renewed shortly before they expire, so this is cheap to
+    call before every open. An href that is already signed is returned unchanged.
+    """
+    import planetary_computer
+
+    return planetary_computer.sign_url(href)
+
+
 # ---- pixel counting -------------------------------------------------------
 
 
-def _pixel_window(src: DatasetReader, bounds: tuple[float, float, float, float]) -> Window | None:
-    """Whole-pixel window covering ``bounds`` (in the dataset CRS), clipped to the raster."""
+def _pixel_window(
+    src: DatasetReader, bounds: tuple[float, float, float, float], *, clip: bool = True
+) -> Window | None:
+    """Whole-pixel window covering ``bounds`` (in the dataset CRS), clipped to the raster.
+
+    With ``clip=False`` the window may extend past the raster, as a grid to read into.
+    """
     left, bottom, right, top = bounds
     inverse = ~src.transform
     corners = [inverse * (x, y) for x in (left, right) for y in (bottom, top)]
     cols = [c for c, _ in corners]
     rows = [r for _, r in corners]
-    col_off = max(0, math.floor(min(cols)))
-    row_off = max(0, math.floor(min(rows)))
-    col_end = min(src.width, math.ceil(max(cols)))
-    row_end = min(src.height, math.ceil(max(rows)))
+    col_off, row_off = math.floor(min(cols)), math.floor(min(rows))
+    col_end, row_end = math.ceil(max(cols)), math.ceil(max(rows))
+    if clip:
+        col_off, row_off = max(0, col_off), max(0, row_off)
+        col_end, row_end = min(src.width, col_end), min(src.height, row_end)
     if col_end <= col_off or row_end <= row_off:
         return None
     return Window(col_off, row_off, col_end - col_off, row_end - row_off)
@@ -228,6 +299,64 @@ def count_classes(src: DatasetReader, geometry: dict) -> np.ndarray:
         invert=True,
     )
     return np.bincount(data[inside].astype(np.int64, copy=False))
+
+
+def chip_class_counts(src: DatasetReader, geometry: dict) -> np.ndarray:
+    """``count_classes`` for a chip footprint given in lon/lat (``CHIPS_CRS``)."""
+    return count_classes(src, transform_geom(CHIPS_CRS, src.crs, geometry))
+
+
+def merged_class_counts(srcs: Sequence[DatasetReader], geometry: dict) -> np.ndarray:
+    """``chip_class_counts`` for a chip that spans several tiles.
+
+    IO masks each tile to its grid zone, so a chip across a zone or latitude-band edge
+    has nodata in each tile where the other has data. The tiles are read onto the grid
+    of the first one (nearest; an aligned tile in the same CRS is copied as is), the
+    first valid value winning, and the merged pixels inside the chip are counted.
+    """
+    main = srcs[0]
+    footprint = transform_geom(CHIPS_CRS, main.crs, geometry)
+    window = _pixel_window(main, geometry_bounds(footprint), clip=False)
+    if window is None:
+        return np.zeros(0, dtype=np.int64)
+    transform = main.window_transform(window)
+    grid = np.full((int(window.height), int(window.width)), NODATA, dtype=np.uint8)
+    for src in srcs:
+        _fill_nodata_from(src, grid, main.crs, transform)
+    inside = geometry_mask([footprint], out_shape=grid.shape, transform=transform, invert=True)
+    return np.bincount(grid[inside].astype(np.int64, copy=False))
+
+
+def _fill_nodata_from(src: DatasetReader, grid: np.ndarray, crs: object, transform: object) -> None:
+    """Write ``src``'s valid pixels into the nodata pixels of ``grid`` (nearest)."""
+    height, width = grid.shape
+    left, top = transform * (0, 0)  # type: ignore[operator]
+    right, bottom = transform * (width, height)  # type: ignore[operator]
+    bounds = transform_bounds(crs, src.crs, left, bottom, right, top, densify_pts=21)
+    window = _pixel_window(src, bounds)
+    if window is None:
+        return
+    warped = np.full_like(grid, NODATA)
+    reproject(
+        source=src.read(1, window=window),
+        destination=warped,
+        src_transform=src.window_transform(window),
+        src_crs=src.crs,
+        src_nodata=NODATA,
+        dst_transform=transform,
+        dst_crs=crs,
+        dst_nodata=NODATA,
+        resampling=Resampling.nearest,
+    )
+    empty = grid == NODATA
+    grid[empty] = warped[empty]
+
+
+def gzds_for_geometry(geometry: dict) -> list[str]:
+    """Grid zones the lon/lat bounding box of ``geometry`` touches, sorted."""
+    west, south, east, north = geometry_bounds(geometry)
+    zones = {gzd_for_point(x, y) for x in (west, east) for y in (south, north)}
+    return sorted(z for z in zones if z is not None)
 
 
 def class_entries(counts: np.ndarray, classes: dict[int, str] = IO_CLASSES) -> list[dict] | None:
@@ -379,14 +508,8 @@ def _plan_reads(
 
 def _read_task(task: _ReadTask) -> list[tuple[str, np.ndarray]]:
     """Open one COG and count classes for each of the task's chips."""
-    with (
-        rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR"),
-        rasterio.open(task.href) as src,
-    ):
-        return [
-            (chip.chip_id, count_classes(src, transform_geom(CHIPS_CRS, src.crs, chip.geometry)))
-            for chip in task.chips
-        ]
+    with rasterio.Env(**GDAL_ENV), rasterio.open(task.href) as src:
+        return [(chip.chip_id, chip_class_counts(src, chip.geometry)) for chip in task.chips]
 
 
 def _read_all(tasks: list[_ReadTask], workers: int) -> list[tuple]:
