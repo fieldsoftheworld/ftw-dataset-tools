@@ -80,6 +80,38 @@ class TestCreateChipsCommand:
         assert result.exit_code == 0
         assert output_file.exists()
 
+    @pytest.mark.parametrize("grid_args", [[], ["--grid-source", "dynamic"]])
+    def test_dynamic_grid_source(
+        self, sample_fields_geoparquet: Path, tmp_path: Path, grid_args: list[str]
+    ) -> None:
+        """The FTW grid is generated, not fetched, by default and with --grid-source dynamic."""
+        import duckdb
+
+        output_file = tmp_path / "chips.parquet"
+        runner = CliRunner()
+        result = runner.invoke(
+            cli,
+            [
+                "create-chips",
+                str(sample_fields_geoparquet),
+                *grid_args,
+                "-o",
+                str(output_file),
+                "--min-coverage",
+                "1.0",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert "Grid source: generated from MGRS (dynamic)" in result.output
+        ids = [r[0] for r in duckdb.sql(f"SELECT id FROM '{output_file}'").fetchall()]
+        assert ids
+        assert all(i.startswith("ftw-32U") for i in ids)
+
+    def test_help_lists_grid_source(self) -> None:
+        result = CliRunner().invoke(cli, ["create-chips", "--help"])
+        assert "--grid-source" in result.output
+        assert "dynamic" in result.output
+
     def test_min_coverage_option(
         self, sample_fields_geoparquet: Path, sample_grid_geoparquet: Path, tmp_path: Path
     ) -> None:
