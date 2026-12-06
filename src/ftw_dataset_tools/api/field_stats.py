@@ -33,15 +33,17 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-# Default FTW grid source on Source Cooperative. v0.2 fills GZDs 02R, 32R, 44R, 50R and 07X,
-# which v0.1 left nearly empty, and corrects mgrs_10km in 39 more; every v0.1 cell elsewhere is
-# unchanged.
-DEFAULT_FTW_GRID_SOURCE = (
-    "s3://us-west-2.opendata.source.coop/ftw/ftw-grid/v0.2/partitioned/by_gzd/gzd=*/*.parquet"
-)
-
 # grid_source value that generates the FTW grid from MGRS math instead of fetching it.
 DYNAMIC_GRID_SOURCE = dynamic_grid.DYNAMIC_GRID_SOURCE
+
+# Default FTW grid source: generated, since the published grid (v0.2 on Source Cooperative)
+# has misplaced cells in seven GZD files and no cells in 13 GZDs.
+DEFAULT_FTW_GRID_SOURCE = DYNAMIC_GRID_SOURCE
+
+# Last published FTW grid, for passing as grid_source explicitly.
+PUBLISHED_FTW_GRID_SOURCE = (
+    "s3://us-west-2.opendata.source.coop/ftw/ftw-grid/v0.2/partitioned/by_gzd/gzd=*/*.parquet"
+)
 
 
 def is_dynamic_source(grid_source: str) -> bool:
@@ -84,6 +86,7 @@ __all__ = [
     "DEFAULT_MIN_CHIP_AREA",
     "DEFAULT_MIN_COVERAGE",
     "DYNAMIC_GRID_SOURCE",
+    "PUBLISHED_FTW_GRID_SOURCE",
     "CRSMismatchError",
     "FieldStatsResult",
     "add_field_stats",

@@ -290,12 +290,12 @@ class ChipsConfig:
     # this size; a grid_file is used as-is, so match this to it. Also the reference for
     # min_chip_area.
     km_size: float = field_stats.DEFAULT_CHIP_KM_SIZE
-    # Local FTW grid parquet to use instead of fetching from Source Coop. Path is
+    # Local FTW grid parquet to use instead of the generated grid. Path is
     # resolved relative to the config file. Optional.
     grid_file: str | None = None
-    # Alternate remote grid source (URL / S3 glob) overriding the Source Coop
-    # default, or "dynamic" to generate the same cells from MGRS math instead of
-    # fetching them. Ignored when grid_file is set. Optional.
+    # Remote grid source (URL / S3 glob) to fetch the cells from instead of
+    # generating them; "dynamic" (the default) generates them from MGRS math.
+    # Ignored when grid_file is set. Optional.
     grid_source: str | None = None
     # Per-chip HCAT crop composition (skipped automatically when the fields lack hcat:code).
     crop_stats: bool = True

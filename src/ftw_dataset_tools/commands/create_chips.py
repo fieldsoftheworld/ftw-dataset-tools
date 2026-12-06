@@ -15,15 +15,15 @@ from ftw_dataset_tools.commands.options import KM_SIZE, KM_SIZE_HELP
     "--grid-file",
     type=click.Path(exists=True),
     default=None,
-    help="Grid file. If not specified, fetches from FTW grid on Source Coop.",
+    help="Grid file. If not specified, the cells come from --grid-source.",
 )
 @click.option(
     "--grid-source",
     default=field_stats.DEFAULT_FTW_GRID_SOURCE,
-    show_default="FTW grid v0.2 on Source Coop",
+    show_default=True,
     help=(
-        "Where to get the FTW grid when --grid-file is not given: a URL or S3 glob of a "
-        "published grid, or 'dynamic' to generate the same cells from MGRS math."
+        "Where to get the FTW grid when --grid-file is not given: 'dynamic' to generate the "
+        "cells from MGRS math, or a URL or S3 glob of a published grid."
     ),
 )
 @click.option(
@@ -140,9 +140,9 @@ def create_chips_cmd(
     Calculates what percentage of each grid cell is covered by field boundary
     polygons using DuckDB's spatial extension.
 
-    If no grid file is provided, fetches grid cells from the FTW grid on
-    Source Cooperative, filtered by the bounds of the fields file, and cuts
-    them to --km-size (in kilometres; 2 km by default).
+    If no grid file is provided, generates the FTW grid cells over the bounds
+    of the fields file (or fetches them from --grid-source) and cuts them to
+    --km-size (in kilometres; 2 km by default).
 
     When using a local grid file, the grid and fields files must have the same
     CRS. If they don't match, use --reproject to automatically reproject both
@@ -155,7 +155,6 @@ def create_chips_cmd(
     Examples:
         ftwd create-chips fields.parquet
         ftwd create-chips fields.parquet --grid-file grid.parquet
-        ftwd create-chips fields.parquet --grid-source dynamic
         ftwd create-chips fields.parquet --km-size 0.5
         ftwd create-chips fields.parquet -o output.parquet
         ftwd create-chips fields.parquet --reproject
@@ -167,8 +166,6 @@ def create_chips_cmd(
         click.echo(f"Grid file: {grid_file}")
     elif field_stats.is_dynamic_source(grid_source):
         click.echo("Grid source: generated from MGRS (dynamic)")
-    elif grid_source == field_stats.DEFAULT_FTW_GRID_SOURCE:
-        click.echo("Grid source: FTW grid on Source Coop (fetching by bounds)")
     else:
         click.echo(f"Grid source: {grid_source} (fetching by bounds)")
 

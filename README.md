@@ -475,8 +475,8 @@ ftwd create-chips fields.parquet --reproject
 ```
 
 **Options:**
-- `--grid-file` - Local grid file (if not specified, fetches from FTW grid on Source Coop)
-- `--grid-source` - Where to get the FTW grid without `--grid-file`: a URL or S3 glob of a published grid (default: FTW grid v0.2 on Source Coop), or `dynamic` to generate the cells from MGRS math (see [Dynamic FTW grid](#dynamic-ftw-grid))
+- `--grid-file` - Local grid file (if not specified, the cells come from `--grid-source`)
+- `--grid-source` - Where to get the FTW grid without `--grid-file`: `dynamic` (the default) to generate the cells from MGRS math (see [Dynamic FTW grid](#dynamic-ftw-grid)), or a URL or S3 glob of a published grid such as v0.2 on Source Coop (`s3://us-west-2.opendata.source.coop/ftw/ftw-grid/v0.2/partitioned/by_gzd/gzd=*/*.parquet`)
 - `-o, --output` - Output file path (defaults to `chips_<fields_basename>.parquet`)
 - `--coverage-col` - Name for coverage column (default: `field_coverage_pct`)
 - `--min-coverage` - Exclude grid cells below this coverage percentage
@@ -488,7 +488,7 @@ ftwd create-chips fields.parquet --reproject
 
 ### Dynamic FTW grid
 
-`--grid-source dynamic` (or `stages.chips.grid_source: dynamic` in a `run` config) generates the FTW grid cells over the fields instead of fetching them from Source Coop. Each cell is a 2 km square of its UTM zone, aligned with the MGRS 100 km squares and clipped to its grid zone, with the Norway and Svalbard zone exceptions. The ids, cutting to `--km-size`, band-line joining and `--min-chip-area` work as with the published grid. It is opt-in for now; the remote grid stays the default.
+By default, ftwd generates the FTW grid cells over the fields instead of fetching them from Source Coop (`--grid-source dynamic`, or `stages.chips.grid_source: dynamic` in a `run` config). Each cell is a 2 km square of its UTM zone, aligned with the MGRS 100 km squares and clipped to its grid zone, with the Norway and Svalbard zone exceptions. The ids, cutting to `--km-size`, band-line joining and `--min-chip-area` work as with the published grid.
 
 Whole cells match the published grid to within 1 cm, and every chip kept by `--min-chip-area` gets the same 10 m raster grid. They differ where the published grid has defects:
 

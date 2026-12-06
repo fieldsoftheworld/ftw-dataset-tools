@@ -80,8 +80,11 @@ class TestCreateChipsCommand:
         assert result.exit_code == 0
         assert output_file.exists()
 
-    def test_dynamic_grid_source(self, sample_fields_geoparquet: Path, tmp_path: Path) -> None:
-        """--grid-source dynamic generates the FTW grid instead of fetching it."""
+    @pytest.mark.parametrize("grid_args", [[], ["--grid-source", "dynamic"]])
+    def test_dynamic_grid_source(
+        self, sample_fields_geoparquet: Path, tmp_path: Path, grid_args: list[str]
+    ) -> None:
+        """The FTW grid is generated, not fetched, by default and with --grid-source dynamic."""
         import duckdb
 
         output_file = tmp_path / "chips.parquet"
@@ -91,8 +94,7 @@ class TestCreateChipsCommand:
             [
                 "create-chips",
                 str(sample_fields_geoparquet),
-                "--grid-source",
-                "dynamic",
+                *grid_args,
                 "-o",
                 str(output_file),
                 "--min-coverage",

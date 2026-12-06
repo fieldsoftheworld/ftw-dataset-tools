@@ -1728,8 +1728,12 @@ class TestChipsStageGridSource:
     @pytest.mark.parametrize(
         ("chips_cfg", "grid_source"),
         [
-            ({}, field_stats.DEFAULT_FTW_GRID_SOURCE),
+            ({}, field_stats.DYNAMIC_GRID_SOURCE),
             ({"grid_source": "dynamic"}, field_stats.DYNAMIC_GRID_SOURCE),
+            (
+                {"grid_source": field_stats.PUBLISHED_FTW_GRID_SOURCE},
+                field_stats.PUBLISHED_FTW_GRID_SOURCE,
+            ),
         ],
     )
     def test_config_reaches_add_field_stats(
