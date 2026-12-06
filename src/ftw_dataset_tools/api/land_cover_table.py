@@ -405,20 +405,20 @@ class _Maps:
 
     def __init__(self) -> None:
         self._open: dict[str, DatasetReader] = {}
-        #: Whether the last ``counts`` failed while opening a COG, not reading it.
-        self.open_failed = False
+        #: The COG the last ``counts`` failed to open, if it failed while opening one.
+        self.failed_open: str | None = None
 
     def _src(self, href: str) -> DatasetReader:
         if href not in self._open:
             try:
                 self._open[href] = rasterio.open(land_cover.signed_href(href))
             except Exception:
-                self.open_failed = True
+                self.failed_open = href
                 raise
         return self._open[href]
 
     def counts(self, href: str, unit: _Unit) -> np.ndarray:
-        self.open_failed = False
+        self.failed_open = None
         if not unit.chip.other_tiles:
             return land_cover.chip_class_counts(self._src(href), unit.chip.geometry)
         srcs = [self._src(h) for h in (href, *unit.other_hrefs)]
@@ -458,7 +458,9 @@ def _run_task(task: _Task) -> list[_UnitResult]:
             for i, unit in enumerate(task.units):
                 result = _count_unit(maps, task, unit)
                 results.append(result)
-                if result[1] is None and maps.open_failed:
+                # Only the task's own map failing dooms the rest; a seam chip's other
+                # tile failing fails that chip alone.
+                if result[1] is None and maps.failed_open == task.href:
                     rest = task.units[i + 1 :]
                     if rest:
                         logger.warning(

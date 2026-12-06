@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import duckdb
 import geopandas as gpd
 import numpy as np
+import pandas as pd
 import pytest
 import rasterio
 from pyproj import Transformer
@@ -556,6 +557,22 @@ class TestFailures:
         assert opens == [gone] * land_cover_table.READ_ATTEMPTS  # the first chip's attempts only
         assert result.failures == 3
         assert all("gone.tif" in r["error"] for r in read_output(result.failures_path).values())
+
+    def test_a_bad_other_tile_fails_only_its_seam_chip(self, tmp_path: Path) -> None:
+        """33T can't be opened: the chip across 48 N fails; B, in the same task, is still read."""
+        path, north, _south = band_setup(tmp_path, north_shift=100)  # main tile 33U
+        seam = gpd.read_parquet(path)
+        plain = gpd.GeoDataFrame(
+            {"id": [B], "year": [2021]}, geometry=[chip_polygon(0, 0, 50, 50)], crs="EPSG:4326"
+        )
+        gpd.GeoDataFrame(pd.concat([seam, plain]), crs="EPSG:4326").to_parquet(path)
+        source = LocalSource({"33U": {2021: north}, "33T": {2021: str(tmp_path / "gone.tif")}})
+
+        result = run_table(path, tmp_path / "lc.parquet", source=source)
+
+        assert result.failures == 1
+        assert list(read_output(result.failures_path)) == [(A, 2021)]
+        assert list(read_output(tmp_path / "lc.parquet")) == [(B, 2021)]
 
     def test_an_outage_stops_the_run_and_keeps_finished_rows(self, tmp_path: Path) -> None:
         good = write_tile(tmp_path / "a.tif")
