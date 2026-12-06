@@ -741,10 +741,14 @@ ftwd background-candidates dk-2023.parquet --region DNK \
 ```
 
 Cells overlapping land outside the region are left out, and so are sea cells nearer other
-land than the region's (the halfway line in shared seas). Each cell gets
+land than the region's (the halfway line in shared seas). `--exclude-region` leaves units
+out of the region, such as islands the dataset doesn't cover; regions crossing the
+antimeridian are refused. Polygons with no class count as background. Each cell gets
 `background_class` (`land` when at least 99% of it is on land, `coastal`, or `ocean`),
 `land_pct`, `distance_to_land_km`, `source_polygons` (polygons of any class overlapping
-it) and `unfiltered_coverage_pct` (the share they cover).
+it), `unfiltered_coverage_pct` (the share they cover) and `distance_to_field_km` (to the
+bounding box of the nearest polygon of any class), so land far from any labelled data can
+be dropped. Lakes outside every GAUL unit come out as `ocean`.
 
 `select-background` takes one source's candidates across its years and picks about
 `--target-fraction` (default 0.05) of each year's chips. Each cell gets one year by a hash

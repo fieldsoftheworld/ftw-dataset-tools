@@ -88,3 +88,26 @@ def test_bad_unit_is_a_click_error(tmp_path: Path) -> None:
 
     assert result.exit_code == 1
     assert "not an ISO3 code" in result.output
+
+
+def test_exclude_region(tmp_path: Path) -> None:
+    fields = write_fields(tmp_path / "fields.parquet")
+    out = tmp_path / "out.parquet"
+
+    result = CliRunner().invoke(
+        cli,
+        [
+            "background-candidates",
+            str(fields),
+            "--region",
+            "AAA",
+            "--exclude-region",
+            "gaul2:12",
+            "-o",
+            str(out),
+            *sources(tmp_path),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert not set(gpd.read_parquet(out)["id"]) & {cell_id(0, 2), cell_id(2, 2)}

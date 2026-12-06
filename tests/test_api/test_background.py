@@ -305,3 +305,115 @@ def test_polygons_with_a_null_class_are_background(tmp_path: Path, world: dict) 
     rows = read(result.output_path)
     assert rows[cell_id(4, 0)]["source_polygons"] == 1
     assert result.with_field == 7
+
+
+def test_iso3_codes_in_any_case(tmp_path: Path, world: dict) -> None:
+    assert RegionUnits.parse(["aut", "xJK"]).iso3 == ("AUT", "xJK")
+    fields = write_fields(tmp_path / "fields.parquet")
+
+    result = find_background_candidates(fields, ["aaa"], tmp_path / "out.parquet", **world)
+
+    assert result.total > 0
+
+
+def test_fields_in_another_projected_crs(tmp_path: Path, world: dict) -> None:
+    cf = write_filter(tmp_path / "filter.yaml")
+    fields = write_fields(tmp_path / "fields.parquet", crs="EPSG:31287")
+
+    result = find_background_candidates(
+        fields, ["AAA"], tmp_path / "out.parquet", class_filter=cf, band_km=5, **world
+    )
+
+    rows = read(result.output_path)
+    assert result.candidates == {"land": 2, "coastal": 1, "ocean": 3}
+    assert rows[cell_id(2, 0)]["unfiltered_coverage_pct"] == pytest.approx(25, abs=0.05)
+
+
+def test_cell_touching_other_land_along_an_edge_is_kept() -> None:
+    region = background.Region(
+        own=background._polygon_parts(np.array([box(0, 0, 10_000, 10_000)])),
+        other=background._polygon_parts(np.array([box(10_000, 0, 20_000, 10_000)])),
+        crs=None,
+        bounds=(0, 0, 1, 1),
+    )
+    cells = np.array([box(8_000, 0, 10_000, 2_000), box(9_000, 2_000, 11_000, 4_000)])
+
+    placed = background.place_cells(cells, region, band_km=2)
+
+    assert list(placed["straddles"]) == [False, True]
+    assert list(placed["kept"]) == [True, False]
+
+
+class TestDistanceToField:
+    def test_distance_to_the_nearest_polygon(self, tmp_path: Path, world: dict) -> None:
+        fields = write_fields(tmp_path / "fields.parquet")
+        cf = write_filter(tmp_path / "filter.yaml")
+
+        result = find_background_candidates(
+            fields, ["AAA"], tmp_path / "out.parquet", class_filter=cf, band_km=5, **world
+        )
+
+        rows = read(result.output_path)
+        # Cell 4 is 0.5 km below the wheat field of row 2; cell 2 holds forest.
+        assert rows[cell_id(4, 0)]["distance_to_field_km"] == pytest.approx(0.5, abs=0.01)
+        assert rows[cell_id(2, 0)]["distance_to_field_km"] == 0
+        assert rows[cell_id(10, 0)]["distance_to_field_km"] == pytest.approx(0.707, abs=0.01)
+        assert result.far_land == 0
+
+    def test_counts_land_far_from_any_polygon(self, tmp_path: Path, world: dict) -> None:
+        fields = write_fields(tmp_path / "fields.parquet", [("wheat", utm_box(-41, 0, -40, 1))])
+
+        result = find_background_candidates(fields, ["AAA"], tmp_path / "out.parquet", **world)
+
+        assert result.far_land == result.candidates["land"] > 0
+        assert "land candidates lie over 20 km from any polygon" in candidates_summary(result)
+
+
+class TestExcludeUnits:
+    def test_excluded_unit_counts_as_other_land(self, tmp_path: Path, world: dict) -> None:
+        fields = write_fields(tmp_path / "fields.parquet")
+
+        result = find_background_candidates(
+            fields, ["AAA"], tmp_path / "out.parquet", exclude_units=["gaul2:12"], **world
+        )
+
+        ids = set(read(result.output_path))
+        assert cell_id(4, 0) in ids
+        assert not ids & {cell_id(e, n) for e in (0, 2, 4, 6, 8) for n in (2, 4)}
+
+    def test_excluded_unit_must_be_in_the_region(self, tmp_path: Path, world: dict) -> None:
+        fields = write_fields(tmp_path / "fields.parquet")
+        with pytest.raises(BackgroundError, match="not part of the region: gaul2:21"):
+            find_background_candidates(
+                fields, ["AAA"], tmp_path / "o.parquet", exclude_units=["gaul2:21"], **world
+            )
+
+    def test_cannot_exclude_the_whole_region(self, tmp_path: Path, world: dict) -> None:
+        fields = write_fields(tmp_path / "fields.parquet")
+        with pytest.raises(BackgroundError, match="whole region"):
+            find_background_candidates(
+                fields, ["gaul2:11"], tmp_path / "o.parquet", exclude_units=["AAA"], **world
+            )
+
+
+def test_region_across_the_antimeridian_is_refused(tmp_path: Path) -> None:
+    from shapely.geometry import MultiPolygon
+
+    fiji = MultiPolygon([box(179.5, -17, 180, -16), box(-180, -17, -179.5, -16)])
+    gaul = tmp_path / "gaul.parquet"
+    con = duckdb.connect()
+    ensure_spatial_loaded(con)
+    con.execute(f"""
+        CREATE TABLE gaul AS SELECT 'FJI' AS iso3_code, 1 AS gaul1_code, 2 AS gaul2_code,
+            ST_GeomFromText('{fiji.wkt}') AS geometry""")
+    con.execute(f"""
+        CREATE TABLE g2 AS SELECT *, {{'xmin': ST_XMin(geometry)::FLOAT,
+            'ymin': ST_YMin(geometry)::FLOAT, 'xmax': ST_XMax(geometry)::FLOAT,
+            'ymax': ST_YMax(geometry)::FLOAT}} AS geometry_bbox FROM gaul""")
+    write_geoparquet(gaul, conn=con, query="SELECT * FROM g2")
+    fields = write_fields(tmp_path / "fields.parquet")
+
+    with pytest.raises(BackgroundError, match="antimeridian"):
+        find_background_candidates(
+            fields, ["FJI"], tmp_path / "o.parquet", gaul_source=str(gaul), grid_source="none"
+        )

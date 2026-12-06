@@ -37,6 +37,7 @@ def write_candidates(path: Path, classes: dict[str, str]) -> Path:
             "distance_to_land_km": 0.0,
             "source_polygons": 0,
             "unfiltered_coverage_pct": 0.0,
+            "distance_to_field_km": 0.0,
         },
         geometry=[box(k * 0.01, 0, k * 0.01 + 0.01, 0.01) for k in range(len(ids))],
         crs="EPSG:4326",

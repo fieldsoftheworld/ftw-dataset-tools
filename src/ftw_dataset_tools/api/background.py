@@ -13,9 +13,17 @@ benchmark-data-catalog#62):
   its imagery would show fields the dataset has no labels for. A cell whose centre
   lies at sea is kept only when it is nearer the region's land than any other land,
   which cuts shared seas at the halfway line.
-* A cell is a candidate when no field kept by the class filter overlaps it.
+  Units can be left out of a region (``exclude_units``), such as islands far from the
+  labelled data; they then count as other land. Regions crossing the antimeridian are
+  not supported.
+* A cell is a candidate when no field kept by the class filter overlaps it. Polygons
+  with a NULL class are background, as in the masks.
 * Each candidate is classed by the share of it on land: ``land`` (at least 99%),
-  ``coastal`` (some land) or ``ocean`` (none), with its distance to land.
+  ``coastal`` (some land) or ``ocean`` (none), with its distance to land, and gets its
+  distance to the nearest polygon of the source (any class), so land far from any
+  labelled data (an island the source does not cover) can be dropped or reviewed.
+* Water outside every GAUL unit counts as sea, so a lake that GAUL leaves out (such as
+  parts of Lake Constance) gives ``ocean`` cells. The visual review sees them.
 
 The geometry steps run in a Lambert azimuthal equal-area projection centred on the
 region, so areas and kilometre distances hold across a country.
@@ -71,7 +79,11 @@ CANDIDATE_COLUMNS = (
     "distance_to_land_km",
     "source_polygons",
     "unfiltered_coverage_pct",
+    "distance_to_field_km",
 )
+
+#: Land candidates farther than this from any source polygon are counted in the summary.
+FAR_FROM_FIELDS_KM = 20.0
 
 # Neighbouring land is read this far around the region: a band cell (centre within
 # band_km of the region) can only be nearer land within 2 * band_km plus a cell.
@@ -138,6 +150,13 @@ class RegionUnits:
             if value not in set(rows[column])
         ]
 
+    def matches(self, rows: pd.DataFrame) -> np.ndarray:
+        """Whether each of ``rows`` belongs to one of these units."""
+        hit = np.zeros(len(rows), bool)
+        for column, values in self._codes():
+            hit |= rows[column].isin(values).to_numpy()
+        return hit
+
 
 def _parse_unit(spec: str) -> tuple[str, str | int]:
     """(kind, value) of one unit: ("iso3", "AUT"), ("gaul1", 1234) or ("gaul2", 5678)."""
@@ -148,7 +167,9 @@ def _parse_unit(spec: str) -> tuple[str, str | int]:
             "(gaul1:1234, gaul2:5678)"
         )
     if match["iso3"]:
-        return "iso3", match["iso3"]
+        code = match["iso3"]
+        # GAUL's own codes for disputed areas start with a lower-case x (xJK).
+        return "iso3", code if code.startswith("x") else code.upper()
     return match["level"], int(match["code"])
 
 
@@ -179,6 +200,7 @@ class CandidatesResult:
     with_field: int
     candidates: dict[str, int]
     class_filter_catch: int
+    far_land: int = 0
 
     @property
     def total(self) -> int:
@@ -192,7 +214,8 @@ def candidates_summary(result: CandidatesResult) -> str:
         f"Background candidates: {result.total:,} ({classes}) of {result.in_region:,} cells "
         f"in the region; {result.with_field:,} hold a field, {result.straddlers:,} straddle "
         f"other land, {result.beyond_median:,} lie past the halfway line; "
-        f"{result.class_filter_catch:,} candidates hold only polygons the class filter drops"
+        f"{result.class_filter_catch:,} candidates hold only polygons the class filter drops; "
+        f"{result.far_land:,} land candidates lie over {FAR_FROM_FIELDS_KM:g} km from any polygon"
     )
 
 
@@ -237,31 +260,68 @@ def _project(wkb: pd.Series, crs: pyproj.CRS) -> np.ndarray:
     return shapely.transform(geoms, chip_grid.reprojector("EPSG:4326", crs))
 
 
+def _region_rows(
+    con: duckdb.DuckDBPyConnection,
+    units: RegionUnits,
+    exclude: RegionUnits | None,
+    source: str,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """The GAUL rows of the region, and those of its units that ``exclude`` leaves out."""
+    rows = _read_units(con, source, units.condition())
+    missing = units.missing(rows)
+    if missing:
+        raise BackgroundError(f"No GAUL unit matches {', '.join(missing)}")
+    if exclude is None:
+        return rows, rows.iloc[:0]
+    missing = exclude.missing(rows)
+    if missing:
+        raise BackgroundError(f"Excluded units are not part of the region: {', '.join(missing)}")
+    left_out = exclude.matches(rows)
+    if left_out.all():
+        raise BackgroundError("The excluded units cover the whole region")
+    return rows[~left_out], rows[left_out]
+
+
+def _lonlat_bounds(rows: pd.DataFrame) -> tuple[float, float, float, float]:
+    """Bounds of the region's units; refuses a region crossing the antimeridian."""
+    lonlat = shapely.from_wkb(rows["wkb"].map(bytes).to_numpy())
+    bounds = tuple(float(v) for v in shapely.total_bounds(lonlat))
+    if bounds[2] - bounds[0] > 180:
+        raise BackgroundError(
+            f"The region spans longitudes {bounds[0]:.2f} to {bounds[2]:.2f}; regions "
+            "crossing the antimeridian are not supported"
+        )
+    return bounds
+
+
 def load_region(
     con: duckdb.DuckDBPyConnection,
     units: RegionUnits,
     *,
+    exclude: RegionUnits | None = None,
     band_km: float = DEFAULT_SEA_BAND_KM,
     source: str = GAUL_SOURCE,
 ) -> Region:
     """The region's land and the other land near it, from the GAUL layer at ``source``.
 
+    Units of ``exclude`` are left out of the region and count as other land.
+
     Raises:
-        BackgroundError: If a unit is not in the GAUL layer.
+        BackgroundError: If a unit is not in the GAUL layer, an excluded unit is not in
+            the region or covers all of it, or the region crosses the antimeridian.
         SourceFetchError: If the GAUL layer cannot be read.
     """
-    own = _read_units(con, source, units.condition())
-    missing = units.missing(own)
-    if missing:
-        raise BackgroundError(f"No GAUL unit matches {', '.join(missing)}")
-    lonlat = shapely.from_wkb(own["wkb"].map(bytes).to_numpy())
-    bounds = tuple(float(v) for v in shapely.total_bounds(lonlat))
+    import pandas as pd
+
+    own, left_out = _region_rows(con, units, exclude, source)
+    bounds = _lonlat_bounds(own)
     crs = pyproj.CRS.from_proj4(
         f"+proj=laea +lat_0={(bounds[1] + bounds[3]) / 2} "
         f"+lon_0={(bounds[0] + bounds[2]) / 2} +datum=WGS84 +units=m"
     )
     near = _pad(bounds, 2 * band_km + _NEIGHBOUR_MARGIN_KM)
     other = _read_units(con, source, f"NOT {units.condition()} AND {_bbox_condition(near)}")
+    other = pd.concat([other, left_out], ignore_index=True)
     logger.info(
         f"Region: {len(own):,} GAUL units ({', '.join(sorted(set(own['iso3_code'])))}), "
         f"{len(other):,} other units around it"
@@ -361,6 +421,54 @@ def classify(land_share: np.ndarray) -> np.ndarray:
     return np.where(land_share >= LAND_SHARE, "land", np.where(land_share > 0, "coastal", "ocean"))
 
 
+@dataclass(frozen=True)
+class FieldsSource:
+    """A fields file, its geometry column and CRS, and the SQL for kept fields."""
+
+    path: Path
+    geom_col: str
+    crs: pyproj.CRS
+    kept_sql: str
+
+    @classmethod
+    def open(cls, path: Path, cf: ClassFilter | None) -> FieldsSource:
+        geom_col = detect_geometry_column(path) or "geometry"
+        return cls(path, geom_col, geoparquet_crs(path, geom_col), _kept_condition(path, cf))
+
+
+def _field_boxes(con: duckdb.DuckDBPyConnection, fields: FieldsSource) -> np.ndarray:
+    """The bounding box of every polygon of the fields file, in its CRS."""
+    bbox = field_stats.detect_bbox_column(con, str(fields.path), fields.geom_col)
+    g = f'"{fields.geom_col}"'
+    parts = (
+        [f'"{bbox}".{k}' for k in ("xmin", "ymin", "xmax", "ymax")]
+        if bbox
+        else [f"ST_XMin({g})", f"ST_YMin({g})", f"ST_XMax({g})", f"ST_YMax({g})"]
+    )
+    columns = ", ".join(f"{p}::DOUBLE AS c{i}" for i, p in enumerate(parts))
+    arrays = con.execute(
+        f"SELECT {columns} FROM read_parquet('{sql_path(fields.path)}') "
+        f"WHERE {g} IS NOT NULL AND NOT ST_IsEmpty({g})"
+    ).fetchnumpy()
+    return shapely.box(*(np.asarray(arrays[f"c{i}"], float) for i in range(4)))
+
+
+def field_distance(
+    con: duckdb.DuckDBPyConnection, fields: FieldsSource, cells: np.ndarray, crs: pyproj.CRS
+) -> np.ndarray:
+    """Distance in metres from each cell (in ``crs``) to the nearest polygon's bounding box.
+
+    Bounding boxes keep ten million polygons in memory cheaply; a box is at most one
+    field's size from its polygon. NaN when the file has no polygons.
+    """
+    if not len(cells):
+        return np.zeros(0)
+    boxes = shapely.transform(_field_boxes(con, fields), chip_grid.reprojector(fields.crs, crs))
+    distance = _nearest_distance(cells, boxes)
+    distance[np.isinf(distance)] = np.nan
+    return distance
+
+
 def _kept_condition(fields_path: Path, cf: ClassFilter | None) -> str:
     """SQL condition true for the polygons the class filter keeps as fields."""
     if cf is None:
@@ -371,14 +479,18 @@ def _kept_condition(fields_path: Path, cf: ClassFilter | None) -> str:
 
 
 def _load_fields(
-    con: duckdb.DuckDBPyConnection, fields_path: Path, cells: np.ndarray, kept_sql: str
+    con: duckdb.DuckDBPyConnection,
+    fields: FieldsSource,
+    cells: np.ndarray,
 ) -> None:
-    """Tables ``_cells`` (idx, geom) and ``_fields`` (geom, kept), in the fields' CRS."""
+    """Table ``_cells`` (idx, geom) and view ``_fields`` (geom, kept), in the fields' CRS.
+
+    The fields stay in the Parquet file: a national register can hold ten million.
+    """
     import pandas as pd
 
-    geom_col = detect_geometry_column(fields_path) or "geometry"
-    crs = geoparquet_crs(fields_path, geom_col)
-    local = shapely.transform(cells, chip_grid.reprojector("EPSG:4326", crs))
+    geom_col = fields.geom_col
+    local = shapely.transform(cells, chip_grid.reprojector("EPSG:4326", fields.crs))
     frame = pd.DataFrame({"idx": np.arange(len(cells)), "wkb": shapely.to_wkb(local)})
     con.register("_cells_df", frame)
     con.execute(
@@ -388,15 +500,15 @@ def _load_fields(
     con.unregister("_cells_df")
     xmin, ymin, xmax, ymax = shapely.total_bounds(local)
     con.execute(f"""
-        CREATE OR REPLACE TEMP TABLE _fields AS
-        SELECT "{geom_col}" AS geom, COALESCE(({kept_sql}), FALSE) AS kept
-        FROM read_parquet('{sql_path(fields_path)}')
+        CREATE OR REPLACE TEMP VIEW _fields AS
+        SELECT "{geom_col}" AS geom, COALESCE(({fields.kept_sql}), FALSE) AS kept
+        FROM read_parquet('{sql_path(fields.path)}')
         WHERE ST_XMax("{geom_col}") >= {xmin} AND ST_XMin("{geom_col}") <= {xmax}
           AND ST_YMax("{geom_col}") >= {ymin} AND ST_YMin("{geom_col}") <= {ymax}""")
 
 
 def _field_hits(
-    con: duckdb.DuckDBPyConnection, fields_path: Path, cells: np.ndarray, kept_sql: str
+    con: duckdb.DuckDBPyConnection, fields: FieldsSource, cells: np.ndarray
 ) -> pd.DataFrame:
     """Per cell: polygons overlapping it, whether one is a kept field, and their coverage.
 
@@ -409,7 +521,7 @@ def _field_hits(
     out = pd.DataFrame({"polygons": np.zeros(n, int), "kept_hit": False, "cover": 0.0})
     if n == 0:
         return out
-    _load_fields(con, fields_path, cells, kept_sql)
+    _load_fields(con, fields, cells)
     con.execute("""
         CREATE OR REPLACE TEMP TABLE _hits AS
         SELECT c.idx, count(*) AS polygons, bool_or(f.kept) AS kept_hit
@@ -418,7 +530,8 @@ def _field_hits(
     cover = con.execute("""
         SELECT c.idx, 100 * ST_Area(ST_Union_Agg(ST_Intersection(c.geom, ST_MakeValid(f.geom))))
                       / ST_Area(any_value(c.geom)) AS cover
-        FROM _cells c JOIN _fields f ON ST_Intersects(c.geom, f.geom)
+        FROM _cells c JOIN (SELECT geom FROM _fields WHERE NOT kept) f
+          ON ST_Intersects(c.geom, f.geom)
         WHERE c.idx IN (SELECT idx FROM _hits WHERE NOT kept_hit)
         GROUP BY c.idx""").fetchdf()
     hits = con.execute("SELECT idx, polygons, kept_hit FROM _hits").fetchdf()
@@ -458,7 +571,9 @@ def _write_candidates(
         con.unregister("_candidates_df")
 
 
-def _candidate_frame(grid: pd.DataFrame, placed: pd.DataFrame, hits: pd.DataFrame) -> pd.DataFrame:
+def _candidate_frame(
+    grid: pd.DataFrame, placed: pd.DataFrame, hits: pd.DataFrame, field_km: np.ndarray
+) -> pd.DataFrame:
     """The kept grid rows without a kept field, with the candidate columns."""
     import pandas as pd
 
@@ -473,6 +588,7 @@ def _candidate_frame(grid: pd.DataFrame, placed: pd.DataFrame, hits: pd.DataFram
             "distance_to_land_km": np.round(kept_placed["distance_m"].to_numpy()[empty] / 1000, 3),
             "source_polygons": hits["polygons"].to_numpy(int)[empty],
             "unfiltered_coverage_pct": np.round(hits["cover"].to_numpy(float)[empty], 4),
+            "distance_to_field_km": np.round(field_km[empty], 3),
             "wkb": kept["wkb"][empty].map(bytes).to_numpy(),
         }
     )
@@ -496,6 +612,7 @@ def find_background_candidates(
     band_km: float = DEFAULT_SEA_BAND_KM,
     km_size: float = field_stats.DEFAULT_CHIP_KM_SIZE,
     min_chip_area: float | None = field_stats.DEFAULT_MIN_CHIP_AREA,
+    exclude_units: Sequence[str] | RegionUnits | None = None,
     gaul_source: str = GAUL_SOURCE,
     grid_source: str = field_stats.DEFAULT_FTW_GRID_SOURCE,
 ) -> CandidatesResult:
@@ -506,6 +623,8 @@ def find_background_candidates(
             source file with ``class_filter``, or a file that is already filtered
             (such as a pipeline run's ``<name>_fields_filtered.parquet``) without.
         region_units: GAUL units of the region (see :class:`RegionUnits`).
+        exclude_units: GAUL units within those to leave out of the region (they then
+            count as other land), such as islands the source does not cover.
         output_file: Candidates GeoParquet to write (EPSG:4326, one row per cell).
         class_filter: Polygons outside its ``include`` classes do not count as fields.
         band_km: Width of the sea band around the region; 0 keeps cells on land.
@@ -513,7 +632,8 @@ def find_background_candidates(
         gaul_source: GAUL level-2 layer (the Source Coop copy by default).
 
     Raises:
-        BackgroundError: If the inputs are unusable (missing file, unknown unit,
+        BackgroundError: If the inputs are unusable (missing file, unknown unit, an
+            excluded unit outside the region, a region crossing the antimeridian,
             negative band).
         ClassFilterError: If the class filter does not fit the fields file.
         SourceFetchError: If the GAUL layer cannot be read.
@@ -523,12 +643,14 @@ def find_background_candidates(
         raise BackgroundError(f"Fields file not found: {fields_path}")
     if band_km < 0:
         raise BackgroundError(f"The sea band must be at least 0 km, got {band_km}")
-    if not isinstance(region_units, RegionUnits):
-        region_units = RegionUnits.parse(region_units)
-    kept_sql = _kept_condition(fields_path, class_filter)
+    region_units = _as_units(region_units)
+    exclude = _as_units(exclude_units) if exclude_units else None
+    fields = FieldsSource.open(fields_path, class_filter)
     con = _connect((gaul_source, grid_source))
     try:
-        region = load_region(con, region_units, band_km=band_km, source=gaul_source)
+        region = load_region(
+            con, region_units, exclude=exclude, band_km=band_km, source=gaul_source
+        )
         grid = _fetch_grid(
             con,
             _pad(region.bounds, band_km + _GRID_MARGIN_KM),
@@ -537,18 +659,45 @@ def find_background_candidates(
             min_chip_area=min_chip_area,
         )
         lonlat = shapely.from_wkb(grid["wkb"].map(bytes).to_numpy())
-        placed = place_cells(
-            shapely.transform(lonlat, chip_grid.reprojector("EPSG:4326", region.crs)),
-            region,
-            band_km,
-        )
+        cells = shapely.transform(lonlat, chip_grid.reprojector("EPSG:4326", region.crs))
+        placed = place_cells(cells, region, band_km)
         kept = placed["kept"].to_numpy()
         logger.info(f"Grid cells in the region: {int(kept.sum()):,} of {len(grid):,} fetched")
-        hits = _field_hits(con, fields_path, lonlat[kept], kept_sql)
-        frame = _candidate_frame(grid, placed, hits)
+        hits = _field_hits(con, fields, lonlat[kept])
+        field_km = _empty_cell_distances(con, fields, cells[kept], hits, region.crs)
+        frame = _candidate_frame(grid, placed, hits, field_km)
         output_path = _write_candidates(con, frame, Path(output_file))
     finally:
         con.close()
+    return _result(output_path, grid, placed, hits, frame)
+
+
+def _as_units(units: Sequence[str] | RegionUnits) -> RegionUnits:
+    return units if isinstance(units, RegionUnits) else RegionUnits.parse(units)
+
+
+def _empty_cell_distances(
+    con: duckdb.DuckDBPyConnection,
+    fields: FieldsSource,
+    cells: np.ndarray,
+    hits: pd.DataFrame,
+    crs: pyproj.CRS,
+) -> np.ndarray:
+    """Km from each cell to the nearest source polygon: 0 for cells holding one."""
+    far = hits["polygons"].to_numpy() == 0
+    distance = np.zeros(len(cells))
+    distance[far] = field_distance(con, fields, cells[far], crs) / 1000
+    return distance
+
+
+def _result(
+    output_path: Path,
+    grid: pd.DataFrame,
+    placed: pd.DataFrame,
+    hits: pd.DataFrame,
+    frame: pd.DataFrame,
+) -> CandidatesResult:
+    land = frame["background_class"] == "land"
     return CandidatesResult(
         output_path=output_path,
         grid_cells=len(grid),
@@ -558,4 +707,5 @@ def find_background_candidates(
         with_field=int(hits["kept_hit"].sum()),
         candidates={c: int((frame["background_class"] == c).sum()) for c in CLASSES},
         class_filter_catch=int((frame["source_polygons"] > 0).sum()),
+        far_land=int((land & (frame["distance_to_field_km"] > FAR_FROM_FIELDS_KM)).sum()),
     )

@@ -22,6 +22,15 @@ from ftw_dataset_tools.commands.options import KM_SIZE, KM_SIZE_HELP
     ),
 )
 @click.option(
+    "--exclude-region",
+    "exclude_regions",
+    multiple=True,
+    help=(
+        "GAUL unit within the region to leave out, in the same forms as --region, such "
+        "as islands the dataset does not cover (they then count as other land)."
+    ),
+)
+@click.option(
     "-o",
     "--output",
     "output_file",
@@ -65,6 +74,7 @@ from ftw_dataset_tools.commands.options import KM_SIZE, KM_SIZE_HELP
 def background_candidates_cmd(
     fields_file: str,
     regions: tuple[str, ...],
+    exclude_regions: tuple[str, ...],
     output_file: str,
     class_filter_file: str | None,
     band_km: float,
@@ -91,12 +101,12 @@ def background_candidates_cmd(
             --class-filter denmark_filter.yaml -o dk_2023_background.parquet
         ftwd background-candidates fields.parquet --region gaul1:1234 -o out.parquet
     """
-    units = [unit for value in regions for unit in value.split(",")]
     try:
         result = background.find_background_candidates(
             fields_file,
-            units,
+            _split(regions),
             output_file,
+            exclude_units=_split(exclude_regions),
             class_filter=_load_filter(class_filter_file),
             band_km=band_km,
             km_size=km_size,
@@ -107,6 +117,10 @@ def background_candidates_cmd(
         raise click.ClickException(str(err)) from err
     click.echo(background.candidates_summary(result))
     click.echo(f"Wrote {result.output_path}")
+
+
+def _split(values: tuple[str, ...]) -> list[str]:
+    return [unit for value in values for unit in value.split(",")]
 
 
 def _load_filter(path: str | None) -> ClassFilter | None:
