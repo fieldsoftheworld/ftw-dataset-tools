@@ -627,6 +627,21 @@ class TestFailures:
 
         assert run_table(chips, output, source=source, resume=False).keys_resumed == 0
 
+    def test_a_stale_manifest_without_parts_is_replaced(self, tmp_path: Path, tile: Path) -> None:
+        chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021), (A, "x_2022", 2022)])
+        source = LocalSource({"33U": {2021: str(tile), 2022: str(tmp_path / "gone.tif")}})
+        output = tmp_path / "lc.parquet"
+        parts_dir_for(output).mkdir()
+        (parts_dir_for(output) / land_cover_table.MANIFEST_NAME).write_text('{"format": 0}')
+
+        run_table(chips, output, source=source)  # leaves the 2021 row in the parts
+
+        assert run_table(chips, output, source=source).keys_resumed == 1
+
+    def test_format_version_is_past_the_value_change(self) -> None:
+        """26e883f changed nodata for chips whose other tile lacks the year."""
+        assert land_cover_table.FORMAT_VERSION >= 2
+
     def test_matching_parts_are_resumed(self, tmp_path: Path, tile: Path) -> None:
         chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021), (A, "x_2022", 2022)])
         source = LocalSource({"33U": {2021: str(tile), 2022: str(tmp_path / "gone.tif")}})

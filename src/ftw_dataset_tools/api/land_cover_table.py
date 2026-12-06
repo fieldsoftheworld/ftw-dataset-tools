@@ -111,9 +111,11 @@ ROWS_PER_PART = 20_000
 
 READ_ATTEMPTS = 4
 READ_BACKOFF_S = 2.0
-# Bump when a code change alters the values a run writes, so parts written before the
-# change are not resumed into the same output.
-FORMAT_VERSION = 1
+# Must be bumped whenever a code change alters the values a run writes (shares, nodata,
+# tile choice, year resolution, columns), so parts written before the change are never
+# resumed into the same output. 2: multi-tile chips read through the merge even when a
+# tile lacks the map year.
+FORMAT_VERSION = 2
 MANIFEST_NAME = "manifest.json"
 
 # Different maps whose tasks read no chip, in a row, before the run stops: IO is down.
@@ -498,10 +500,16 @@ def _manifest(source: land_cover.TileSource | None) -> dict:
 
 
 def _check_manifest(parts_dir: Path, expected: dict) -> None:
-    """Refuse to resume parts that a run with other settings or code wrote."""
-    if not any(parts_dir.glob("part-*.parquet")):
-        return
+    """Refuse to resume parts that a run with other settings or code wrote.
+
+    Without parts there is nothing to resume, and a manifest left from an earlier run
+    is replaced with this run's.
+    """
     path = parts_dir / MANIFEST_NAME
+    if not any(parts_dir.glob("part-*.parquet")):
+        if parts_dir.exists():
+            _write_manifest(parts_dir, expected)
+        return
     try:
         found = json.loads(path.read_text())
     except (OSError, ValueError):
@@ -519,6 +527,13 @@ def _check_manifest(parts_dir: Path, expected: dict) -> None:
         f"The unfinished rows in {parts_dir} {why} from this run, so they can't be resumed. "
         "Pass --no-resume (resume=False) to start over"
     )
+
+
+def _write_manifest(parts_dir: Path, manifest: dict) -> None:
+    path = parts_dir / MANIFEST_NAME
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(manifest, indent=2))
+    tmp.replace(path)
 
 
 class _Writer:
@@ -573,9 +588,8 @@ class _Writer:
         if not self.rows:
             return
         self.parts_dir.mkdir(parents=True, exist_ok=True)
-        manifest = self.parts_dir / MANIFEST_NAME
-        if not manifest.exists():
-            manifest.write_text(json.dumps(self.manifest, indent=2))
+        if not (self.parts_dir / MANIFEST_NAME).exists():
+            _write_manifest(self.parts_dir, self.manifest)
         path = self.parts_dir / f"part-{self._next:06d}.parquet"
         tmp = path.with_name(path.name + ".tmp")
         pq.write_table(pa.Table.from_pylist(self.rows, schema=_SCHEMA), tmp)
