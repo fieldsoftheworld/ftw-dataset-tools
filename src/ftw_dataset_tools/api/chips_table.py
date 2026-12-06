@@ -792,13 +792,13 @@ def read_drop_chips(path: Path | str) -> dict[str, frozenset[str]]:
     import csv
 
     try:
-        with Path(path).open(newline="", encoding="utf-8") as f:
+        with Path(path).open(newline="", encoding="utf-8-sig") as f:
             reader = csv.DictReader(f)
             if not {"dataset", "id"} <= set(reader.fieldnames or ()):
                 raise ChipsTableError(f"{path} needs dataset and id columns")
             chips: dict[str, set[str]] = {}
             for row in reader:
-                chips.setdefault(row["dataset"], set()).add(row["id"])
+                chips.setdefault(row["dataset"].strip(), set()).add(row["id"].strip())
     except (OSError, UnicodeDecodeError, csv.Error) as err:
         raise ChipsTableError(f"can't read {path}: {err}") from err
     return {dataset: frozenset(ids) for dataset, ids in chips.items()}

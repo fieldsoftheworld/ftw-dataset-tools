@@ -404,7 +404,8 @@ def read_chip_ids(path: Path | str) -> frozenset[str]:
         lines = Path(path).read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError) as err:
         raise StageInputError(f"Can't read the chip ids in {path}: {err}") from err
-    ids = frozenset(line.strip() for line in lines if line.strip() and not line.startswith("#"))
+    stripped = (line.strip() for line in lines)
+    ids = frozenset(line for line in stripped if line and not line.startswith("#"))
     if not ids:
         raise StageInputError(f"{path} lists no chip ids")
     return ids

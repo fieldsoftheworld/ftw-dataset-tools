@@ -394,7 +394,10 @@ def test_drop_chips_refuses_an_unlisted_gone_chip(world: World, later: Path) -> 
 
 def test_read_drop_chips(tmp_path: Path) -> None:
     path = tmp_path / "dropped.csv"
-    path.write_text("dataset,id\nse_2017,ftw-33VUE0102\nse_2017,ftw-33VUE0104\nfi_2020,x\n")
+    path.write_text(
+        "\ufeffdataset,id\nse_2017,ftw-33VUE0102\nse_2017, ftw-33VUE0104\nfi_2020,x\n",
+        encoding="utf-8",
+    )
     assert read_drop_chips(path) == {
         "se_2017": frozenset({"ftw-33VUE0102", "ftw-33VUE0104"}),
         "fi_2020": frozenset({"x"}),

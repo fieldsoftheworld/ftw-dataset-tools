@@ -3156,7 +3156,9 @@ class TestChipIds:
 class TestReadChipIds:
     def test_skips_blank_and_comment_lines(self, tmp_path: Path) -> None:
         path = tmp_path / "ids.txt"
-        path.write_text("# added chips\nftw-33TXM0102\n\n  ftw-33TXN0102  \nftw-33TXM0102\n")
+        path.write_text(
+            "# added chips\nftw-33TXM0102\n\n  ftw-33TXN0102  \n  # indented\nftw-33TXM0102\n"
+        )
         assert pipeline.read_chip_ids(path) == {"ftw-33TXM0102", "ftw-33TXN0102"}
 
     def test_an_empty_list_is_refused(self, tmp_path: Path) -> None:
