@@ -163,6 +163,40 @@ class TestGridZones:
     def test_outside_utm_latitudes(self, lat: float) -> None:
         assert gzd_for_point(15.0, lat) is None
 
+    @pytest.mark.parametrize(
+        ("chip_id", "lon", "lat", "expected"),
+        [
+            ("ftw-33UVP8466", 14.3, 48.3, "33U"),
+            ("ftw-33CWM6472", 16.3, 64.6, "33W"),  # wrong band letter in the id
+            ("ftw-32VKM0000", 2.9, 60.5, "32V"),  # zone from the id at a seam
+            ("ftw-5VPJ1234", -153.5, 60.5, "05V"),
+            ("glocab-17", 14.3, 48.3, "33U"),
+            ("ftw-33UVP8466", 14.3, 85.0, None),
+        ],
+    )
+    def test_gzd_for_chip(self, chip_id: str, lon: float, lat: float, expected: str) -> None:
+        assert land_cover.gzd_for_chip(chip_id, lon, lat) == expected
+
+    def test_gzds_for_geometry_lists_every_zone_touched(self) -> None:
+        across_48n = box(15.0, 47.99, 15.03, 48.01).__geo_interface__
+
+        assert land_cover.gzds_for_geometry(across_48n) == ["33T", "33U"]
+        assert land_cover.gzds_for_geometry(box(15.0, 48.1, 15.03, 48.2).__geo_interface__) == [
+            "33U"
+        ]
+
+    def test_unwrap_antimeridian(self) -> None:
+        ring = {"type": "Polygon", "coordinates": [[(179.99, 0.1), (-179.99, 0.1),
+                (-179.99, 0.12), (179.99, 0.12), (179.99, 0.1)]]}  # fmt: skip
+
+        unwrapped = land_cover.unwrap_antimeridian(ring)
+
+        assert [x for x, _ in unwrapped["coordinates"][0]] == pytest.approx(
+            [179.99, 180.01, 180.01, 179.99, 179.99]
+        )
+        plain = box(1, 1, 2, 2).__geo_interface__
+        assert land_cover.unwrap_antimeridian(plain) is plain
+
 
 class TestClassEntries:
     def test_shares_of_valid_pixels_largest_first(self) -> None:
@@ -219,6 +253,15 @@ class TestCountClasses:
             counts = count_classes(src, self._square(-10, -10, 20, 20))
 
         assert counts.sum() == 100
+
+    def test_merged_counts_pixels_beyond_the_raster_as_nodata(self, tmp_path: Path) -> None:
+        """Unlike count_classes, the merge counts every pixel of the chip (clip=False)."""
+        chip = chip_polygon(-10, -10, 20, 20).__geo_interface__
+        with rasterio.open(write_tile(tmp_path / "t.tif")) as src:
+            counts = land_cover.merged_class_counts([src], chip)
+
+        assert counts.sum() == 400
+        assert (counts[0], counts[TREES]) == (300, 100)
 
     def test_fully_outside_the_raster(self, tmp_path: Path) -> None:
         with rasterio.open(write_tile(tmp_path / "t.tif")) as src:

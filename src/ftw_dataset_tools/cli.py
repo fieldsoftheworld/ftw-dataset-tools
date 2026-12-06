@@ -12,6 +12,7 @@ COMMAND_MODULES = (
     "add_field_embeddings",
     "add_land_cover",
     "background_candidates",
+    "chips_land_cover",
     "chips_table",
     "chips_tiles",
     "convert_previews",
