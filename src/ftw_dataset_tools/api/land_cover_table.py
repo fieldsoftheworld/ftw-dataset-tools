@@ -298,7 +298,9 @@ class _Unit:
 
     chip: _Chip
     keys: list[tuple[int, bool]]  # (chip year, exact)
-    #: The same year's map of the chip's other tiles, where IO has one.
+    #: The same year's map of the chip's other tiles, where IO has one. A chip with other
+    #: tiles is always read through the merge, so its pixels in a tile without a map
+    #: count as nodata rather than not at all.
     other_hrefs: tuple[str, ...] = ()
 
 
@@ -332,12 +334,27 @@ def _plan(
             if chip_id not in units:
                 units[chip_id] = _Unit(chip, [], _other_hrefs(chip, index, match.year))
             units[chip_id].keys.append((year, match.exact))
+    _log_missing_other_tiles(by_href)
     tasks = []
     for href, (map_year, units) in sorted(by_href.items()):
         ordered = [units[k] for k in sorted(units)]  # ids sort by MGRS square: nearby reads
         for start in range(0, len(ordered), chips_per_read):
             tasks.append(_Task(href, map_year, ordered[start : start + chips_per_read]))
     return tasks, no_map
+
+
+def _log_missing_other_tiles(by_href: dict[str, tuple[int, dict[str, _Unit]]]) -> None:
+    """Note the chip reads whose other tiles lack the map year: those pixels are nodata."""
+    missing = sum(
+        len(unit.other_hrefs) < len(unit.chip.other_tiles)
+        for _, units in by_href.values()
+        for unit in units.values()
+    )
+    if missing:
+        logger.info(
+            f"{missing:,} chip reads reach into a tile with no IO map for their year; "
+            "the pixels in that tile count as nodata"
+        )
 
 
 def _other_hrefs(chip: _Chip, index: land_cover.TileIndex, year: int) -> tuple[str, ...]:
@@ -389,7 +406,7 @@ class _Maps:
 
     def counts(self, href: str, unit: _Unit) -> np.ndarray:
         self.open_failed = False
-        if not unit.other_hrefs:
+        if not unit.chip.other_tiles:
             return land_cover.chip_class_counts(self._src(href), unit.chip.geometry)
         srcs = [self._src(h) for h in (href, *unit.other_hrefs)]
         return land_cover.merged_class_counts(srcs, unit.chip.geometry)

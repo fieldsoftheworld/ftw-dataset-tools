@@ -91,6 +91,40 @@ def tile(tmp_path: Path) -> Path:
     return write_tile(tmp_path / "tile.tif")
 
 
+def band_setup(tmp_path: Path, north_shift: int = 0) -> tuple[Path, str, str]:
+    """A chip across 48 N, and 33U / 33T tiles valid only on their side of it (Trees / Crops).
+
+    The chip spans 500 m either side of the line, moved ``north_shift`` metres north.
+    """
+    to_utm = Transformer.from_crs("EPSG:4326", UTM, always_xy=True)
+    edge = round(to_utm.transform(15.0, 48.0)[1] / 10) * 10
+
+    def band_tile(name: str, top: float, value: int, valid_rows: slice) -> str:
+        data = np.zeros((TILE_PX, TILE_PX), dtype="uint8")
+        data[valid_rows] = value
+        path = tmp_path / f"{name}.tif"
+        with rasterio.open(
+            path, "w", driver="GTiff", height=TILE_PX, width=TILE_PX, count=1,
+            dtype="uint8", crs=UTM, transform=from_origin(500_000, top, 10, 10), nodata=0,
+        ) as dst:  # fmt: skip
+            dst.write(data, 1)
+        return str(path)
+
+    south = band_tile("33T", edge + 300, CROPS, slice(30, None))  # valid below the edge
+    north = band_tile("33U", edge + 700, TREES, slice(None, 70))  # valid above it
+    to_lonlat = Transformer.from_crs(UTM, "EPSG:4326", always_xy=True)
+    x0, x1 = 500_000, 501_000
+    y0, y1 = edge - 500 + north_shift, edge + 500 + north_shift
+    footprint = Polygon(
+        [to_lonlat.transform(x, y) for x, y in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]]
+    )
+    path = tmp_path / "chips.parquet"
+    gpd.GeoDataFrame({"id": [A], "year": [2021]}, geometry=[footprint], crs="EPSG:4326").to_parquet(
+        path
+    )
+    return path, north, south
+
+
 class TestClassShares:
     def test_shares_of_valid_pixels_and_nodata(self) -> None:
         row = class_shares(np.bincount([0, 2, 2, 2, 5]))
@@ -340,31 +374,7 @@ class TestLandCoverTable:
 
     def test_chip_across_a_latitude_band_reads_both_tiles(self, tmp_path: Path) -> None:
         """IO masks 33T north of 48 N and 33U south of it; a chip across 48 N needs both."""
-        to_utm = Transformer.from_crs("EPSG:4326", UTM, always_xy=True)
-        edge = round(to_utm.transform(15.0, 48.0)[1] / 10) * 10
-
-        def band_tile(name: str, top: float, value: int, valid_rows: slice) -> str:
-            data = np.zeros((TILE_PX, TILE_PX), dtype="uint8")
-            data[valid_rows] = value
-            path = tmp_path / f"{name}.tif"
-            with rasterio.open(
-                path, "w", driver="GTiff", height=TILE_PX, width=TILE_PX, count=1,
-                dtype="uint8", crs=UTM, transform=from_origin(500_000, top, 10, 10), nodata=0,
-            ) as dst:  # fmt: skip
-                dst.write(data, 1)
-            return str(path)
-
-        south = band_tile("33T", edge + 300, CROPS, slice(30, None))  # valid below the edge
-        north = band_tile("33U", edge + 700, TREES, slice(None, 70))  # valid above it
-        to_lonlat = Transformer.from_crs(UTM, "EPSG:4326", always_xy=True)
-        x0, x1, y0, y1 = 500_000, 501_000, edge - 500, edge + 500
-        footprint = Polygon(
-            [to_lonlat.transform(x, y) for x, y in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]]
-        )
-        path = tmp_path / "chips.parquet"
-        gpd.GeoDataFrame(
-            {"id": [A], "year": [2021]}, geometry=[footprint], crs="EPSG:4326"
-        ).to_parquet(path)
+        path, north, south = band_setup(tmp_path)
 
         run_table(
             path,
@@ -375,6 +385,46 @@ class TestLandCoverTable:
         row = read_output(tmp_path / "lc.parquet")[(A, 2021)]
         assert (row["landcover_trees_pct"], row["landcover_crops_pct"]) == (50.0, 50.0)
         assert row["landcover_nodata_pct"] == 0.0
+
+    def test_other_tile_without_the_map_year_counts_as_nodata(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The chip's main tile is 33U; 33T has no 2021 map, so 40% of the chip is nodata.
+
+        That includes the 10 m rows south of the 33U raster's edge.
+        """
+        caplog.set_level("INFO")
+        path, north, south = band_setup(tmp_path, north_shift=100)
+
+        run_table(
+            path,
+            tmp_path / "lc.parquet",
+            source=LocalSource({"33U": {2021: north}, "33T": {2020: south}}),
+        )
+
+        row = read_output(tmp_path / "lc.parquet")[(A, 2021)]
+        assert (row["landcover_trees_pct"], row["landcover_nodata_pct"]) == (100.0, 40.0)
+        assert any("1 chip reads reach into a tile with no IO map" in m for m in caplog.messages)
+
+    def test_output_from_many_parts_is_sorted_and_unique(self, tmp_path: Path, tile: Path) -> None:
+        ids = [f"ftw-33UXP{n:04d}" for n in (7, 3, 9, 1, 5)]
+        rows = [(i, f"d_{y}", y) for i in ids for y in (2022, 2021)]
+        chips = write_table(tmp_path / "chips.parquet", rows + rows[:3])  # with repeats
+        source = LocalSource({"33U": {2021: str(tile), 2022: str(write_tile(tmp_path / "b.tif"))}})
+        parts: list[int] = []
+        real_flush = land_cover_table._Writer.flush
+
+        def counting_flush(writer: land_cover_table._Writer) -> None:
+            parts.append(len(writer.rows))
+            real_flush(writer)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(land_cover_table._Writer, "flush", counting_flush)
+            run_table(chips, tmp_path / "lc.parquet", source=source, rows_per_part=3, workers=3)
+
+        keys = list(read_output(tmp_path / "lc.parquet"))
+        assert sum(n > 0 for n in parts) >= 3
+        assert keys == sorted({(i, y) for i in ids for y in (2021, 2022)})
 
     def test_hrefs_are_signed_when_opened(
         self, tmp_path: Path, tile: Path, monkeypatch: pytest.MonkeyPatch

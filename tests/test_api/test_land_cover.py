@@ -254,6 +254,15 @@ class TestCountClasses:
 
         assert counts.sum() == 100
 
+    def test_merged_counts_pixels_beyond_the_raster_as_nodata(self, tmp_path: Path) -> None:
+        """Unlike count_classes, the merge counts every pixel of the chip (clip=False)."""
+        chip = chip_polygon(-10, -10, 20, 20).__geo_interface__
+        with rasterio.open(write_tile(tmp_path / "t.tif")) as src:
+            counts = land_cover.merged_class_counts([src], chip)
+
+        assert counts.sum() == 400
+        assert (counts[0], counts[TREES]) == (300, 100)
+
     def test_fully_outside_the_raster(self, tmp_path: Path) -> None:
         with rasterio.open(write_tile(tmp_path / "t.tif")) as src:
             counts = count_classes(src, self._square(500, 500, 10, 10))
