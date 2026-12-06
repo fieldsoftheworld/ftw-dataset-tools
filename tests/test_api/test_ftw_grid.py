@@ -873,6 +873,51 @@ class TestSourceCodeFixes:
             for m in caplog.messages
         )
 
+    def test_rows_renumbered_between_statements_get_their_own_fix(self, tmp_path: Path) -> None:
+        """Slivers dropped and cells recoded in one pass stay matched to the right rows.
+
+        A checkpoint after a delete can renumber rowids between two statements.
+        """
+        from ftw_dataset_tools.api.ftw_grid import (
+            _fix_source_cells,
+            _normalize_columns,
+            _source_columns,
+        )
+
+        class Renumbering:
+            def __init__(self, conn: duckdb.DuckDBPyConnection) -> None:
+                self._conn = conn
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self._conn, name)
+
+            def execute(self, query: str, *args: object) -> duckdb.DuckDBPyConnection:
+                result = self._conn.execute(query, *args)
+                if query.lstrip().upper().startswith(("UPDATE MGRS_1KM", "DELETE FROM MGRS_1KM")):
+                    self._conn.execute(
+                        "CREATE OR REPLACE TABLE mgrs_1km AS "
+                        "SELECT * FROM mgrs_1km ORDER BY rowid DESC"
+                    )
+                return result
+
+        src = _write_source(tmp_path / "src.parquet", [*SRC_03X, *SRC_21L])
+
+        def fixed(wrap: bool) -> list[tuple]:
+            conn = duckdb.connect()
+            conn.execute("INSTALL spatial; LOAD spatial;")
+            conn.execute(f"CREATE TABLE mgrs_1km AS SELECT * FROM '{src}'")
+            cols = _source_columns(_normalize_columns(conn))
+            _fix_source_cells(Renumbering(conn) if wrap else conn, *cols)
+            rows = conn.execute(
+                "SELECT * EXCLUDE (geometry), ST_AsText(geometry) FROM mgrs_1km"
+            ).fetchall()
+            conn.close()
+            return sorted(rows, key=str)
+
+        plain = fixed(wrap=False)
+        assert len(plain) == len(SRC_03X) + len(SRC_21L) - 1  # one sliver dropped
+        assert fixed(wrap=True) == plain
+
     def test_matching_codes_log_nothing(
         self, sample_mgrs_1km_geoparquet: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
