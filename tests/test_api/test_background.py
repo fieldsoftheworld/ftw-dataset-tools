@@ -354,10 +354,12 @@ class TestDistanceToField:
         )
 
         rows = read(result.output_path)
-        # Cell 4 is 0.5 km below the wheat field of row 2; cell 2 holds forest.
-        assert rows[cell_id(4, 0)]["distance_to_field_km"] == pytest.approx(0.5, abs=0.01)
+        # Cell centre to the nearest field's bbox centre: cell 4 (5, 1) to the wheat at
+        # (6.75, 0.75); ocean cell 10 (11, 1) to the wheat of row 2 at (9, 3). Cell 2
+        # holds forest.
+        assert rows[cell_id(4, 0)]["distance_to_field_km"] == pytest.approx(1.768, abs=0.01)
         assert rows[cell_id(2, 0)]["distance_to_field_km"] == 0
-        assert rows[cell_id(10, 0)]["distance_to_field_km"] == pytest.approx(0.707, abs=0.01)
+        assert rows[cell_id(10, 0)]["distance_to_field_km"] == pytest.approx(2.828, abs=0.01)
         assert result.far_land == 0
 
     def test_counts_land_far_from_any_polygon(self, tmp_path: Path, world: dict) -> None:

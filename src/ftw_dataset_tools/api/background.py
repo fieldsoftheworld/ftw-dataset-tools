@@ -19,8 +19,8 @@ benchmark-data-catalog#62):
 * A cell is a candidate when no field kept by the class filter overlaps it. Polygons
   with a NULL class are background, as in the masks.
 * Each candidate is classed by the share of it on land: ``land`` (at least 99%),
-  ``coastal`` (some land) or ``ocean`` (none), with its distance to land, and gets its
-  distance to the nearest polygon of the source (any class), so land far from any
+  ``coastal`` (some land) or ``ocean`` (none), with its distance to land, and gets the
+  distance from its centre to the nearest polygon of the source (any class), so land far from any
   labelled data (an island the source does not cover) can be dropped or reviewed.
 * Water outside every GAUL unit counts as sea, so a lake that GAUL leaves out (such as
   parts of Lake Constance) gives ``ocean`` cells. The visual review sees them.
@@ -436,36 +436,44 @@ class FieldsSource:
         return cls(path, geom_col, geoparquet_crs(path, geom_col), _kept_condition(path, cf))
 
 
-def _field_boxes(con: duckdb.DuckDBPyConnection, fields: FieldsSource) -> np.ndarray:
-    """The bounding box of every polygon of the fields file, in its CRS."""
+def _field_centres(con: duckdb.DuckDBPyConnection, fields: FieldsSource) -> np.ndarray:
+    """The centre of every polygon's bounding box, as an (n, 2) array in the fields' CRS."""
     bbox = field_stats.detect_bbox_column(con, str(fields.path), fields.geom_col)
     g = f'"{fields.geom_col}"'
-    parts = (
+    xmin, ymin, xmax, ymax = (
         [f'"{bbox}".{k}' for k in ("xmin", "ymin", "xmax", "ymax")]
         if bbox
         else [f"ST_XMin({g})", f"ST_YMin({g})", f"ST_XMax({g})", f"ST_YMax({g})"]
     )
-    columns = ", ".join(f"{p}::DOUBLE AS c{i}" for i, p in enumerate(parts))
     arrays = con.execute(
-        f"SELECT {columns} FROM read_parquet('{sql_path(fields.path)}') "
+        f"SELECT ({xmin} + {xmax}) / 2 :: DOUBLE AS x, ({ymin} + {ymax}) / 2 :: DOUBLE AS y "
+        f"FROM read_parquet('{sql_path(fields.path)}') "
         f"WHERE {g} IS NOT NULL AND NOT ST_IsEmpty({g})"
     ).fetchnumpy()
-    return shapely.box(*(np.asarray(arrays[f"c{i}"], float) for i in range(4)))
+    return np.column_stack([np.asarray(arrays["x"], float), np.asarray(arrays["y"], float)])
 
 
 def field_distance(
     con: duckdb.DuckDBPyConnection, fields: FieldsSource, cells: np.ndarray, crs: pyproj.CRS
 ) -> np.ndarray:
-    """Distance in metres from each cell (in ``crs``) to the nearest polygon's bounding box.
+    """Distance in metres from each cell's centre to the nearest polygon's bbox centre.
 
-    Bounding boxes keep ten million polygons in memory cheaply; a box is at most one
-    field's size from its polygon. NaN when the file has no polygons.
+    Only two coordinates per polygon are held, in a k-d tree: about 50 bytes per polygon
+    (some 500 MB for a register of ten million) instead of a geometry each. The distance
+    can differ from the cell-to-polygon distance by up to half a cell's diagonal plus
+    half a field's size, which is fine for telling land far from any labelled data
+    apart. NaN when the file has no polygons.
     """
+    from scipy.spatial import cKDTree
+
     if not len(cells):
         return np.zeros(0)
-    boxes = shapely.transform(_field_boxes(con, fields), chip_grid.reprojector(fields.crs, crs))
-    distance = _nearest_distance(cells, boxes)
-    distance[np.isinf(distance)] = np.nan
+    centres = _field_centres(con, fields)
+    if not len(centres):
+        return np.full(len(cells), np.nan)
+    centres = chip_grid.reprojector(fields.crs, crs)(centres)
+    points = shapely.get_coordinates(shapely.centroid(cells))
+    distance, _ = cKDTree(centres).query(points)
     return distance
 
 
