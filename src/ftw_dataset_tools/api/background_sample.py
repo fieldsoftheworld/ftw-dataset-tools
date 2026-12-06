@@ -274,7 +274,8 @@ def _pool(
             f"{d.dataset}: {len(uncovered):,} candidates are not in its coverage file "
             f"(e.g. {uncovered[0]}); write both from the same background-candidates run"
         )
-    mine = [owners.owner(i) == d.dataset for i in candidates["id"]]
+    # A boolean Series: an empty list would select columns, not rows.
+    mine = candidates["id"].map(lambda i: owners.owner(i) == d.dataset).astype(bool)
     pool = candidates[mine]
     return pool[~pool["id"].isin(excluded)]
 

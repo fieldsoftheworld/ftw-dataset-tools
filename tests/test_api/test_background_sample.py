@@ -630,6 +630,21 @@ class TestPooledSource:
         for name, cells in parts.items():
             assert set(frame[frame["source_dataset"] == name]["id"]) == set(cells)
 
+    def test_a_dataset_without_candidates(self, tmp_path: Path) -> None:
+        empty = tmp_path / "empty.parquet"
+        gpd.GeoDataFrame(
+            {"id": pd.Series([], dtype=str), "background_class": pd.Series([], dtype=str)},
+            geometry=[],
+            crs="EPSG:4326",
+        ).to_parquet(empty)
+        other = write_candidates(tmp_path / "zh.parquet", {"ftw-a": "land"})
+        datasets = [
+            DatasetCandidates("ch_ag_2025", 2025, empty, 10, empty),
+            DatasetCandidates("ch_zh_2025", 2025, other, 10, other),
+        ]
+        result = select_background(datasets, tmp_path / "out.parquet")
+        assert [d.total for d in result.datasets] == [0, 1]
+
     def test_rejects_an_unreadable_coverage_file(self, tmp_path: Path) -> None:
         bad = tmp_path / "cells.parquet"
         bad.write_text("not parquet")
