@@ -84,7 +84,7 @@ from ftw_dataset_tools.commands.options import KM_SIZE, KM_SIZE_HELP
     show_default=True,
     help=(
         f"{KM_SIZE_HELP} The FTW grid is cut to this size; with --grid-file it must "
-        "match that grid. Also the reference for --min-chip-area."
+        "match that grid. Also the reference for --min-chip-area and the border step."
     ),
 )
 @click.option(
@@ -106,7 +106,8 @@ from ftw_dataset_tools.commands.options import KM_SIZE, KM_SIZE_HELP
     default=field_stats.DEFAULT_BORDER_GAP_CHIPS,
     show_default=True,
     help=(
-        "How wide an unlabelled gap must be, in chips, before it counts as a cluster edge. "
+        "Widest unlabelled gap, in chips, that still counts as interior; wider gaps are "
+        "cluster edges. "
         "Below 2, UTM zone seams emptied by --min-chip-area count as edges."
     ),
 )

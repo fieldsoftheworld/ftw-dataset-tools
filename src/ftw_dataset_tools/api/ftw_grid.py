@@ -484,6 +484,8 @@ def _grid_from_table(
 
 
 _CENTROID_X = "ST_X(ST_Centroid(geometry))"
+# Cell number column _fix_source_cells adds to mgrs_1km while it works.
+_CELL = "_ftw_cell"
 _CENTROID_Y = "ST_Y(ST_Centroid(geometry))"
 
 
@@ -562,10 +564,15 @@ def _fix_source_cells(
     """
     zone = _zone_sql("lon", "lat")
     epsg = f"'EPSG:' || CAST((CASE WHEN lat < 0 THEN 32700 ELSE 32600 END) + {zone} AS VARCHAR)"
+    # Rows are matched by a cell number written once, not by rowid: a checkpoint after
+    # a delete can compact the table and renumber rowids between two statements, and
+    # DuckDB checkpoints on writes to any table (cell_fix and cell_recode included).
+    conn.execute(f"ALTER TABLE mgrs_1km ADD COLUMN {_CELL} BIGINT")
+    conn.execute(f"UPDATE mgrs_1km SET {_CELL} = rowid")
     conn.execute(f"""
         CREATE OR REPLACE TEMP TABLE cell_fix AS
         WITH points AS (
-            SELECT rowid AS rid, "{gzd_col}" AS label, "{mgrs_col}" AS code,
+            SELECT {_CELL} AS rid, "{gzd_col}" AS label, "{mgrs_col}" AS code,
                 {_CENTROID_X} AS lon, {_CENTROID_Y} AS lat
             FROM mgrs_1km
         ),
@@ -580,6 +587,7 @@ def _fix_source_cells(
     """)
     _relabel_gzds(conn, gzd_col, mgrs_col)
     _recode_cells(conn, mgrs_col, kmsq_col, easting_col, northing_col)
+    conn.execute(f"ALTER TABLE mgrs_1km DROP COLUMN {_CELL}")
 
 
 def _relabel_gzds(conn: duckdb.DuckDBPyConnection, gzd_col: str, mgrs_col: str) -> None:
@@ -591,7 +599,7 @@ def _relabel_gzds(conn: duckdb.DuckDBPyConnection, gzd_col: str, mgrs_col: str) 
         return
     conn.execute(f"""
         UPDATE mgrs_1km SET "{gzd_col}" = f.gzd, "{mgrs_col}" = f.code
-        FROM cell_fix f WHERE mgrs_1km.rowid = f.rid AND f.gzd <> f.label
+        FROM cell_fix f WHERE mgrs_1km.{_CELL} = f.rid AND f.gzd <> f.label
     """)
     for label, gzd, count in moves:
         logger.warning(f"Moved {count:,} 1km cells labelled {label} to {gzd}, where they lie")
@@ -617,7 +625,7 @@ def _recode_cells(
             WHERE code IN (SELECT true_code FROM bad) AND {tail} = geo_code
         ) AS true_exists,
         ST_Area(ST_Transform(m.geometry, 'EPSG:4326', bad.epsg, always_xy := true)) / 1e6 AS km2
-        FROM bad JOIN mgrs_1km m ON m.rowid = bad.rid
+        FROM bad JOIN mgrs_1km m ON m.{_CELL} = bad.rid
     """)
     _refuse_large_duplicates(conn)
     slivers, km2, recoded, example, gzds = conn.execute(
@@ -628,7 +636,7 @@ def _recode_cells(
     ).fetchone()
     if slivers:
         conn.execute(
-            "DELETE FROM mgrs_1km WHERE rowid IN (SELECT rid FROM cell_recode WHERE true_exists)"
+            f"DELETE FROM mgrs_1km WHERE {_CELL} IN (SELECT rid FROM cell_recode WHERE true_exists)"
         )
         logger.warning(
             f"Dropped {slivers:,} 1km slivers in {gzds}: strips along 100km square edges coded "
@@ -642,7 +650,7 @@ def _recode_cells(
         sets += [f'"{col}" = NULL' for col in (easting_col, northing_col) if col]
         conn.execute(f"""
             UPDATE mgrs_1km SET {", ".join(sets)}
-            FROM cell_recode r WHERE mgrs_1km.rowid = r.rid AND NOT r.true_exists
+            FROM cell_recode r WHERE mgrs_1km.{_CELL} = r.rid AND NOT r.true_exists
         """)
         logger.warning(
             f"Recoded {recoded:,} 1km cells in {gzds} from their geometry, which their code "

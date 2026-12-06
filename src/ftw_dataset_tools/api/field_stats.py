@@ -51,6 +51,13 @@ def is_dynamic_source(grid_source: str) -> bool:
     return grid_source.strip().lower() == DYNAMIC_GRID_SOURCE
 
 
+# Cell number written once into grid_table before the coverage pass and carried into
+# result. Rows are matched by it rather than by rowid: a checkpoint after the deletes
+# above (bounds trim, undersized and band-piece drops) can compact the table and
+# renumber its rowids between two statements, and DuckDB checkpoints on writes to any
+# table, so the coverage batches and the border-chip delete cannot rely on rowid.
+CELL_COLUMN = "_ftw_cell"
+
 # Column holding the chip id. The written row order is pinned to it so that the
 # downstream split assignment, which maps shuffled labels onto rows positionally,
 # never depends on the order DuckDB happens to emit rows in.
@@ -187,10 +194,10 @@ def _build_coverage_batch_query(
     fields_geom_col: str,
     grid_bbox_col: str | None,
     fields_bbox_col: str | None,
-    rowid_lo: int,
-    rowid_hi: int,
+    cell_lo: int,
+    cell_hi: int,
 ) -> str:
-    """Per-cell union of field intersections for grid rows in [rowid_lo, rowid_hi].
+    """Per-cell union of field intersections for grid cells numbered cell_lo..cell_hi.
 
     The intersections and their union are materialised for one window of grid
     cells at a time. On a country-sized input the single-statement form of this
@@ -210,16 +217,16 @@ def _build_coverage_batch_query(
     else:
         join_condition = f"ST_Intersects({valid_grid_geom}, {valid_fields_geom})"
     return f"""
-    SELECT grid_rowid, ST_Union_Agg(intersect_geom) AS total_coverage
+    SELECT grid_cell, ST_Union_Agg(intersect_geom) AS total_coverage
     FROM (
         SELECT
-            g.rowid AS grid_rowid,
+            g.{CELL_COLUMN} AS grid_cell,
             ST_Intersection({valid_grid_geom}, {valid_fields_geom}) AS intersect_geom
         FROM grid_table g
         JOIN fields_table f ON {join_condition}
-        WHERE g.rowid BETWEEN {rowid_lo} AND {rowid_hi}
+        WHERE g.{CELL_COLUMN} BETWEEN {cell_lo} AND {cell_hi}
     )
-    GROUP BY grid_rowid
+    GROUP BY grid_cell
     """
 
 
@@ -234,24 +241,23 @@ def _build_result_query(grid_geom_col: str, coverage_col: str) -> str:
             0.0
         ) AS "{coverage_col}"
     FROM grid_table g
-    LEFT JOIN coverage c ON g.rowid = c.grid_rowid
+    LEFT JOIN coverage c ON g.{CELL_COLUMN} = c.grid_cell
     """
 
 
-def _rowid_batches(conn: duckdb.DuckDBPyConnection, batch_size: int) -> list[tuple[int, int, int]]:
-    """Cut the grid rowids into windows of at most ``batch_size`` cells.
+def _number_cells(conn: duckdb.DuckDBPyConnection, batch_size: int) -> list[tuple[int, int, int]]:
+    """Write a cell number 1..n into grid_table and cut it into windows of ``batch_size``.
 
-    Returns ``(rowid_lo, rowid_hi, cell_count)`` per window. Windows are cut from
-    the rowids that actually exist rather than from the min/max span: dropping
-    border chips deletes rows without renumbering, so the span is wider than the
-    table and walking it would both under-fill batches and overstate progress.
+    Returns ``(cell_lo, cell_hi, cell_count)`` per window.
     """
-    rowids = [
-        row[0] for row in conn.execute("SELECT rowid FROM grid_table ORDER BY rowid").fetchall()
-    ]
+    conn.execute(
+        f"CREATE OR REPLACE TABLE grid_table AS "
+        f"SELECT *, row_number() OVER () AS {CELL_COLUMN} FROM grid_table"
+    )
+    total = conn.execute("SELECT COUNT(*) FROM grid_table").fetchone()[0]
     return [
-        (window[0], window[-1], len(window))
-        for window in (rowids[i : i + batch_size] for i in range(0, len(rowids), batch_size))
+        (lo, min(lo + batch_size - 1, total), min(batch_size, total - lo + 1))
+        for lo in range(1, total + 1, batch_size)
     ]
 
 
@@ -266,15 +272,15 @@ def _compute_coverage_in_batches(
     batch_size: int,
 ) -> None:
     """Fill ``result`` with every grid cell and its coverage, ``batch_size`` cells at a time."""
-    batches = _rowid_batches(conn, batch_size)
+    batches = _number_cells(conn, batch_size)
     total = sum(count for _, _, count in batches)
-    conn.execute("CREATE TABLE coverage (grid_rowid BIGINT, total_coverage GEOMETRY)")
+    conn.execute("CREATE TABLE coverage (grid_cell BIGINT, total_coverage GEOMETRY)")
     done = 0
-    for rowid_lo, rowid_hi, count in batches:
+    for cell_lo, cell_hi, count in batches:
         conn.execute(
             "INSERT INTO coverage "
             + _build_coverage_batch_query(
-                grid_geom_col, fields_geom_col, grid_bbox_col, fields_bbox_col, rowid_lo, rowid_hi
+                grid_geom_col, fields_geom_col, grid_bbox_col, fields_bbox_col, cell_lo, cell_hi
             )
         )
         done += count
@@ -729,6 +735,9 @@ def _drop_result_border_chips(
     grid_geom_col: str,
     coverage_col: str,
     border_gap_chips: int,
+    *,
+    geographic: bool,
+    km_size: float,
 ) -> None:
     logger.info("Identifying border chips to remove...")
     borders = find_border_chips(
@@ -737,6 +746,9 @@ def _drop_result_border_chips(
         grid_geom_col,
         coverage_col,
         gap_chips=border_gap_chips,
+        rowid_col=CELL_COLUMN,
+        geographic=geographic,
+        chip_size_m=km_size * 1000,
     )
     if borders.border_count == 0:
         logger.info(f"No border chips found across {borders.cluster_count:,} cluster(s)")
@@ -745,7 +757,7 @@ def _drop_result_border_chips(
     # list_contains() raises an internal error against a table holding a
     # GEOMETRY column, so match through unnest instead.
     conn.execute(
-        "DELETE FROM result WHERE rowid IN (SELECT unnest(?::BIGINT[]))",
+        f"DELETE FROM result WHERE {CELL_COLUMN} IN (SELECT unnest(?::BIGINT[]))",
         [borders.border_rowids],
     )
     remaining = conn.execute("SELECT COUNT(*) FROM result").fetchone()[0]
@@ -802,12 +814,12 @@ def add_field_stats(
         km_size: Chip edge length in kilometres (default 2.0, the size of the FTW grid
             cells), e.g. 0.1 for 100 m chips. The FTW grid is cut to this size;
             a grid_file is used as-is, so km_size must match it. Also the reference for
-            min_chip_area.
+            min_chip_area and the border step.
         reproject_to_4326: If True, reproject both inputs to EPSG:4326 before processing
         drop_border_chips: If True, remove chips on the edge of any labelled cluster
             (where fields may have partial coverage)
-        border_gap_chips: How wide an unlabelled gap must be, in chips, before it counts
-            as a cluster edge
+        border_gap_chips: Widest unlabelled gap, in chips, that still counts as interior;
+            wider gaps are cluster edges
         grid_source: Where the cells come from when grid_file is None: "dynamic"
             (the default) generates them from MGRS math (see ``dynamic_grid``), or a
             URL/path of a published grid to fetch them from
@@ -945,7 +957,14 @@ def add_field_stats(
         # Border chips are dropped here, after coverage is known: the labelled region is
         # estimated from the chips that actually hold fields.
         if drop_border_chips:
-            _drop_result_border_chips(conn, grid_geom_col, coverage_col, border_gap_chips)
+            _drop_result_border_chips(
+                conn,
+                grid_geom_col,
+                coverage_col,
+                border_gap_chips,
+                geographic=_grid_uses_degrees(conn, grid_path, grid_geom_col),
+                km_size=km_size,
+            )
 
         # Calculate summary statistics
         stats = conn.execute(f"""
@@ -968,7 +987,11 @@ def add_field_stats(
 
         # Write output with proper GeoParquet metadata
         logger.info(f"Writing output to: {out_path}")
-        write_geoparquet(out_path, conn=conn, query=f"SELECT * FROM result{_chip_order_by(conn)}")
+        write_geoparquet(
+            out_path,
+            conn=conn,
+            query=f"SELECT * EXCLUDE ({CELL_COLUMN}) FROM result{_chip_order_by(conn)}",
+        )
 
         conn.close()
 

@@ -280,15 +280,15 @@ class ChipsConfig:
 
     min_coverage: float = field_stats.DEFAULT_MIN_COVERAGE
     drop_border_chips: bool = False
-    # How wide an unlabelled gap must be, in chips, before it counts as a cluster edge.
+    # Widest unlabelled gap, in chips, that still counts as interior; wider gaps are edges.
     border_gap_chips: int = DEFAULT_BORDER_GAP_CHIPS
     # Minimum chip area as a percentage of a full km_size x km_size cell. Drops the
     # slivers left where MGRS cells are clipped at UTM zone boundaries. Set to 0 to
     # keep them.
     min_chip_area: float = field_stats.DEFAULT_MIN_CHIP_AREA
-    # Chip edge length in kilometres (0.1 = 100 m chips). The remote FTW grid is cut to
-    # this size; a grid_file is used as-is, so match this to it. Also the reference for
-    # min_chip_area.
+    # Chip edge length in kilometres (0.1 = 100 m chips). The FTW grid is cut to this
+    # size; a grid_file is used as-is, so match this to it. Also the reference for
+    # min_chip_area and the border step.
     km_size: float = field_stats.DEFAULT_CHIP_KM_SIZE
     # Local FTW grid parquet to use instead of the generated grid. Path is
     # resolved relative to the config file. Optional.
