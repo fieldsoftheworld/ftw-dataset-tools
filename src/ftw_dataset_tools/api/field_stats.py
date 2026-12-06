@@ -60,8 +60,8 @@ CHIP_ID_COLUMN = "id"
 # Grid cells per coverage batch (see _compute_coverage_in_batches).
 DEFAULT_COVERAGE_BATCH_SIZE = 2000
 
-# Cell size of the FTW grid on Source Coop. A remote grid is cut to km_size when the
-# two differ.
+# Cell size of the FTW grid, generated or published. It is cut to km_size when the two
+# differ.
 SOURCE_GRID_KM_SIZE = 2.0
 
 # Chip edge length in km. A grid_file is used as-is, so it needs its own km_size or
@@ -499,7 +499,7 @@ def fetch_grid_cells(
     km_size: float = DEFAULT_CHIP_KM_SIZE,
     min_chip_area: float | None = DEFAULT_MIN_CHIP_AREA,
 ) -> int:
-    """Load the remote grid's chips over lon/lat ``bounds`` into table grid_table.
+    """Load the FTW grid's chips over lon/lat ``bounds`` into table grid_table.
 
     The chips are cut and joined as the chips stage does, and those below
     ``min_chip_area`` are dropped. Returns the number of chips loaded.
@@ -779,13 +779,13 @@ def add_field_stats(
     This function computes what percentage of each grid cell is covered by
     field boundary polygons using DuckDB's spatial extension.
 
-    If no grid file is provided, fetches grid cells from the FTW grid on
-    Source Cooperative, filtered by the bounds of the fields file.
+    If no grid file is provided, generates the FTW grid cells over the bounds of
+    the fields file, or fetches them from ``grid_source``.
 
     Args:
         fields_file: Path to parquet file containing field boundary polygons
         grid_file: Path to parquet file containing grid geometries (e.g., MGRS cells).
-            If None, fetches from grid_source filtered by fields file bounds.
+            If None, the cells come from grid_source over the fields file bounds.
         output_file: Output file path. If None, creates chips_<fields_basename>.parquet.
         grid_geom_col: Column name for grid geometry (auto-detected from GeoParquet
             metadata if None, falls back to "geometry")
@@ -799,8 +799,8 @@ def add_field_stats(
         min_chip_area: If set, exclude grid cells whose area is below this percentage of
             a full km_size x km_size cell (e.g., 99.5 to drop the slivers left where MGRS
             cells are clipped at UTM zone boundaries). None disables the check.
-        km_size: Chip edge length in kilometres (default 2.0, the size of the FTW grid on
-            Source Coop), e.g. 0.1 for 100 m chips. The remote grid is cut to this size;
+        km_size: Chip edge length in kilometres (default 2.0, the size of the FTW grid
+            cells), e.g. 0.1 for 100 m chips. The FTW grid is cut to this size;
             a grid_file is used as-is, so km_size must match it. Also the reference for
             min_chip_area.
         reproject_to_4326: If True, reproject both inputs to EPSG:4326 before processing
@@ -808,9 +808,9 @@ def add_field_stats(
             (where fields may have partial coverage)
         border_gap_chips: How wide an unlabelled gap must be, in chips, before it counts
             as a cluster edge
-        grid_source: URL/path to fetch grid from when grid_file is None
-            (default: FTW grid on Source Coop), or "dynamic" to generate the same
-            cells from MGRS math instead (see ``dynamic_grid``)
+        grid_source: Where the cells come from when grid_file is None: "dynamic"
+            (the default) generates them from MGRS math (see ``dynamic_grid``), or a
+            URL/path of a published grid to fetch them from
         batch_size: Grid cells per coverage batch; the per-cell intersection
             union is materialised one batch at a time to bound memory.
 
@@ -858,7 +858,7 @@ def add_field_stats(
         conn = duckdb.connect(":memory:")
         ensure_spatial_loaded(conn)
 
-        # Load fields table first (needed for bounds calculation if fetching grid from S3)
+        # Load fields table first (its bounds select the grid cells)
         logger.info("Loading fields data...")
         conn.execute(f"CREATE TABLE fields_table AS SELECT * FROM '{sql_path(fields_path)}'")
         fields_count = conn.execute("SELECT COUNT(*) FROM fields_table").fetchone()[0]

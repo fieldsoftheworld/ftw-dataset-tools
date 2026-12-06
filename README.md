@@ -461,7 +461,7 @@ Chips never cross an MGRS 100 km square or UTM zone, so those on a boundary are 
 Create chip definitions with field coverage statistics. Calculates what percentage of each grid cell is covered by field boundary polygons.
 
 ```bash
-# Fetch grid from FTW grid on Source Coop
+# Generate the FTW grid over the fields
 ftwd create-chips fields.parquet
 
 # Use local grid file

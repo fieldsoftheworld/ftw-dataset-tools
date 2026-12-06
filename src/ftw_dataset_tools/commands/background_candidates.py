@@ -63,7 +63,7 @@ from ftw_dataset_tools.commands.options import KM_SIZE, KM_SIZE_HELP
     "--grid-source",
     default=field_stats.DEFAULT_FTW_GRID_SOURCE,
     show_default=True,
-    help="FTW grid to take the cells from.",
+    help="FTW grid to take the cells from: 'dynamic' to generate them, or a URL or S3 glob of a published grid.",
 )
 @click.option(
     "--gaul-source",
