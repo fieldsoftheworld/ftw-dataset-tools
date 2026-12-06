@@ -39,11 +39,18 @@ def create_ftw_grid_cmd(
     INPUT_PATH can be either:
 
     \b
-    - A single GeoParquet file (must contain exactly one GZD)
+    - A single GeoParquet file (its GZD column must hold exactly one GZD)
     - A folder containing partitioned parquet files (multiple GZDs supported)
 
     For folder input, --output is required and will create a hive-partitioned
     output folder with gzd= partitions.
+
+    Each 1km cell goes to the GZD its geometry lies in, whatever its GZD column
+    says, and a cell whose MGRS code doesn't match its geometry is recoded, or
+    dropped if it's a sliver whose true cell is already there (the strip it covered
+    is then left out of the grid). The command fails if a grid cell comes out as
+    more than one polygon or larger than the cell size, if such a "sliver" is
+    larger than 0.01 km2, or if kmSQ_ID/EASTING/NORTHING disagree with the code.
 
     Required columns: GZD (or gzd), MGRS (or mgrs)
 
@@ -71,14 +78,14 @@ def create_ftw_grid_cmd(
     click.echo(f"Input: {input_path} ({'folder' if is_folder else 'file'})")
     click.echo(f"Grid size: {km_size}x{km_size}km")
 
-    # Progress bar for file processing (folder mode only)
+    # Progress bar over output GZDs (folder mode only)
     pbar = None
 
-    def on_file_progress(_current: int, total: int, file_name: str) -> None:
+    def on_file_progress(_current: int, total: int, gzd: str) -> None:
         nonlocal pbar
         if pbar is None:
-            pbar = tqdm(total=total, desc="Processing files", unit="file")
-        pbar.set_postfix_str(file_name[:30] + "..." if len(file_name) > 30 else file_name)
+            pbar = tqdm(total=total, desc="Writing GZDs", unit="gzd")
+        pbar.set_postfix_str(gzd)
         pbar.update(1)
 
     try:
@@ -106,7 +113,12 @@ def create_ftw_grid_cmd(
                 click.echo(f"  {skipped}")
         click.echo(click.style("Done!", fg="green"))
 
-    except (ftw_grid.InvalidKmSizeError, ftw_grid.MultipleGZDError, ValueError) as e:
+    except (
+        ftw_grid.InvalidKmSizeError,
+        ftw_grid.MultipleGZDError,
+        ftw_grid.GridCellError,
+        ValueError,  # includes MGRSCoordinateError and MGRSColumnMismatchError
+    ) as e:
         if pbar:
             pbar.close()
         click.echo(click.style(f"\nError: {e}", fg="red"))

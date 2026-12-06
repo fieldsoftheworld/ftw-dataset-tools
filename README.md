@@ -603,6 +603,8 @@ ftwd create-ftw-grid ./mgrs_partitioned/ -o ./ftw_output/
 - `-o, --output` - Output path (required for folder input)
 - `--km-size` - Grid cell size in km (default: 2). Must divide 100 evenly (1, 2, 4, 5, 10, 20, 25, 50, 100)
 
+The geometry decides where each 1km cell goes. A cell goes to the GZD its centroid lies in, even if its `GZD` column and code name another (the Source Coop MGRS grid files 06K cells under 18K, 33W under 33C, and so on). A cell whose code names another 100km square or 1km cell gets its centroid's code. If the cell its centroid lies in is already there, it's one of the source's slivers along 100km square edges (up to 0.006 km²): it's dropped, and the strip it covered, which no other cell covers, is left out of the grid (3.5 km² over the whole Source Coop grid). Such a row larger than 0.01 km² stops the command, as do `kmSQ_ID`/`EASTING`/`NORTHING` columns that disagree with the code. Folder output is partitioned by those GZDs, so one input file can feed two partitions. The command also stops if a grid cell isn't a single polygon at most 1.1 × `--km-size` across.
+
 **Output columns:**
 - `gzd` - Grid Zone Designator
 - `mgrs_10km` - 10km MGRS code from source
