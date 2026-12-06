@@ -5,10 +5,16 @@ block edge without following the chip grid. A chip straddling that edge is only
 partly labelled: its unlabelled side rasterises to the background class, so real
 fields are recorded as "not a field". Such chips have to go.
 
-The labelled region is estimated from the chips that hold fields: a morphological
-closing bridges gaps narrower than ``gap_chips``, enclosed holes (lakes, forests,
-towns) are filled so they never register as edges, and a chip is a border chip
-when growing it by one chip width escapes the region.
+The labelled region is estimated from the chips that hold fields, on the chip lattice:
+every labelled chip is grown by half of ``gap_chips`` on each side, which bridges gaps
+of up to ``gap_chips``, and enclosed holes (lakes, forests, towns) are filled so
+they never register as edges. A chip is a border chip when its 3x3 neighbourhood, grown
+by the same half gap, is not inside that region; this is the morphological closing of
+the labelled chips followed by an erosion by one chip.
+
+Each chip is grown about its own centroid in its own size, so the test holds in lon/lat
+at every latitude, and a chip's fate depends only on the chips around it, never on the
+rest of the dataset.
 """
 
 from __future__ import annotations
@@ -41,15 +47,23 @@ class BorderChipResult:
         return len(self.border_rowids)
 
 
-def chip_width(conn: duckdb.DuckDBPyConnection, table: str, geom_col: str) -> float:
-    """Width of a single chip, taken as the median extent of the chip geometries."""
-    width = conn.execute(f"""
-        SELECT median(ST_XMax("{geom_col}") - ST_XMin("{geom_col}"))
-        FROM "{table}"
-    """).fetchone()[0]
-    if not width or width <= 0:
-        raise ValueError(f"could not determine chip width from {table}.{geom_col}")
-    return float(width)
+# Slack, in chips, that keeps the tests off exact coincidences between chip edges, and
+# covers chips the minimum chip area filter let through up to 0.5% short, which grow
+# that much less. A gap of up to gap_chips is bridged (the seams that filter leaves
+# along a UTM zone line are just under two chips wide), and the grown neighbourhood
+# stops short of the far edge of the outermost grown chips. Gaps on the lattice are
+# whole chips, so any slack well under half a chip gives the same answer there.
+_GAP_SLACK = 0.05
+_EDGE_SLACK = 0.1
+
+
+def _grown(geom: str, factor: float) -> str:
+    """SQL for ``geom`` scaled by ``factor`` about its own centroid."""
+    centroid = f"ST_Centroid({geom})"
+    return (
+        f"ST_Affine({geom}, {factor}, 0, 0, {factor}, "
+        f"ST_X({centroid}) * {1 - factor}, ST_Y({centroid}) * {1 - factor})"
+    )
 
 
 def find_border_chips(
@@ -72,7 +86,7 @@ def find_border_chips(
         rowid_col: Expression identifying a row, returned in ``border_rowids``
 
     Raises:
-        ValueError: If ``gap_chips`` is negative or the chip width cannot be determined
+        ValueError: If ``gap_chips`` is negative
     """
     if gap_chips < 0:
         raise ValueError(f"gap_chips must be 0 or greater, got {gap_chips}")
@@ -83,39 +97,32 @@ def find_border_chips(
     if occupied == 0:
         return BorderChipResult(border_rowids=[], cluster_count=0)
 
-    width = chip_width(conn, table, geom_col)
-    buffer = gap_chips * width / 2
-
-    # Closing (dilate then erode) bridges gaps narrower than 2*buffer; taking each
-    # part's exterior ring then fills any hole enclosed by labelled chips.
-    closing = f'ST_Union_Agg("{geom_col}")'
-    if buffer > 0:
-        closing = f"ST_Buffer(ST_Buffer({closing}, {buffer}), -{buffer})"
-
+    # Growing a chip by half the gap on each side scales it by 1 + gap about its centre.
+    reach = gap_chips + _GAP_SLACK if gap_chips else 0.0
     conn.execute(f"""
         CREATE OR REPLACE TEMP TABLE _border_region AS
-        WITH closed AS (
-            SELECT {closing} AS geom
+        WITH grown AS (
+            SELECT ST_Union_Agg({_grown(f'"{geom_col}"', 1 + reach)}) AS geom
             FROM "{table}"
             WHERE "{coverage_col}" > 0
         ), parts AS (
-            SELECT UNNEST(ST_Dump(geom)).geom AS geom FROM closed
+            SELECT UNNEST(ST_Dump(geom)).geom AS geom FROM grown
         )
         SELECT ST_MakePolygon(ST_ExteriorRing(geom)) AS geom FROM parts
     """)
 
     cluster_count = conn.execute("SELECT COUNT(*) FROM _border_region").fetchone()[0]
 
-    # Growing a chip by one chip width and requiring containment is an erosion by a
-    # 3x3 neighbourhood: a chip is a border chip when a neighbour falls outside.
-    # Chips with no fields are outside every cluster, so they fail this test too and are
-    # dropped along with the edges, as the previous convex-hull rule did.
+    # The 3x3 neighbourhood grown by half the gap: 3 + gap chips across. Chips with no
+    # fields are outside every cluster, so they fail this test too and are dropped
+    # along with the edges.
+    neighbourhood = _grown(f'c."{geom_col}"', 3 + reach - _EDGE_SLACK)
     rows = conn.execute(f"""
         SELECT c."{rowid_col}"
         FROM "{table}" c
         WHERE NOT EXISTS (
             SELECT 1 FROM _border_region r
-            WHERE ST_Within(ST_Buffer(c."{geom_col}", {width}), r.geom)
+            WHERE ST_Within({neighbourhood}, r.geom)
         )
     """).fetchall()
 
