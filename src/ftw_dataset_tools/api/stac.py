@@ -58,7 +58,7 @@ from ftw_dataset_tools.api.renders import (
 from ftw_dataset_tools.api.scale import SCALE_VERSION
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Container, Sequence
 
     from ftw_dataset_tools.api.config import DatasetConfig, MetadataConfig
     from ftw_dataset_tools.api.imagery.crop_calendar import CropCalendarDates
@@ -1444,6 +1444,7 @@ def generate_stac_catalog(
     background_class_value: int = 0,
     label_extent: bool = False,
     crop_calendar: bool = True,
+    chip_ids: Container[str] | None = None,
 ) -> STACGenerationResult:
     """
     Generate a single self-contained STAC collection from dataset outputs.
@@ -1482,6 +1483,9 @@ def generate_stac_catalog(
             every chip item (``ftw:<season>_<stage>_day``), and date each year-tagged
             chip by its summer season (planting to harvest) rather than the dataset
             extent. Chips the summer calendar does not cover keep the dataset extent.
+        chip_ids: Only these grid ids get an item (``ftwd run --chip-ids``). The
+            collection, its sub-catalogs and ``items.parquet`` then hold those chips
+            alone, for a caller that merges them into the published collection.
 
     Returns:
         STACGenerationResult with paths to generated files
@@ -1514,6 +1518,9 @@ def generate_stac_catalog(
         year=year,
     )
     logger.info(f"Found {len(chip_infos)} chips")
+    if chip_ids is not None:
+        chip_infos = [info for info in chip_infos if info.grid_id in chip_ids]
+        logger.info(f"Building items for {len(chip_infos)} of them (--chip-ids)")
 
     # Create items for each chip, nested by MGRS square
     items, item_squares = _build_chip_items(

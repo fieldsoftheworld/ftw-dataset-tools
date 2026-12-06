@@ -34,6 +34,8 @@ from ftw_dataset_tools.api.imagery.thumbnails import (
 from ftw_dataset_tools.api.stac_items import write_item
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+
     from ftw_dataset_tools.api.imagery.parallel import ParallelOutcome
 
 #: Seasons to draw the preview from, in preference order.
@@ -130,6 +132,7 @@ def preview_imagery_for_catalog(
     *,
     resume: bool = True,
     workers: int = DEFAULT_WORKERS,
+    chip_item_ids: Collection[str] | None = None,
 ) -> PreviewWorkflowResult:
     """Render an overlay preview for every chip whose scene stays remote.
 
@@ -143,6 +146,8 @@ def preview_imagery_for_catalog(
             re-render everything. A skipped chip's overlay is still redrawn from
             its scene preview on disk when it is older than the chip's mask.
         workers: Number of scenes to read concurrently.
+        chip_item_ids: Only these chip items (``ftwd run --chip-ids``); None renders
+            every chip's preview.
 
     Returns:
         PreviewWorkflowResult with counts and per-chip details.
@@ -151,6 +156,8 @@ def preview_imagery_for_catalog(
 
     unreadable: list[dict] = []
     chip_items = find_chip_items(catalog_dir, unreadable=unreadable)
+    if chip_item_ids is not None:
+        chip_items = [pair for pair in chip_items if pair[0].id in chip_item_ids]
     result.failed += len(unreadable)
     result.failed_details.extend(unreadable)
     if not chip_items:

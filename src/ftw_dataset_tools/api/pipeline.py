@@ -61,6 +61,7 @@ from ftw_dataset_tools.api.geo import (
 from ftw_dataset_tools.api.imagery import download_imagery_for_catalog
 from ftw_dataset_tools.api.imagery.preview_workflow import preview_imagery_for_catalog
 from ftw_dataset_tools.api.imagery.selection_workflow import (
+    find_chip_items,
     require_mosaic_years,
     select_imagery_modes_for_catalog,
 )
@@ -183,6 +184,8 @@ class PipelineContext:
     source: SourceRecord | None = None
     on_mask_progress: Callable[[int, int], None] | None = None
     on_mask_start: Callable[[int, int, int], None] | None = None
+    # ``ftwd run --chip-ids``: the per-chip stages build only these grid ids.
+    chip_ids: frozenset[str] | None = None
 
     # Accumulated results / state, populated as stages run.
     was_reprojected: bool = False
@@ -341,8 +344,12 @@ def build_context(
     on_mask_progress: Callable[[int, int], None] | None = None,
     on_mask_start: Callable[[int, int, int], None] | None = None,
     provenance: dict[str, Any] | None = None,
+    chip_ids: frozenset[str] | None = None,
 ) -> PipelineContext:
     """Resolve paths, detect temporal extent, and prepare the output directory.
+
+    ``chip_ids`` restricts the per-chip stages (masks, stac, select_images,
+    download_images) to those grid ids; see :func:`read_chip_ids`.
 
     A URL ``fields_file`` is fetched into ``config.stages.fetch.cache_dir`` (or
     reused from a prior fetch); a local path is hashed for provenance instead.
@@ -376,10 +383,31 @@ def build_context(
         source=source,
         on_mask_progress=on_mask_progress,
         on_mask_start=on_mask_start,
+        chip_ids=chip_ids,
     )
     _record_source_provenance(ctx, source)
     _detect_temporal(ctx)
     return ctx
+
+
+#: Stages that build each chip's own files and so honour ``--chip-ids``.
+CHIP_STAGES = ("masks", "stac", *IMAGERY_STAGES)
+
+
+def read_chip_ids(path: Path | str) -> frozenset[str]:
+    """The grid ids listed in ``path``, one per line (blank and ``#`` lines skipped).
+
+    Raises:
+        StageInputError: If the file cannot be read or lists no id.
+    """
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as err:
+        raise StageInputError(f"Can't read the chip ids in {path}: {err}") from err
+    ids = frozenset(line.strip() for line in lines if line.strip() and not line.startswith("#"))
+    if not ids:
+        raise StageInputError(f"{path} lists no chip ids")
+    return ids
 
 
 def resolve_stages(
@@ -514,6 +542,13 @@ def _validate_stage_selection(ctx: PipelineContext, stages_to_run: list[str]) ->
             "Cannot determine temporal extent for STAC catalog. "
             "Either provide a 'year' or ensure the fields file has a "
             "'determination_datetime' column."
+        )
+
+    if ctx.chip_ids is not None and "docs" in stages_to_run:
+        # The docs describe the collection, which a --chip-ids run holds only part of.
+        raise StageInputError(
+            "--chip-ids builds only some chips, so it can't run the docs stage: stop at "
+            "download_images (--through download_images) and run docs on the whole collection"
         )
 
     # Mosaics alone for a year without them fail here, before any heavy work.
@@ -952,12 +987,45 @@ _MASK_TYPE_MAPPING = [
 
 def _build_chip_dirs(ctx: PipelineContext) -> dict[str, Path]:
     """Create per-chip directories for grids above the coverage threshold."""
+    _require_known_chip_ids(ctx)
     return masks.build_chip_dirs(
         chips_file=ctx.chips_path,
         chips_base_dir=ctx.chips_base_dir,
         min_coverage=ctx.config.stages.chips.min_coverage,
         year=ctx.effective_year,
+        chip_ids=ctx.chip_ids,
     )
+
+
+def _require_known_chip_ids(ctx: PipelineContext) -> None:
+    """Refuse ``--chip-ids`` naming a chip the chips file does not hold."""
+    if ctx.chip_ids is None:
+        return
+    with duckdb.connect(":memory:") as conn:
+        known = {
+            str(row[0])
+            for row in conn.execute(
+                f"SELECT id FROM read_parquet('{sql_path(ctx.chips_path)}') WHERE field_coverage_pct >= ?",
+                [ctx.config.stages.chips.min_coverage],
+            ).fetchall()
+        }
+    unknown = sorted(ctx.chip_ids - known)
+    if unknown:
+        shown = ", ".join(unknown[:5]) + (
+            f" and {len(unknown) - 5:,} more" if len(unknown) > 5 else ""
+        )
+        raise StageInputError(
+            f"--chip-ids names {len(unknown):,} chip(s) that {ctx.chips_path.name} does not hold "
+            f"at stages.chips.min_coverage: {shown}"
+        )
+
+
+def _chip_item_ids(ctx: PipelineContext) -> frozenset[str] | None:
+    """The item ids (grid id and year) of ``--chip-ids``, or None without it."""
+    if ctx.chip_ids is None:
+        return None
+    _require_known_chip_ids(ctx)
+    return frozenset(masks.get_item_id(chip, ctx.effective_year) for chip in ctx.chip_ids)
 
 
 # Reasons are truncated before grouping/logging so one exceptionally long
@@ -1033,6 +1101,7 @@ def stage_masks(ctx: PipelineContext) -> None:
         label_extent_file=masks_cfg.label_extent,
         on_progress=ctx.on_mask_progress,
         on_start=ctx.on_mask_start,
+        chip_ids=ctx.chip_ids,
     )
 
     for mask_type, mask_result in mask_results.items():
@@ -1080,6 +1149,7 @@ def stage_stac(ctx: PipelineContext) -> None:
     _require_hidden_fields_match(ctx, stage="stac")
 
     _drop_unpublished_columns(ctx)
+    _require_known_chip_ids(ctx)
 
     logger.info("Generating STAC catalog...")
     ctx.stac_result = stac.generate_stac_catalog(
@@ -1097,6 +1167,7 @@ def stage_stac(ctx: PipelineContext) -> None:
         background_class_value=3 if ctx.config.stages.masks.presence_only else 0,
         label_extent=ctx.config.stages.masks.label_extent is not None,
         config=ctx.config,
+        chip_ids=ctx.chip_ids,
     )
     n = ctx.stac_result.total_items
     k = len(ctx.stac_result.subcatalog_paths)
@@ -1175,7 +1246,16 @@ def stage_select_images(ctx: PipelineContext) -> None:
         buffer_expansion_size=select_cfg.buffer_expansion_size,
         workers=select_cfg.effective_workers,
         search_backend=select_cfg.search_backend,
+        chip_items=_restricted_chip_items(ctx),
     )
+
+
+def _restricted_chip_items(ctx: PipelineContext) -> list | None:
+    """The ``--chip-ids`` chips' (item, path) pairs, or None to select for every chip."""
+    wanted = _chip_item_ids(ctx)
+    if wanted is None:
+        return None
+    return [pair for pair in find_chip_items(ctx.output_dir) if pair[0].id in wanted]
 
 
 def stage_download_images(ctx: PipelineContext) -> None:
@@ -1193,6 +1273,7 @@ def stage_download_images(ctx: PipelineContext) -> None:
             catalog_dir=ctx.output_dir,
             resume=download_cfg.resume,
             workers=download_cfg.workers,
+            chip_item_ids=_chip_item_ids(ctx),
         )
         # Preview covers scenes only; mosaics have no remote true-colour image, so
         # alongside scenes they are clipped as usual.
@@ -1213,6 +1294,7 @@ def stage_download_images(ctx: PipelineContext) -> None:
         # which is what a changed `bands` or `resolution` needs.
         resume=download_cfg.resume,
         slots=slots,
+        chip_item_ids=_chip_item_ids(ctx),
     )
 
 

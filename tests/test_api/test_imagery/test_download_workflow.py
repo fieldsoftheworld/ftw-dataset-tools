@@ -152,6 +152,30 @@ class TestDownloadImageryForCatalog:
             call_kwargs = mock_download.call_args_list[0][1]
             assert call_kwargs["bands"] == ["red", "green", "blue", "nir"]
 
+    def test_chip_item_ids_download_only_those_chips(
+        self, mock_catalog_with_s2_children: Path
+    ) -> None:
+        """--chip-ids: the other chips' scenes are neither fetched nor counted."""
+        with (
+            patch(
+                "ftw_dataset_tools.api.imagery.download_workflow.download_and_clip_scene"
+            ) as mock_download,
+            patch("ftw_dataset_tools.api.imagery.download_workflow.process_downloaded_scene"),
+            patch("ftw_dataset_tools.api.imagery.download_workflow.has_rgb_bands") as mock_has_rgb,
+        ):
+            mock_download.return_value = MagicMock(success=True)
+            mock_has_rgb.return_value = True
+
+            result = download_imagery_for_catalog(
+                catalog_dir=mock_catalog_with_s2_children,
+                chip_item_ids={"chip_002"},
+                generate_thumbnails=False,
+            )
+
+        fetched = {call.kwargs["output_path"].name for call in mock_download.call_args_list}
+        assert fetched == {"chip_002_planting_image_s2.tif", "chip_002_harvest_image_s2.tif"}
+        assert result.skipped == 0
+
     def test_skips_items_without_bbox(self, tmp_path: Path) -> None:
         """Test that items without bbox are skipped."""
         import json

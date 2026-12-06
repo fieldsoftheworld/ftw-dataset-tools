@@ -158,6 +158,18 @@ class TestPreviewImageryForCatalog:
         assert item.assets["thumbnail"].href == "./chip_a_overlay.webp"
         assert item.assets["thumbnail"].media_type == "image/webp"
 
+    def test_chip_item_ids_render_only_those_chips(self, tmp_path: Path) -> None:
+        out = _collection(tmp_path)
+        scene = _scene(tmp_path / "scene.tif")
+        _chip(out, "chip_a", scene=scene)
+        _chip(out, "chip_b", scene=scene)
+
+        result = preview_imagery_for_catalog(out, workers=1, chip_item_ids={"chip_b"})
+
+        assert (result.successful, result.skipped, result.failed) == (1, 0, 0)
+        assert not (out / "chips" / "33TXM" / "chip_a" / "chip_a_overlay.webp").exists()
+        assert (out / "chips" / "33TXM" / "chip_b" / "chip_b_overlay.webp").exists()
+
     def test_leaves_no_intermediate_base_file(self, tmp_path: Path) -> None:
         out = _collection(tmp_path)
         scene = _scene(tmp_path / "scene.tif")

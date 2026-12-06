@@ -3034,3 +3034,137 @@ class TestUniqueFieldIds:
         assert seen == {"outlines": filtered, "embeddings": full}
         for ids in seen.values():
             assert len(ids) == len(set(ids))
+
+
+class TestChipIds:
+    """``ftwd run --chip-ids``: the per-chip stages build only the listed chips."""
+
+    CHIPS = ("ftw-33TXM0102", "ftw-33TXN0102")
+
+    def _ctx(
+        self, sample_geoparquet_4326: Path, tmp_path: Path, chip_ids: frozenset[str] | None
+    ) -> pipeline.PipelineContext:
+        from shapely.geometry import LineString
+
+        config = _config(
+            sample_geoparquet_4326,
+            tmp_path / "out",
+            year=2024,
+            stages={
+                "masks": {"mask_types": ["semantic_2_class"], "workers": 1},
+                "stac": {"crop_calendar": False},
+            },
+        )
+        ctx = pipeline.build_context(config, chip_ids=chip_ids)
+        ctx.output_dir.mkdir(parents=True)
+        ctx.chips_base_dir.mkdir()
+        cells = [box(18.0, 40.0, 18.01, 40.01), box(18.01, 40.0, 18.02, 40.01)]
+        gpd.GeoDataFrame(
+            {"id": list(self.CHIPS), "field_coverage_pct": [20.0, 20.0]},
+            geometry=cells,
+            crs="EPSG:4326",
+        ).to_parquet(ctx.chips_path)
+        fields = [box(18.002, 40.002, 18.004, 40.004), box(18.012, 40.002, 18.014, 40.004)]
+        gpd.GeoDataFrame({"id": [1, 2]}, geometry=fields, crs="EPSG:4326").to_parquet(
+            ctx.field_polygons_path
+        )
+        gpd.GeoDataFrame(
+            {"id": [1, 2]},
+            geometry=[LineString(f.exterior.coords) for f in fields],
+            crs="EPSG:4326",
+        ).to_parquet(ctx.boundary_lines_path)
+        return ctx
+
+    def test_masks_and_stac_build_only_the_listed_chips(
+        self, sample_geoparquet_4326: Path, tmp_path: Path
+    ) -> None:
+        ctx = self._ctx(sample_geoparquet_4326, tmp_path, frozenset({"ftw-33TXN0102"}))
+
+        pipeline.stage_masks(ctx)
+        pipeline.stage_stac(ctx)
+
+        chip_dirs = sorted(
+            p.relative_to(ctx.chips_base_dir) for p in ctx.chips_base_dir.glob("*/*") if p.is_dir()
+        )
+        assert chip_dirs == [Path("33TXN/ftw-33TXN0102_2024")]
+        assert ctx.masks_results["semantic_2class"].total_created == 1
+        assert ctx.stac_result.total_items == 1
+        assert set(ctx.stac_result.subcatalog_paths) == {"33TXN"}
+        with duckdb.connect() as con:
+            ids = con.execute(
+                f"SELECT id FROM read_parquet('{ctx.output_dir / 'items.parquet'}')"
+            ).fetchall()
+        assert ids == [("ftw-33TXN0102_2024",)]
+
+    def test_without_chip_ids_every_chip_is_built(
+        self, sample_geoparquet_4326: Path, tmp_path: Path
+    ) -> None:
+        ctx = self._ctx(sample_geoparquet_4326, tmp_path, None)
+        pipeline.stage_masks(ctx)
+        assert ctx.masks_results["semantic_2class"].total_created == 2
+
+    def test_an_id_not_in_the_chips_file_is_refused(
+        self, sample_geoparquet_4326: Path, tmp_path: Path
+    ) -> None:
+        ctx = self._ctx(sample_geoparquet_4326, tmp_path, frozenset({"ftw-33TXN0102", "nope"}))
+        with pytest.raises(StageInputError, match=r"1 chip\(s\) that .* does not hold.*nope"):
+            pipeline.stage_masks(ctx)
+        assert not any(ctx.chips_base_dir.iterdir())
+        with pytest.raises(StageInputError, match="nope"):
+            pipeline.stage_stac(ctx)
+
+    def test_the_docs_stage_is_refused(self, sample_geoparquet_4326: Path, tmp_path: Path) -> None:
+        ctx = self._ctx(sample_geoparquet_4326, tmp_path, frozenset({"ftw-33TXN0102"}))
+        with pytest.raises(StageInputError, match="can't run the docs stage"):
+            pipeline.run_pipeline(ctx, ["masks", "docs"])
+
+    def test_select_images_gets_only_the_listed_chips(
+        self, sample_geoparquet_4326: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ctx = self._ctx(sample_geoparquet_4326, tmp_path, None)
+        pipeline.stage_masks(ctx)
+        pipeline.stage_stac(ctx)
+        ctx.chip_ids = frozenset({"ftw-33TXM0102"})
+        seen: dict = {}
+
+        def fake_select(*_args: object, **kwargs: object) -> object:
+            seen.update(kwargs)
+            return SimpleNamespace()
+
+        monkeypatch.setattr(pipeline, "select_imagery_modes_for_catalog", fake_select)
+        pipeline.stage_select_images(ctx)
+
+        assert [item.id for item, _path in seen["chip_items"]] == ["ftw-33TXM0102_2024"]
+
+    def test_download_images_gets_the_listed_item_ids(
+        self, sample_geoparquet_4326: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ctx = self._ctx(sample_geoparquet_4326, tmp_path, frozenset({"ftw-33TXM0102"}))
+        (ctx.output_dir / "collection.json").write_text("{}")
+        seen: dict = {}
+
+        def fake_download(**kwargs: object) -> object:
+            seen.update(kwargs)
+            return SimpleNamespace()
+
+        monkeypatch.setattr(pipeline, "download_imagery_for_catalog", fake_download)
+        pipeline.stage_download_images(ctx)
+
+        assert seen["chip_item_ids"] == frozenset({"ftw-33TXM0102_2024"})
+
+
+class TestReadChipIds:
+    def test_skips_blank_and_comment_lines(self, tmp_path: Path) -> None:
+        path = tmp_path / "ids.txt"
+        path.write_text("# added chips\nftw-33TXM0102\n\n  ftw-33TXN0102  \nftw-33TXM0102\n")
+        assert pipeline.read_chip_ids(path) == {"ftw-33TXM0102", "ftw-33TXN0102"}
+
+    def test_an_empty_list_is_refused(self, tmp_path: Path) -> None:
+        path = tmp_path / "ids.txt"
+        path.write_text("# none\n")
+        with pytest.raises(StageInputError, match="lists no chip ids"):
+            pipeline.read_chip_ids(path)
+
+    def test_a_missing_file_is_refused(self, tmp_path: Path) -> None:
+        with pytest.raises(StageInputError, match="Can't read the chip ids"):
+            pipeline.read_chip_ids(tmp_path / "nope.txt")

@@ -137,6 +137,51 @@ class TestRunCommand:
         assert (out / "ftwd-config.resolved.yaml").exists()
 
 
+class TestRunChipIds:
+    def test_dry_run_reports_the_chip_count(
+        self, sample_geoparquet_4326: Path, tmp_path: Path
+    ) -> None:
+        config_path = _write_config(tmp_path / "c.yaml", sample_geoparquet_4326)
+        ids = tmp_path / "ids.txt"
+        ids.write_text("# added\nftw-33UXP0410\n\nftw-33UXP0412\n")
+        result = CliRunner().invoke(
+            run, [str(config_path), "--dry-run", "--from", "masks", "--chip-ids", str(ids)]
+        )
+        assert result.exit_code == 0, result.output
+        assert "Chips: 2 (--chip-ids)" in result.output
+
+    def test_an_empty_list_is_a_usage_error(
+        self, sample_geoparquet_4326: Path, tmp_path: Path
+    ) -> None:
+        config_path = _write_config(tmp_path / "c.yaml", sample_geoparquet_4326)
+        ids = tmp_path / "ids.txt"
+        ids.write_text("# nothing\n\n")
+        result = CliRunner().invoke(run, [str(config_path), "--chip-ids", str(ids)])
+        assert result.exit_code == 2
+        assert "lists no chip ids" in result.output
+
+    def test_the_ids_reach_the_pipeline(
+        self, sample_geoparquet_4326: Path, tmp_path: Path, monkeypatch
+    ) -> None:
+        from ftw_dataset_tools.api import pipeline
+
+        config_path = _write_config(tmp_path / "c.yaml", sample_geoparquet_4326)
+        ids = tmp_path / "ids.txt"
+        ids.write_text("ftw-33UXP0410\n")
+        seen: dict = {}
+
+        def fake_build_context(_config, **kwargs):
+            seen.update(kwargs)
+            raise pipeline.StageInputError("stop here")
+
+        monkeypatch.setattr(pipeline, "build_context", fake_build_context)
+        result = CliRunner().invoke(
+            run, [str(config_path), "--from", "masks", "--chip-ids", str(ids)]
+        )
+        assert result.exit_code == 1
+        assert seen["chip_ids"] == frozenset({"ftw-33UXP0410"})
+
+
 class TestRunDryRunRemote:
     def test_dry_run_url_config_reports_source_without_fetching(
         self, tmp_path: Path, monkeypatch

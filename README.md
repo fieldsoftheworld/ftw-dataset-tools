@@ -197,6 +197,21 @@ chips settings are not — change `min_coverage`, `drop_border_chips`, `border_g
 `grid_file` or the class filter and you must re-run the `chips` stage for the change to
 reach the output.
 
+**Building some chips.** `--chip-ids FILE` (one grid id per line, as in the chips file's
+`id` column) makes the per-chip stages, `masks`, `stac`, `select_images` and
+`download_images`, build only those chips; the other stages are unchanged. It is for adding
+chips to a published collection without rebuilding the rest:
+
+```bash
+ftwd run config.yaml --only chips                     # the new chips file, in full
+ftwd run config.yaml --from masks --through download_images --chip-ids new.txt
+```
+
+`collection.json`, its sub-catalogs and `items.parquet` then describe the listed chips
+alone, so merge them into the published collection before publishing, and run `docs` on the
+merged collection: `--chip-ids` refuses the docs stage, and an id the chips file does not
+hold at `min_coverage`.
+
 **Border chips.** `drop_border_chips` removes chips on the edge of a labelled cluster,
 where part of the chip falls outside the labelled area and its unlabelled side would be
 rasterised as background. Label collections are often sampled as separate blocks, so this
