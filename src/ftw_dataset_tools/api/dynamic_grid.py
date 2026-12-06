@@ -76,12 +76,15 @@ _MISSING_GZDS = frozenset({"32X", "34X", "36X"})
 
 
 # Columns of the generated grid, as in the published one (geometry as lon/lat WKB).
+# 64-bit offsets: the cells over a continent-wide bbox (GloCAB's fields span 166 degrees of
+# longitude) hold more than 2 GiB of WKB, which 32-bit offsets cannot address once the
+# sort concatenates the GZDs' tables.
 GRID_SCHEMA = pa.schema(
     [
-        ("gzd", pa.string()),
-        ("mgrs_10km", pa.string()),
-        ("id", pa.string()),
-        ("geometry", pa.binary()),
+        ("gzd", pa.large_string()),
+        ("mgrs_10km", pa.large_string()),
+        ("id", pa.large_string()),
+        ("geometry", pa.large_binary()),
         (
             "bbox",
             pa.struct([(k, pa.float64()) for k in ("xmin", "ymin", "xmax", "ymax")]),
@@ -339,10 +342,10 @@ def _cells_table(
     )
     return pa.table(
         [
-            pa.array(np.full(len(geoms), gzd), pa.string()),
-            pa.array(tenkm, pa.string()),
-            pa.array(np.char.add("ftw-", np.char.add(prefix, digits)), pa.string()),
-            pa.array(shapely.to_wkb(geoms), pa.binary()),
+            pa.array(np.full(len(geoms), gzd), pa.large_string()),
+            pa.array(tenkm, pa.large_string()),
+            pa.array(np.char.add("ftw-", np.char.add(prefix, digits)), pa.large_string()),
+            pa.array(shapely.to_wkb(geoms), pa.large_binary()),
             bbox,
         ],
         schema=GRID_SCHEMA,

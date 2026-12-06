@@ -6,6 +6,7 @@ from pathlib import Path
 
 import duckdb
 import numpy as np
+import pyarrow as pa
 import pytest
 import shapely
 from pyproj import Transformer
@@ -147,6 +148,17 @@ class TestGenerate:
         assert row["mgrs_10km"] == row["id"][4:9] + row["id"][9] + row["id"][11]
         geom = shapely.from_wkb(row["geometry"])
         assert tuple(row["bbox"].values()) == pytest.approx(geom.bounds)
+
+    def test_columns_have_64_bit_offsets(self) -> None:
+        """Sorting a continent's cells concatenates over 2 GiB of WKB (glocab_2019).
+
+        With 32-bit offsets that raised ArrowInvalid ("offset overflow while concatenating
+        arrays") in generate_ftw_grid's sort.
+        """
+        table = generate_ftw_grid((16.30, 48.15, 16.31, 48.16))
+        for name in ("gzd", "mgrs_10km", "id"):
+            assert table.schema.field(name).type == pa.large_string(), name
+        assert table.schema.field("geometry").type == pa.large_binary()
 
     def test_empty_where_there_is_no_grid(self) -> None:
         # South of 80S is UPS, outside MGRS bands C-X.
