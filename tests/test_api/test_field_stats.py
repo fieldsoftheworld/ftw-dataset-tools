@@ -75,6 +75,57 @@ class TestBuildCoverageBatchQuery:
         assert '"coverage"' in query
 
 
+class _CheckpointingConnection:
+    """A connection that checkpoints after every INSERT, as DuckDB may do on its own.
+
+    A checkpoint after large deletes compacts the table and renumbers its rowids.
+    """
+
+    def __init__(self, conn: duckdb.DuckDBPyConnection) -> None:
+        self._conn = conn
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._conn, name)
+
+    def execute(self, query: str, *args: object) -> duckdb.DuckDBPyConnection:
+        result = self._conn.execute(query, *args)
+        if query.lstrip().upper().startswith("INSERT"):
+            self._conn.execute("CHECKPOINT")
+        return result
+
+
+class TestComputeCoverageInBatches:
+    def test_coverage_stays_with_its_cell_when_rows_are_renumbered(self) -> None:
+        """Issue 147 follow-up: batches must not walk rowids read before a checkpoint."""
+        from ftw_dataset_tools.api.field_stats import _compute_coverage_in_batches
+
+        conn = duckdb.connect()
+        conn.execute("INSTALL spatial; LOAD spatial;")
+        conn.execute(
+            "CREATE TABLE grid_table AS SELECT 'c' || i AS id, "
+            "ST_MakeEnvelope(i, 0, i + 1, 1) AS geometry FROM range(200000) r(i)"
+        )
+        conn.execute(
+            "DELETE FROM grid_table WHERE geometry IS NOT NULL AND ST_XMin(geometry) < 100000"
+        )
+        conn.execute(
+            "CREATE TABLE fields_table AS SELECT ST_MakeEnvelope(150000, 0, 150001, 1) AS geometry"
+        )
+        _compute_coverage_in_batches(
+            _CheckpointingConnection(conn),
+            grid_geom_col="geometry",
+            fields_geom_col="geometry",
+            grid_bbox_col=None,
+            fields_bbox_col=None,
+            coverage_col="cov",
+            batch_size=20000,
+        )
+        covered = conn.execute("SELECT id, cov FROM result WHERE cov > 0").fetchall()
+        assert covered == [("c150000", 100.0)]
+        assert conn.execute("SELECT COUNT(*) FROM result").fetchone()[0] == 100000
+        conn.close()
+
+
 class TestFieldStatsResult:
     """Tests for FieldStatsResult dataclass."""
 

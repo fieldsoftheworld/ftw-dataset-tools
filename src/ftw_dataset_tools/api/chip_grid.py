@@ -305,9 +305,11 @@ def join_band_pieces(
         for name, ctype in columns.items()
         if _BBOX_STRUCT.fullmatch(ctype)
     ]
-    # Rows are matched by id, not rowid: DuckDB 1.5 rewrites a row whose geometry is
-    # updated, and the rowids of other rows can change with it, so a rowid read before
-    # the UPDATE may point at another chip after it.
+    # Rows are matched by id, not rowid. Rowids are not stable across statements: a
+    # checkpoint after earlier deletes compacts the table and renumbers them (DuckDB
+    # checkpoints on writes to any table), and DuckDB 1.5 also gives a row whose
+    # geometry is updated a new rowid. A rowid read before the UPDATE may therefore
+    # point at another chip after it.
     conn.execute(f"""
         UPDATE "{table}" SET {", ".join(sets)}
         FROM _band_pairs _bp WHERE "{table}".id = _bp.south
@@ -391,9 +393,10 @@ def drop_stray_parts(
             dropped.append(cell_id)
         elif not shapely.equals(clean, geom):  # a part was cut off
             fixed.append((rowid, shapely.to_wkb(clean)))
-    # The rowids read above are used before anything else changes the table: DuckDB 1.5
-    # rewrites a row whose geometry is updated, and other rows' rowids can change with
-    # it. The cells to drop are matched by id, which the update leaves alone.
+    # The rowids read above are used in the very next write, before anything can
+    # renumber them: any later write can trigger a checkpoint that compacts the table
+    # after deletes, and DuckDB 1.5 gives a row whose geometry is updated a new rowid.
+    # The cells to drop are matched by id, which neither changes.
     if fixed:
         _replace_geometries(conn, table, geom_col, columns, fixed)
     if dropped:
