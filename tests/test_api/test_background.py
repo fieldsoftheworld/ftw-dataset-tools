@@ -291,3 +291,17 @@ class TestFindBackgroundCandidates:
             find_background_candidates(
                 fields, ["AAA"], tmp_path / "out.parquet", class_filter=cf, **world
             )
+
+
+def test_polygons_with_a_null_class_are_background(tmp_path: Path, world: dict) -> None:
+    # Only polygon in cell 4 has no class: NULL classes are background, as in the masks.
+    fields = write_fields(tmp_path / "fields.parquet", [*FIELDS, (None, utm_box(4.5, 0.5, 5, 1))])
+    cf = write_filter(tmp_path / "filter.yaml")
+
+    result = find_background_candidates(
+        fields, ["AAA"], tmp_path / "out.parquet", class_filter=cf, **world
+    )
+
+    rows = read(result.output_path)
+    assert rows[cell_id(4, 0)]["source_polygons"] == 1
+    assert result.with_field == 7

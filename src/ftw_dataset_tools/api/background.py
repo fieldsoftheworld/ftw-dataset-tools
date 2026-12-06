@@ -389,7 +389,7 @@ def _load_fields(
     xmin, ymin, xmax, ymax = shapely.total_bounds(local)
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE _fields AS
-        SELECT "{geom_col}" AS geom, ({kept_sql}) AS kept
+        SELECT "{geom_col}" AS geom, COALESCE(({kept_sql}), FALSE) AS kept
         FROM read_parquet('{sql_path(fields_path)}')
         WHERE ST_XMax("{geom_col}") >= {xmin} AND ST_XMin("{geom_col}") <= {xmax}
           AND ST_YMax("{geom_col}") >= {ymin} AND ST_YMin("{geom_col}") <= {ymax}""")
