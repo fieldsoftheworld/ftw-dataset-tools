@@ -705,6 +705,31 @@ a split value other than train, val or test; a `--local` predefined dataset whos
 has no `split`; a predefined dataset no chip of which has a split; and a presence-only chip
 in a frozen val or test admin2 unit.
 
+### chips-land-cover
+
+Write the Impact Observatory land cover of every (id, year) in a chips table, such as the
+root chips table above, for the catalog to join on:
+
+```bash
+ftwd chips-land-cover staging/chips/chips.parquet work/chips_land_cover.parquet --workers 32
+```
+
+Each distinct (id, year) is one row, sorted by both, with the same IO maps as
+`add-land-cover`: `landcover_year` is the map read (the chip's year, or the nearest year
+IO has, with `landcover_year_exact: false`; IO covers 2017-2023, so 2024 and 2025 read
+2023), `landcover_<class>_pct` is each IO class's share of the chip's valid pixels
+(`water`, `trees`, `flooded_vegetation`, `crops`, `built_area`, `bare_ground`, `snow_ice`,
+`clouds`, `rangeland`; they sum to 100), `landcover_nodata_pct` is the share of the chip's
+pixels without a class, and `landcover_dominant` is the IO name of the largest class. A
+chip whose tile has no IO map gets nulls. The year is the `--year-col` column, or else
+the trailing `_YYYY` of `--dataset-col`. Years that resolve to the same map share one
+read, and a chip across a grid-zone or latitude-band edge reads every tile it touches.
+
+The run is resumable: finished rows wait in `<output>.parts/` until the end, and a rerun
+skips them (`--no-resume` starts over). A chip that still fails to read after a few
+attempts is listed in `<output stem>_failures.parquet` and the command exits with an
+error; rerun it to retry those chips.
+
 ### chips-tiles
 
 Tile the root chips table into PMTiles, every chip location at every zoom (needs

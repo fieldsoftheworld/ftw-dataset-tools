@@ -1,0 +1,550 @@
+"""Tests for land cover keyed by (id, year) over a chips table."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import duckdb
+import geopandas as gpd
+import numpy as np
+import pytest
+import rasterio
+from pyproj import Transformer
+from rasterio.errors import RasterioIOError
+from rasterio.transform import from_origin
+from shapely.geometry import Polygon, box
+
+from ftw_dataset_tools.api import land_cover, land_cover_table
+from ftw_dataset_tools.api.land_cover_table import (
+    CLASS_COLUMNS,
+    OUTPUT_COLUMNS,
+    LandCoverTableError,
+    class_shares,
+    failures_path_for,
+    parts_dir_for,
+)
+from ftw_dataset_tools.api.land_cover_table import (
+    land_cover_table as run_table,
+)
+from tests.test_api.test_land_cover import (
+    CROPS,
+    TILE_PX,
+    TREES,
+    UTM,
+    WATER,
+    LocalSource,
+    chip_polygon,
+    write_tile,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+A, B = "ftw-33UXP0001", "ftw-33UXP0002"
+
+
+@pytest.fixture(autouse=True)
+def no_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(land_cover_table, "READ_BACKOFF_S", 0.0)
+
+
+@pytest.fixture
+def reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record the chip geometry reads, as the bounds of each footprint."""
+    calls: list[str] = []
+    real = land_cover.chip_class_counts
+
+    def counting(src: rasterio.io.DatasetReader, geometry: dict) -> np.ndarray:
+        calls.append(src.name)
+        return real(src, geometry)
+
+    monkeypatch.setattr(land_cover, "chip_class_counts", counting)
+    return calls
+
+
+def write_table(path: Path, rows: list[tuple[str, str, int | None]], **extra: list) -> Path:
+    """A root-chips-like table: (id, dataset, year) per row, footprints from CHIPS."""
+    footprints = {A: chip_polygon(0, 0, 70, 100), B: chip_polygon(80, 0, 20, 100)}
+    data: dict[str, list] = {
+        "id": [r[0] for r in rows],
+        "dataset": [r[1] for r in rows],
+        "year": [r[2] for r in rows],
+        **extra,
+    }
+    geoms = [footprints.get(r[0], chip_polygon(0, 0, 10, 10)) for r in rows]
+    gpd.GeoDataFrame(data, geometry=geoms, crs="EPSG:4326").to_parquet(path)
+    return path
+
+
+def read_output(path: Path) -> dict[tuple[str, int], dict]:
+    con = duckdb.connect()
+    try:
+        rel = con.execute(f"SELECT * FROM read_parquet('{path}') ORDER BY id, year")
+        names = [d[0] for d in rel.description]
+        return {(r[0], r[1]): dict(zip(names, r, strict=True)) for r in rel.fetchall()}
+    finally:
+        con.close()
+
+
+@pytest.fixture
+def tile(tmp_path: Path) -> Path:
+    return write_tile(tmp_path / "tile.tif")
+
+
+class TestClassShares:
+    def test_shares_of_valid_pixels_and_nodata(self) -> None:
+        row = class_shares(np.bincount([0, 2, 2, 2, 5]))
+
+        assert row["landcover_trees_pct"] == 75.0
+        assert row["landcover_crops_pct"] == 25.0
+        assert row["landcover_water_pct"] == 0.0
+        assert row["landcover_nodata_pct"] == 20.0
+        assert row["landcover_dominant"] == "Trees"
+
+    def test_tie_goes_to_the_lower_code(self) -> None:
+        assert class_shares(np.bincount([5, 2]))["landcover_dominant"] == "Trees"
+
+    def test_unknown_values_count_as_nodata(self) -> None:
+        row = class_shares(np.bincount([3, 1]))
+
+        assert row["landcover_water_pct"] == 100.0
+        assert row["landcover_nodata_pct"] == 50.0
+
+    @pytest.mark.parametrize("counts", [np.bincount([0, 0]), np.zeros(0, dtype=np.int64)])
+    def test_no_valid_pixel(self, counts: np.ndarray) -> None:
+        row = class_shares(counts)
+
+        assert row["landcover_nodata_pct"] == 100.0
+        assert row["landcover_dominant"] is None
+        assert all(row[c] is None for c in CLASS_COLUMNS)
+
+    def test_rounded_shares_sum_to_100(self) -> None:
+        row = class_shares(np.bincount([1, 2, 2, 4, 4, 4, 5, 7, 8, 9, 10, 11, 11]))
+
+        assert sum(row[c] for c in CLASS_COLUMNS) == pytest.approx(100.0, abs=0.05)
+
+
+class TestColumns:
+    def test_one_column_per_io_class(self) -> None:
+        assert CLASS_COLUMNS == (
+            "landcover_water_pct",
+            "landcover_trees_pct",
+            "landcover_flooded_vegetation_pct",
+            "landcover_crops_pct",
+            "landcover_built_area_pct",
+            "landcover_bare_ground_pct",
+            "landcover_snow_ice_pct",
+            "landcover_clouds_pct",
+            "landcover_rangeland_pct",
+        )
+        assert OUTPUT_COLUMNS[:5] == (
+            "id",
+            "year",
+            "landcover_year",
+            "landcover_year_exact",
+            "landcover_dominant",
+        )
+        assert OUTPUT_COLUMNS[-1] == "landcover_nodata_pct"
+
+
+class TestLandCoverTable:
+    def test_one_row_per_id_and_year(self, tmp_path: Path, tile: Path, reads: list) -> None:
+        chips = write_table(
+            tmp_path / "chips.parquet",
+            [(A, "x_2021", 2021), (A, "y_2021", 2021), (B, "x_2021", 2021), (A, "x_2022", 2022)],
+        )
+        tile_2022 = write_tile(tmp_path / "2022.tif")
+        source = LocalSource({"33U": {2021: str(tile), 2022: str(tile_2022)}})
+
+        result = run_table(chips, tmp_path / "lc.parquet", source=source)
+
+        rows = read_output(tmp_path / "lc.parquet")
+        assert list(rows) == [(A, 2021), (A, 2022), (B, 2021)]
+        assert len(reads) == 3
+        a = rows[(A, 2021)]
+        assert (a["landcover_year"], a["landcover_year_exact"]) == (2021, True)
+        assert a["landcover_dominant"] == "Trees"
+        assert a["landcover_trees_pct"] == pytest.approx(71.43, abs=0.01)
+        assert a["landcover_crops_pct"] == pytest.approx(28.57, abs=0.01)
+        assert a["landcover_nodata_pct"] == 0.0
+        assert rows[(B, 2021)]["landcover_crops_pct"] == 100.0
+        assert (result.keys_total, result.keys_with_land_cover, result.failures) == (3, 3, 0)
+        assert result.failures_path is None
+        assert not parts_dir_for(tmp_path / "lc.parquet").exists()
+
+    def test_class_columns_sum_to_100(self, tmp_path: Path, tile: Path) -> None:
+        chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021), (B, "x_2021", 2021)])
+
+        run_table(chips, tmp_path / "lc.parquet", source=LocalSource({"33U": {2021: str(tile)}}))
+
+        for row in read_output(tmp_path / "lc.parquet").values():
+            assert sum(row[c] for c in CLASS_COLUMNS) == pytest.approx(100.0, abs=0.05)
+
+    def test_years_on_the_same_map_share_one_read(
+        self, tmp_path: Path, tile: Path, reads: list
+    ) -> None:
+        chips = write_table(
+            tmp_path / "chips.parquet",
+            [(A, "x_2023", 2023), (A, "x_2024", 2024), (A, "x_2025", 2025)],
+        )
+
+        result = run_table(
+            chips, tmp_path / "lc.parquet", source=LocalSource({"33U": {2023: str(tile)}})
+        )
+
+        rows = read_output(tmp_path / "lc.parquet")
+        assert len(reads) == 1
+        assert [(r["landcover_year"], r["landcover_year_exact"]) for r in rows.values()] == [
+            (2023, True),
+            (2023, False),
+            (2023, False),
+        ]
+        assert rows[(A, 2025)]["landcover_trees_pct"] == rows[(A, 2023)]["landcover_trees_pct"]
+        assert result.keys_nearest_year == 2
+
+    def test_nearest_year_picks_the_closest_map(self, tmp_path: Path) -> None:
+        early = write_tile(tmp_path / "2017.tif", np.full((TILE_PX, TILE_PX), WATER, "uint8"))
+        late = write_tile(tmp_path / "2020.tif")
+        chips = write_table(tmp_path / "chips.parquet", [(A, "x_2016", 2016), (A, "x_2022", 2022)])
+
+        run_table(
+            chips,
+            tmp_path / "lc.parquet",
+            source=LocalSource({"33U": {2017: str(early), 2020: str(late)}}),
+        )
+
+        rows = read_output(tmp_path / "lc.parquet")
+        assert (rows[(A, 2016)]["landcover_year"], rows[(A, 2016)]["landcover_dominant"]) == (
+            2017,
+            "Water",
+        )
+        assert (rows[(A, 2022)]["landcover_year"], rows[(A, 2022)]["landcover_dominant"]) == (
+            2020,
+            "Trees",
+        )
+        assert not any(r["landcover_year_exact"] for r in rows.values())
+
+    def test_nodata_share(self, tmp_path: Path) -> None:
+        data = np.zeros((TILE_PX, TILE_PX), dtype="uint8")
+        data[:, :35] = TREES
+        tile = write_tile(tmp_path / "tile.tif", data)
+        chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021), (B, "x_2021", 2021)])
+
+        run_table(chips, tmp_path / "lc.parquet", source=LocalSource({"33U": {2021: str(tile)}}))
+
+        rows = read_output(tmp_path / "lc.parquet")
+        a, b = rows[(A, 2021)], rows[(B, 2021)]
+        assert (a["landcover_trees_pct"], a["landcover_nodata_pct"]) == (100.0, 50.0)
+        assert b["landcover_nodata_pct"] == 100.0
+        assert b["landcover_dominant"] is None
+        assert b["landcover_year"] == 2021
+
+    def test_no_map_for_the_tile_leaves_nulls(self, tmp_path: Path, tile: Path) -> None:
+        chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021)])
+
+        result = run_table(
+            chips, tmp_path / "lc.parquet", source=LocalSource({"34U": {2021: str(tile)}})
+        )
+
+        (row,) = read_output(tmp_path / "lc.parquet").values()
+        assert row["id"] == A
+        assert all(row[c] is None for c in OUTPUT_COLUMNS[2:])
+        assert (result.keys_without_map, result.failures) == (1, 0)
+
+    def test_year_from_the_dataset_name(self, tmp_path: Path, tile: Path) -> None:
+        path = tmp_path / "chips.parquet"
+        gpd.GeoDataFrame(
+            {"id": [A, A], "dataset": ["at_2021", "es_po_2022"]},
+            geometry=[chip_polygon(0, 0, 70, 100)] * 2,
+            crs="EPSG:4326",
+        ).to_parquet(path)
+
+        run_table(
+            path,
+            tmp_path / "lc.parquet",
+            source=LocalSource({"33U": {2021: str(tile), 2022: str(tile)}}),
+        )
+
+        assert list(read_output(tmp_path / "lc.parquet")) == [(A, 2021), (A, 2022)]
+
+    def test_rows_without_a_year_are_left_out(
+        self, tmp_path: Path, tile: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021), (B, "x", None)])
+
+        run_table(chips, tmp_path / "lc.parquet", source=LocalSource({"33U": {2021: str(tile)}}))
+
+        assert list(read_output(tmp_path / "lc.parquet")) == [(A, 2021)]
+        assert any("1 rows have no year" in m for m in caplog.messages)
+
+    def test_tile_comes_from_the_chip_id(self, tmp_path: Path, tile: Path) -> None:
+        """The id's grid zone wins over the centroid, which here lies in 33U."""
+        chips = write_table(tmp_path / "chips.parquet", [("ftw-34UXP0001", "x_2021", 2021)])
+
+        run_table(chips, tmp_path / "lc.parquet", source=LocalSource({"34U": {2021: str(tile)}}))
+
+        (row,) = read_output(tmp_path / "lc.parquet").values()
+        assert row["landcover_year"] == 2021
+
+    def test_band_comes_from_the_centroid_not_the_id(self, tmp_path: Path, tile: Path) -> None:
+        """Some published ids carry a wrong band letter (here C at 48.3 N, which is U)."""
+        chips = write_table(tmp_path / "chips.parquet", [("ftw-33CXP0001", "x_2021", 2021)])
+
+        run_table(chips, tmp_path / "lc.parquet", source=LocalSource({"33U": {2021: str(tile)}}))
+
+        (row,) = read_output(tmp_path / "lc.parquet").values()
+        assert row["landcover_year"] == 2021
+
+    def test_other_ids_use_the_centroid(self, tmp_path: Path, tile: Path) -> None:
+        chips = write_table(tmp_path / "chips.parquet", [("glocab-17", "x_2021", 2021)])
+
+        run_table(chips, tmp_path / "lc.parquet", source=LocalSource({"33U": {2021: str(tile)}}))
+
+        assert read_output(tmp_path / "lc.parquet")[("glocab-17", 2021)]["landcover_year"] == 2021
+
+    def test_antimeridian_chip(self, tmp_path: Path) -> None:
+        """A chip across 180 degrees reads its zone 1 tile instead of failing or going blank."""
+        utm1 = "EPSG:32601"
+        x0, y0 = 165_600.0, 12_000.0
+        data = np.full((TILE_PX, TILE_PX), CROPS, dtype="uint8")
+        data[:, 50:] = WATER
+        tile = tmp_path / "01N.tif"
+        with rasterio.open(
+            tile, "w", driver="GTiff", height=TILE_PX, width=TILE_PX, count=1, dtype="uint8",
+            crs=utm1, transform=from_origin(x0, y0, 10.0, 10.0), nodata=0,
+        ) as dst:  # fmt: skip
+            dst.write(data, 1)
+        to_lonlat = Transformer.from_crs(utm1, "EPSG:4326", always_xy=True)
+        corners = [(x0, y0 - 1000), (x0 + 1000, y0 - 1000), (x0 + 1000, y0), (x0, y0)]
+        footprint = Polygon([to_lonlat.transform(x, y) for x, y in corners])
+        assert footprint.bounds[2] - footprint.bounds[0] > 180  # stored across the antimeridian
+        path = tmp_path / "chips.parquet"
+        gpd.GeoDataFrame(
+            {"id": ["pacific-1"], "year": [2021]}, geometry=[footprint], crs="EPSG:4326"
+        ).to_parquet(path)
+        source = LocalSource({"01N": {2021: str(tile)}})
+
+        run_table(path, tmp_path / "lc.parquet", source=source)
+
+        row = read_output(tmp_path / "lc.parquet")[("pacific-1", 2021)]
+        assert (row["landcover_crops_pct"], row["landcover_water_pct"]) == (50.0, 50.0)
+        west, _, east, _ = source.calls[0]
+        assert -180 <= west <= east <= 180
+
+    def test_chip_across_a_latitude_band_reads_both_tiles(self, tmp_path: Path) -> None:
+        """IO masks 33T north of 48 N and 33U south of it; a chip across 48 N needs both."""
+        to_utm = Transformer.from_crs("EPSG:4326", UTM, always_xy=True)
+        edge = round(to_utm.transform(15.0, 48.0)[1] / 10) * 10
+
+        def band_tile(name: str, top: float, value: int, valid_rows: slice) -> str:
+            data = np.zeros((TILE_PX, TILE_PX), dtype="uint8")
+            data[valid_rows] = value
+            path = tmp_path / f"{name}.tif"
+            with rasterio.open(
+                path, "w", driver="GTiff", height=TILE_PX, width=TILE_PX, count=1,
+                dtype="uint8", crs=UTM, transform=from_origin(500_000, top, 10, 10), nodata=0,
+            ) as dst:  # fmt: skip
+                dst.write(data, 1)
+            return str(path)
+
+        south = band_tile("33T", edge + 300, CROPS, slice(30, None))  # valid below the edge
+        north = band_tile("33U", edge + 700, TREES, slice(None, 70))  # valid above it
+        to_lonlat = Transformer.from_crs(UTM, "EPSG:4326", always_xy=True)
+        x0, x1, y0, y1 = 500_000, 501_000, edge - 500, edge + 500
+        footprint = Polygon(
+            [to_lonlat.transform(x, y) for x, y in [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]]
+        )
+        path = tmp_path / "chips.parquet"
+        gpd.GeoDataFrame(
+            {"id": [A], "year": [2021]}, geometry=[footprint], crs="EPSG:4326"
+        ).to_parquet(path)
+
+        run_table(
+            path,
+            tmp_path / "lc.parquet",
+            source=LocalSource({"33U": {2021: north}, "33T": {2021: south}}),
+        )
+
+        row = read_output(tmp_path / "lc.parquet")[(A, 2021)]
+        assert (row["landcover_trees_pct"], row["landcover_crops_pct"]) == (50.0, 50.0)
+        assert row["landcover_nodata_pct"] == 0.0
+
+
+class TestFailures:
+    def test_a_transient_error_is_retried(
+        self, tmp_path: Path, tile: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real = land_cover.chip_class_counts
+        calls = []
+
+        def flaky(src: rasterio.io.DatasetReader, geometry: dict) -> np.ndarray:
+            calls.append(src.closed)
+            if len(calls) == 1:
+                raise RasterioIOError("Read failed: HTTP 503")
+            return real(src, geometry)
+
+        monkeypatch.setattr(land_cover, "chip_class_counts", flaky)
+        chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021)])
+
+        result = run_table(
+            chips, tmp_path / "lc.parquet", source=LocalSource({"33U": {2021: str(tile)}})
+        )
+
+        assert len(calls) == 2
+        assert result.failures == 0
+        assert read_output(tmp_path / "lc.parquet")[(A, 2021)]["landcover_dominant"] == "Trees"
+
+    def test_a_persistent_error_is_recorded_and_retried_by_the_next_run(
+        self, tmp_path: Path, tile: Path
+    ) -> None:
+        gone = tmp_path / "gone.tif"
+        chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021), (A, "x_2022", 2022)])
+        source = LocalSource({"33U": {2021: str(tile), 2022: str(gone)}})
+        output = tmp_path / "lc.parquet"
+
+        result = run_table(chips, output, source=source)
+
+        assert result.failures == 1
+        assert list(read_output(output)) == [(A, 2021)]
+        failures = read_output(result.failures_path)
+        assert list(failures) == [(A, 2022)]
+        assert "gone.tif" in failures[(A, 2022)]["error"]
+        assert parts_dir_for(output).exists()
+
+        tile.replace(gone)  # the read works now; 2021 must not be read again
+        rerun = run_table(chips, output, source=source)
+
+        assert (rerun.keys_resumed, rerun.failures, rerun.failures_path) == (1, 0, None)
+        assert list(read_output(output)) == [(A, 2021), (A, 2022)]
+        assert not failures_path_for(output).exists()
+        assert not parts_dir_for(output).exists()
+
+    def test_a_non_io_error_raises_the_domain_error_and_keeps_finished_rows(
+        self, tmp_path: Path, tile: Path, monkeypatch: pytest.MonkeyPatch, reads: list
+    ) -> None:
+        counting = land_cover.chip_class_counts
+
+        def broken_for_b(src: rasterio.io.DatasetReader, geometry: dict) -> np.ndarray:
+            if len(reads) == 1:
+                raise ValueError("bad geometry")
+            return counting(src, geometry)
+
+        monkeypatch.setattr(land_cover, "chip_class_counts", broken_for_b)
+        chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021), (B, "x_2021", 2021)])
+        source = LocalSource({"33U": {2021: str(tile)}})
+        output = tmp_path / "lc.parquet"
+
+        with pytest.raises(LandCoverTableError, match=f"chip {B} .*bad geometry"):
+            run_table(chips, output, source=source, workers=1, rows_per_part=1, chips_per_read=1)
+
+        assert not output.exists()
+        monkeypatch.setattr(land_cover, "chip_class_counts", counting)
+        result = run_table(chips, output, source=source)
+        assert result.keys_resumed == 1
+        assert reads == [str(tile), str(tile)]  # A once in the first run, B in the rerun
+        assert list(read_output(output)) == [(A, 2021), (B, 2021)]
+
+    def test_no_resume_starts_over(self, tmp_path: Path, tile: Path, reads: list) -> None:
+        gone = tmp_path / "gone.tif"
+        chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021), (A, "x_2022", 2022)])
+        source = LocalSource({"33U": {2021: str(tile), 2022: str(gone)}})
+        run_table(chips, tmp_path / "lc.parquet", source=source)
+        reads.clear()
+
+        result = run_table(chips, tmp_path / "lc.parquet", source=source, resume=False)
+
+        assert result.keys_resumed == 0
+        assert reads == [str(tile)]  # 2021 again; 2022 fails to open
+
+    def test_index_errors_are_retried_then_reported(self, tmp_path: Path) -> None:
+        class Down:
+            calls = 0
+
+            def index(self, _bbox: tuple) -> dict:
+                Down.calls += 1
+                raise OSError("connection reset")
+
+        chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021)])
+
+        with pytest.raises(LandCoverTableError, match=r"IO tile index.*connection reset"):
+            run_table(chips, tmp_path / "lc.parquet", source=Down())
+
+        assert Down.calls == land_cover_table.READ_ATTEMPTS
+
+
+class TestInput:
+    def test_needs_a_year_or_dataset_column(self, tmp_path: Path) -> None:
+        path = tmp_path / "chips.parquet"
+        gpd.GeoDataFrame(
+            {"id": [A]}, geometry=[chip_polygon(0, 0, 10, 10)], crs="EPSG:4326"
+        ).to_parquet(path)
+
+        with pytest.raises(LandCoverTableError, match="neither a 'year' nor a 'dataset'"):
+            run_table(path, tmp_path / "lc.parquet", source=LocalSource({}))
+
+    def test_needs_the_id_column(self, tmp_path: Path) -> None:
+        chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021)])
+
+        with pytest.raises(LandCoverTableError, match="no 'chip_id' column"):
+            run_table(chips, tmp_path / "lc.parquet", source=LocalSource({}), id_col="chip_id")
+
+    def test_rejects_projected_chips(self, tmp_path: Path) -> None:
+        path = tmp_path / "chips.parquet"
+        gpd.GeoDataFrame(
+            {"id": [A], "year": [2021]}, geometry=[box(0, 0, 100, 100)], crs="EPSG:32633"
+        ).to_parquet(path)
+
+        with pytest.raises(LandCoverTableError, match="EPSG:4326"):
+            run_table(path, tmp_path / "lc.parquet", source=LocalSource({}))
+
+    def test_empty_table_writes_an_empty_file(self, tmp_path: Path) -> None:
+        path = tmp_path / "chips.parquet"
+        gpd.GeoDataFrame({"id": [], "year": []}, geometry=[], crs="EPSG:4326").to_parquet(path)
+        source = LocalSource({})
+
+        result = run_table(path, tmp_path / "lc.parquet", source=source)
+
+        assert result.keys_total == 0
+        assert source.calls == []
+        cols = [r[0] for r in duckdb.sql(f"DESCRIBE FROM '{tmp_path / 'lc.parquet'}'").fetchall()]
+        assert tuple(cols) == OUTPUT_COLUMNS
+
+    def test_progress_reaches_the_total(self, tmp_path: Path, tile: Path) -> None:
+        chips = write_table(
+            tmp_path / "chips.parquet",
+            [(A, "x_2021", 2021), (B, "x_2021", 2021), (A, "x_2030", 2030)],
+        )
+        seen: list[tuple[int, int]] = []
+
+        run_table(
+            chips,
+            tmp_path / "lc.parquet",
+            source=LocalSource({"33U": {2021: str(tile)}}),
+            chips_per_read=1,
+            on_progress=lambda done, total: seen.append((done, total)),
+        )
+
+        assert seen[-1] == (3, 3)
+        assert [d for d, _ in seen] == sorted(d for d, _ in seen)
+
+
+@pytest.mark.network
+class TestPlanetaryComputer:
+    def test_alpine_chip_years(self, tmp_path: Path) -> None:
+        """A 2 km chip in the Hohe Tauern, Austria: mountain classes, and 2025 uses IO 2023."""
+        path = tmp_path / "chips.parquet"
+        gpd.GeoDataFrame(
+            {"id": ["ftw-33TUN0001"] * 2, "dataset": ["at_2021", "at_2025"]},
+            geometry=[box(12.69, 47.07, 12.72, 47.09)] * 2,
+            crs="EPSG:4326",
+        ).to_parquet(path)
+
+        run_table(path, tmp_path / "lc.parquet")
+
+        rows = read_output(tmp_path / "lc.parquet")
+        exact = rows[("ftw-33TUN0001", 2021)]
+        nearest = rows[("ftw-33TUN0001", 2025)]
+        assert (exact["landcover_year"], exact["landcover_year_exact"]) == (2021, True)
+        assert (nearest["landcover_year"], nearest["landcover_year_exact"]) == (2023, False)
+        assert sum(exact[c] for c in CLASS_COLUMNS) == pytest.approx(100.0, abs=0.05)
+        assert exact["landcover_crops_pct"] < 10
