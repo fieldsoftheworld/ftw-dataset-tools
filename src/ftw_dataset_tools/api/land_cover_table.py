@@ -185,11 +185,17 @@ class _Chip:
 
 
 def _year_sql(columns: Sequence[str], year_col: str, dataset_col: str) -> str:
+    """SQL for a row's year: the year column, else (also per row) the dataset's ``_YYYY``."""
+    from_dataset = (
+        f"TRY_CAST(regexp_extract(\"{dataset_col}\", '{_YEAR_FROM_DATASET}', 1) AS INTEGER)"
+    )
+    if year_col in columns and dataset_col in columns:
+        return f'COALESCE(TRY_CAST("{year_col}" AS INTEGER), {from_dataset})'
     if year_col in columns:
         return f'TRY_CAST("{year_col}" AS INTEGER)'
     if dataset_col in columns:
         logger.info(f"No '{year_col}' column; reading each row's year from '{dataset_col}'")
-        return f"TRY_CAST(regexp_extract(\"{dataset_col}\", '{_YEAR_FROM_DATASET}', 1) AS INTEGER)"
+        return from_dataset
     raise LandCoverTableError(
         f"Chips table has neither a '{year_col}' nor a '{dataset_col}' column to take the year from"
     )

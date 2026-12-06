@@ -267,6 +267,13 @@ class TestLandCoverTable:
 
         assert list(read_output(tmp_path / "lc.parquet")) == [(A, 2021), (A, 2022)]
 
+    def test_a_null_year_falls_back_to_the_dataset_name(self, tmp_path: Path, tile: Path) -> None:
+        chips = write_table(tmp_path / "chips.parquet", [(A, "at_2021", None), (B, "x", 2021)])
+
+        run_table(chips, tmp_path / "lc.parquet", source=LocalSource({"33U": {2021: str(tile)}}))
+
+        assert list(read_output(tmp_path / "lc.parquet")) == [(A, 2021), (B, 2021)]
+
     def test_rows_without_a_year_are_left_out(
         self, tmp_path: Path, tile: Path, caplog: pytest.LogCaptureFixture
     ) -> None:
