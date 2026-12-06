@@ -735,6 +735,9 @@ def _drop_result_border_chips(
     grid_geom_col: str,
     coverage_col: str,
     border_gap_chips: int,
+    *,
+    geographic: bool,
+    km_size: float,
 ) -> None:
     logger.info("Identifying border chips to remove...")
     borders = find_border_chips(
@@ -744,6 +747,8 @@ def _drop_result_border_chips(
         coverage_col,
         gap_chips=border_gap_chips,
         rowid_col=CELL_COLUMN,
+        geographic=geographic,
+        chip_size_m=km_size * 1000,
     )
     if borders.border_count == 0:
         logger.info(f"No border chips found across {borders.cluster_count:,} cluster(s)")
@@ -952,7 +957,14 @@ def add_field_stats(
         # Border chips are dropped here, after coverage is known: the labelled region is
         # estimated from the chips that actually hold fields.
         if drop_border_chips:
-            _drop_result_border_chips(conn, grid_geom_col, coverage_col, border_gap_chips)
+            _drop_result_border_chips(
+                conn,
+                grid_geom_col,
+                coverage_col,
+                border_gap_chips,
+                geographic=_grid_uses_degrees(conn, grid_path, grid_geom_col),
+                km_size=km_size,
+            )
 
         # Calculate summary statistics
         stats = conn.execute(f"""

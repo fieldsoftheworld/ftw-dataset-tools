@@ -280,7 +280,7 @@ class ChipsConfig:
 
     min_coverage: float = field_stats.DEFAULT_MIN_COVERAGE
     drop_border_chips: bool = False
-    # How wide an unlabelled gap must be, in chips, before it counts as a cluster edge.
+    # Widest unlabelled gap, in chips, that still counts as interior; wider gaps are edges.
     border_gap_chips: int = DEFAULT_BORDER_GAP_CHIPS
     # Minimum chip area as a percentage of a full km_size x km_size cell. Drops the
     # slivers left where MGRS cells are clipped at UTM zone boundaries. Set to 0 to

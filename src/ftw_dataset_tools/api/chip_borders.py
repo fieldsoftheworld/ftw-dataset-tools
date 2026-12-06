@@ -12,9 +12,11 @@ they never register as edges. A chip is a border chip when its 3x3 neighbourhood
 by the same half gap, is not inside that region; this is the morphological closing of
 the labelled chips followed by an erosion by one chip.
 
-Each chip is grown about its own centroid in its own size, so the test holds in lon/lat
-at every latitude, and a chip's fate depends only on the chips around it, never on the
-rest of the dataset.
+Each chip is grown by scaling it about its own centroid, so the test follows the grid's
+own shape and rotation at every latitude, and a chip's fate depends only on the chips
+around it, never on the rest of the dataset. A piece under half a chip (a cell cut at a
+UTM zone line, kept when the minimum chip area filter is off) is grown as an upright box
+of a full chip around it instead, so it cannot slip through the test by being small.
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ __all__ = [
     "find_border_chips",
 ]
 
-# How wide an unlabelled gap must be, in chips, before it counts as a cluster edge.
+# Widest unlabelled gap, in chips, that still counts as interior; wider gaps are edges.
 DEFAULT_BORDER_GAP_CHIPS = 2
 
 
@@ -47,23 +49,76 @@ class BorderChipResult:
         return len(self.border_rowids)
 
 
-# Slack, in chips, that keeps the tests off exact coincidences between chip edges, and
-# covers chips the minimum chip area filter let through up to 0.5% short, which grow
-# that much less. A gap of up to gap_chips is bridged (the seams that filter leaves
-# along a UTM zone line are just under two chips wide), and the grown neighbourhood
-# stops short of the far edge of the outermost grown chips. Gaps on the lattice are
-# whole chips, so any slack well under half a chip gives the same answer there.
+# Slack, in chips, that keeps the tests off exact coincidences between chip edges. A gap
+# of up to gap_chips is bridged (the seams the minimum chip area filter leaves along a
+# UTM zone line are just under two chips wide), and the grown neighbourhood stops short
+# of the far edge of the outermost grown chips. Gaps on the lattice are whole chips, so
+# any slack well under half a chip gives the same answer there.
 _GAP_SLACK = 0.05
 _EDGE_SLACK = 0.1
 
+# Metres per degree of latitude, to turn a chip size in metres into degrees.
+_M_PER_DEG = 111_320.0
 
-def _grown(geom: str, factor: float) -> str:
-    """SQL for ``geom`` scaled by ``factor`` about its own centroid."""
-    centroid = f"ST_Centroid({geom})"
-    return (
-        f"ST_Affine({geom}, {factor}, 0, 0, {factor}, "
-        f"ST_X({centroid}) * {1 - factor}, ST_Y({centroid}) * {1 - factor})"
-    )
+
+def _looks_geographic(conn: duckdb.DuckDBPyConnection, table: str, geom_col: str) -> bool:
+    """Whether every chip lies within lon/lat ranges (a projected grid is far outside)."""
+    xmax, ymax = conn.execute(f"""
+        SELECT MAX(GREATEST(ABS(ST_XMin("{geom_col}")), ABS(ST_XMax("{geom_col}")))),
+               MAX(GREATEST(ABS(ST_YMin("{geom_col}")), ABS(ST_YMax("{geom_col}"))))
+        FROM "{table}"
+    """).fetchone()
+    return (xmax or 0) <= 180 and (ymax or 0) <= 90
+
+
+def _grown(factor: float) -> str:
+    """SQL growing a row of ``_border_chips`` to ``factor`` chips across.
+
+    A chip is scaled about its centroid, which keeps the shape and rotation of the
+    grid; a piece under half a chip becomes an upright box of a full chip instead.
+    """
+    half_x, half_y = f"({factor} * nom / 2 / xs)", f"({factor} * nom / 2)"
+    return f"""CASE WHEN NOT piece
+        THEN ST_Affine(g, {factor}, 0, 0, {factor}, cx * (1 - {factor}), cy * (1 - {factor}))
+        ELSE ST_MakeEnvelope(mx - {half_x}, my - {half_y}, mx + {half_x}, my + {half_y})
+        END"""
+
+
+def _create_border_chips(
+    conn: duckdb.DuckDBPyConnection,
+    table: str,
+    geom_col: str,
+    coverage_col: str,
+    rowid_col: str,
+    geographic: bool,
+    chip_size_m: float | None,
+) -> None:
+    """Copy each chip's key, coverage and geometry into ``_border_chips``, with the
+    measures ``_grown`` needs: centroid, bbox centre, the cosine-of-latitude x scale,
+    the nominal chip size in y units and whether the chip is a piece under half of it.
+    """
+    g = f'"{geom_col}"'
+    x_scale = f"COS(RADIANS(ST_Y(ST_Centroid({g}))))" if geographic else "1.0"
+    # Without a nominal size, a chip's larger extent stands in for it.
+    nominal = "GREATEST(w * xs, h)"
+    if chip_size_m:
+        nominal = str(chip_size_m / _M_PER_DEG if geographic else chip_size_m)
+    conn.execute(f"""
+        CREATE OR REPLACE TEMP TABLE _border_chips AS
+        WITH m AS (
+            SELECT
+                "{rowid_col}" AS key, "{coverage_col}" AS cov, {g} AS g,
+                ST_X(ST_Centroid({g})) AS cx, ST_Y(ST_Centroid({g})) AS cy,
+                (ST_XMin({g}) + ST_XMax({g})) / 2 AS mx,
+                (ST_YMin({g}) + ST_YMax({g})) / 2 AS my,
+                ST_XMax({g}) - ST_XMin({g}) AS w,
+                ST_YMax({g}) - ST_YMin({g}) AS h,
+                ST_Area({g}) AS area,
+                {x_scale} AS xs
+            FROM "{table}"
+        ), n AS (SELECT *, {nominal} AS nom FROM m)
+        SELECT *, area * xs < 0.5 * nom * nom AS piece FROM n
+    """)
 
 
 def find_border_chips(
@@ -74,6 +129,8 @@ def find_border_chips(
     *,
     gap_chips: int = DEFAULT_BORDER_GAP_CHIPS,
     rowid_col: str = "rowid",
+    geographic: bool | None = None,
+    chip_size_m: float | None = None,
 ) -> BorderChipResult:
     """Find chips on the edge of any labelled cluster.
 
@@ -82,8 +139,16 @@ def find_border_chips(
         table: Table holding one row per chip
         geom_col: Chip geometry column
         coverage_col: Field coverage column; chips above zero define the labelled region
-        gap_chips: How wide an unlabelled gap must be, in chips, to count as a cluster edge
-        rowid_col: Expression identifying a row, returned in ``border_rowids``
+        gap_chips: Widest unlabelled gap, in chips, that still counts as interior; wider
+            gaps are cluster edges
+        rowid_col: Column identifying a row, returned in ``border_rowids``. Pass a stable
+            column when rows are later deleted by these values: a checkpoint after
+            earlier deletes can renumber ``rowid``.
+        geographic: Whether the chips are in lon/lat degrees; None guesses from the
+            coordinates
+        chip_size_m: Edge of a full chip on the ground in metres (projected units for a
+            projected table). Chips under half of it are grown as a full chip; None
+            compares each chip with its own larger extent, which assumes square chips
 
     Raises:
         ValueError: If ``gap_chips`` is negative
@@ -97,14 +162,17 @@ def find_border_chips(
     if occupied == 0:
         return BorderChipResult(border_rowids=[], cluster_count=0)
 
-    # Growing a chip by half the gap on each side scales it by 1 + gap about its centre.
+    if geographic is None:
+        geographic = _looks_geographic(conn, table, geom_col)
+    _create_border_chips(conn, table, geom_col, coverage_col, rowid_col, geographic, chip_size_m)
+
+    # Growing a chip by half the gap on each side makes it 1 + gap chips across.
     reach = gap_chips + _GAP_SLACK if gap_chips else 0.0
     conn.execute(f"""
         CREATE OR REPLACE TEMP TABLE _border_region AS
         WITH grown AS (
-            SELECT ST_Union_Agg({_grown(f'"{geom_col}"', 1 + reach)}) AS geom
-            FROM "{table}"
-            WHERE "{coverage_col}" > 0
+            SELECT ST_Union_Agg({_grown(1 + reach)}) AS geom
+            FROM _border_chips WHERE cov > 0
         ), parts AS (
             SELECT UNNEST(ST_Dump(geom)).geom AS geom FROM grown
         )
@@ -116,17 +184,14 @@ def find_border_chips(
     # The 3x3 neighbourhood grown by half the gap: 3 + gap chips across. Chips with no
     # fields are outside every cluster, so they fail this test too and are dropped
     # along with the edges.
-    neighbourhood = _grown(f'c."{geom_col}"', 3 + reach - _EDGE_SLACK)
     rows = conn.execute(f"""
-        SELECT c."{rowid_col}"
-        FROM "{table}" c
-        WHERE NOT EXISTS (
-            SELECT 1 FROM _border_region r
-            WHERE ST_Within({neighbourhood}, r.geom)
-        )
+        WITH c AS (SELECT key, {_grown(3 + reach - _EDGE_SLACK)} AS hood FROM _border_chips)
+        SELECT key FROM c
+        WHERE NOT EXISTS (SELECT 1 FROM _border_region r WHERE ST_Within(c.hood, r.geom))
     """).fetchall()
 
     conn.execute("DROP TABLE IF EXISTS _border_region")
+    conn.execute("DROP TABLE IF EXISTS _border_chips")
 
     return BorderChipResult(
         border_rowids=[row[0] for row in rows],

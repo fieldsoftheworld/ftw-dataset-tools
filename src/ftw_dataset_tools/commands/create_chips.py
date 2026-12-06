@@ -106,7 +106,8 @@ from ftw_dataset_tools.commands.options import KM_SIZE, KM_SIZE_HELP
     default=field_stats.DEFAULT_BORDER_GAP_CHIPS,
     show_default=True,
     help=(
-        "How wide an unlabelled gap must be, in chips, before it counts as a cluster edge. "
+        "Widest unlabelled gap, in chips, that still counts as interior; wider gaps are "
+        "cluster edges. "
         "Below 2, UTM zone seams emptied by --min-chip-area count as edges."
     ),
 )

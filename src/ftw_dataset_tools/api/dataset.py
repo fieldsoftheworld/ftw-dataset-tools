@@ -112,7 +112,7 @@ def create_dataset(
         presence_only: If True, background class value is 3 instead of 0 (for presence-only labels)
         crop_column: Source column to preserve in per-chip instance crop lookups.
         drop_border_chips: If True, remove chips on the edge of any labelled cluster. Useful when fields at a cluster boundary may have partial coverage.
-        border_gap_chips: How wide an unlabelled gap must be, in chips, before it counts as a cluster edge.
+        border_gap_chips: Widest unlabelled gap, in chips, that still counts as interior; wider gaps are cluster edges.
         land_cover: Add per-chip land cover from the Impact Observatory annual maps
             (reads remote rasters from Planetary Computer; default False).
         checksums: Compute file:checksum for every asset (slow; default False).
