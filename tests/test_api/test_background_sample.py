@@ -254,6 +254,8 @@ class TestSelectBackground:
         good = DatasetCandidates(
             "xx_2020", 2020, write_candidates(tmp_path / "a.parquet", {"a": "land"}), 10
         )
+        if "coverage_file" in change:  # all datasets or none have one
+            good = DatasetCandidates(**{**good.__dict__, "coverage_file": good.candidates_file})
         fields = {**good.__dict__, "dataset": "xx_2021", "year": 2021, **change}
         for key in ("candidates_file", "coverage_file"):
             if key in change:
@@ -590,7 +592,11 @@ class TestPooledSource:
         cells = ids("00", 200)
         datasets = [
             DatasetCandidates(  # the 2025 register has a field in every cell but one elsewhere
-                "es_2025", 2025, write_candidates(tmp_path / "es.parquet", {"ftw-x": "land"}), 10
+                "es_2025",
+                2025,
+                write_candidates(tmp_path / "es.parquet", {"ftw-x": "land"}),
+                10,
+                write_ids(tmp_path / "es_cells.parquet", [*cells, "ftw-x"]),
             ),
             DatasetCandidates(
                 "es_cat_2024",
@@ -682,6 +688,7 @@ class TestPooledSource:
                 2025,
                 write_candidates(tmp_path / "es.parquet", dict.fromkeys(cells, "land")),
                 10,
+                write_ids(tmp_path / "es_cells.parquet", cells),
             ),
         ]
         with pytest.raises(BackgroundError, match="5 candidates are not in its coverage"):
@@ -713,6 +720,17 @@ class TestPooledSource:
         ]
         result = select_background(datasets, tmp_path / "out.parquet")
         assert [d.total for d in result.datasets] == [0, 1]
+
+    def test_rejects_coverage_for_some_datasets_only(self, tmp_path: Path) -> None:
+        cells = write_candidates(tmp_path / "a.parquet", {"ftw-a": "land"})
+        datasets = [
+            DatasetCandidates(
+                "es_2025", 2025, cells, 1, write_ids(tmp_path / "c.parquet", ["ftw-a"])
+            ),
+            DatasetCandidates("es_cat_2024", 2024, cells, 1),
+        ]
+        with pytest.raises(BackgroundError, match="but not for es_cat_2024"):
+            select_background(datasets, tmp_path / "out.parquet")
 
     def test_rejects_an_unreadable_coverage_file(self, tmp_path: Path) -> None:
         bad = tmp_path / "cells.parquet"

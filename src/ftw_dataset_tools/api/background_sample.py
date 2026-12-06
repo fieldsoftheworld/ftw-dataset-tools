@@ -233,11 +233,23 @@ def _check(datasets: Sequence[DatasetCandidates], target_fraction: float | None)
     _check_names([d.dataset for d in datasets])
     for d in datasets:
         _check_dataset(d)
+    _check_coverage(datasets)
 
 
 def _check_fraction(fraction: float | None) -> None:
     if fraction is not None and not 0 < fraction <= 1:
         raise BackgroundError(f"The target fraction must be in (0, 1], got {fraction}")
+
+
+def _check_coverage(datasets: Sequence[DatasetCandidates]) -> None:
+    """All datasets have a coverage file or none: one without would cover every cell, so
+    a cell outside its candidates would count as a field in it."""
+    without = [d.dataset for d in datasets if d.coverage_file is None]
+    if without and len(without) < len(datasets):
+        raise BackgroundError(
+            f"Coverage files for some datasets but not for {', '.join(without)}: give every "
+            "dataset of the source one, or none"
+        )
 
 
 def _check_names(names: list[str]) -> None:
@@ -341,7 +353,7 @@ def _counts(frame: pd.DataFrame) -> dict[str, int]:
 
 
 def _select_dataset(
-    con: duckdb.DuckDBPyConnection,
+    candidates: pd.DataFrame,
     d: DatasetCandidates,
     owners: Owners,
     excluded: Collection[str],
@@ -351,7 +363,6 @@ def _select_dataset(
 ) -> tuple[pd.DataFrame, DatasetSelection]:
     import pandas as pd
 
-    candidates = _read_candidates(con, Path(d.candidates_file))
     carried, reasons = _carry(previous, candidates, excluded, owners)
     if drop_stale:
         carried = carried[~carried["stale"]]
@@ -543,16 +554,17 @@ def select_background(
     try:
         ensure_spatial_loaded(con)
         coverage = {d.dataset: _read_coverage(con, d) for d in datasets if d.coverage_file}
-        candidate_ids = {
-            d.dataset: set(_read_candidates(con, Path(d.candidates_file))["id"]) for d in datasets
+        frames_by_dataset = {
+            d.dataset: _read_candidates(con, Path(d.candidates_file)) for d in datasets
         }
+        candidate_ids = {name: set(frame["id"]) for name, frame in frames_by_dataset.items()}
         owners = Owners(datasets, coverage, candidate_ids)
         previous_columns = _load_previous(con, previous, datasets)
         frames, selections = [], []
         for d in sorted(datasets, key=lambda d: (d.year, d.dataset)):
             excluded = set(exclude.get(d.year, ())) | set(exclude.get(None, ()))
             rows, selection = _select_dataset(
-                con,
+                frames_by_dataset[d.dataset],
                 d,
                 owners,
                 excluded,

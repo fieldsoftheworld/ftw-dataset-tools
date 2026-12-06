@@ -88,6 +88,10 @@ def test_coverage_limits_the_years_a_cell_can_get(tmp_path: Path) -> None:
     base = ["select-background", "--candidates", "es_2025", "2025", str(es), "100"]
     base += ["--candidates", "es_cat_2024", "2024", str(cat), "100", "-o", str(out)]
 
+    es_cells = tmp_path / "es_cells.csv"
+    es_cells.write_text("id\n" + "\n".join(national + regional) + "\n")
+    base += ["--coverage", "es_2025", str(es_cells)]
+
     result = CliRunner().invoke(cli, [*base, "--coverage", "es_cat_2024", str(cells)])
 
     assert result.exit_code == 0, result.output
