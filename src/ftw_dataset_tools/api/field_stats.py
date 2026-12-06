@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 import duckdb
 import pyproj
 
-from ftw_dataset_tools.api import chip_grid
+from ftw_dataset_tools.api import chip_grid, dynamic_grid
 from ftw_dataset_tools.api.chip_borders import (
     DEFAULT_BORDER_GAP_CHIPS,
     find_border_chips,
@@ -39,6 +39,15 @@ logger = get_logger(__name__)
 DEFAULT_FTW_GRID_SOURCE = (
     "s3://us-west-2.opendata.source.coop/ftw/ftw-grid/v0.2/partitioned/by_gzd/gzd=*/*.parquet"
 )
+
+# grid_source value that generates the FTW grid from MGRS math instead of fetching it.
+DYNAMIC_GRID_SOURCE = dynamic_grid.DYNAMIC_GRID_SOURCE
+
+
+def is_dynamic_source(grid_source: str) -> bool:
+    """Whether ``grid_source`` asks for the generated grid ("dynamic", in any case)."""
+    return grid_source.strip().lower() == DYNAMIC_GRID_SOURCE
+
 
 # Column holding the chip id. The written row order is pinned to it so that the
 # downstream split assignment, which maps shuffled labels onto rows positionally,
@@ -74,6 +83,7 @@ __all__ = [
     "DEFAULT_FTW_GRID_SOURCE",
     "DEFAULT_MIN_CHIP_AREA",
     "DEFAULT_MIN_COVERAGE",
+    "DYNAMIC_GRID_SOURCE",
     "CRSMismatchError",
     "FieldStatsResult",
     "add_field_stats",
@@ -422,7 +432,7 @@ def _fetch_grid_cells(
     km_size: float,
     min_chip_area: float | None,
 ) -> None:
-    """Load the remote grid cells over ``bounds`` into grid_table, cut to ``km_size``.
+    """Load the remote or generated grid cells over ``bounds`` into grid_table, cut to ``km_size``.
 
     Cells up to two chips beyond ``bounds`` are fetched, then trimmed back: cutting
     the 2 km source grid to another size needs them to finish the chips on the edge,
@@ -433,6 +443,31 @@ def _fetch_grid_cells(
     xmin, ymin, xmax, ymax = chip_grid.expand_bounds(
         chip_grid.expand_bounds(bounds, km_size), km_size
     )
+    if is_dynamic_source(grid_source):
+        dynamic_grid.load_dynamic_grid(conn, "grid_table", (xmin, ymin, xmax, ymax))
+    else:
+        _fetch_remote_cells(conn, grid_source, (xmin, ymin, xmax, ymax))
+    if recut:
+        _cut_remote_grid(conn, km_size)
+    _join_band_pieces(conn, "geometry", min_chip_area, km_size, is_geographic=True)
+    xmin, ymin, xmax, ymax = bounds
+    conn.execute(f"""
+        DELETE FROM grid_table
+        WHERE NOT (bbox.xmin <= {xmax} AND bbox.xmax >= {xmin}
+                   AND bbox.ymin <= {ymax} AND bbox.ymax >= {ymin})
+    """)
+
+
+def _fetch_remote_cells(
+    conn: duckdb.DuckDBPyConnection,
+    grid_source: str,
+    bounds: tuple[float, float, float, float],
+) -> None:
+    """Load the cells of a published grid whose bbox overlaps ``bounds`` into grid_table.
+
+    Cells with stray parts (a source defect of grid v0.2) are trimmed or dropped.
+    """
+    xmin, ymin, xmax, ymax = bounds
     configure_source_coop_s3(conn)
     logger.info("Fetching grid cells by bounding box...")
     conn.execute(f"""
@@ -450,15 +485,6 @@ def _fetch_grid_cells(
             f"Grid cells with stray parts: {repaired:,} trimmed to their part in their GZD, "
             f"{deleted:,} with no part there dropped"
         )
-    if recut:
-        _cut_remote_grid(conn, km_size)
-    _join_band_pieces(conn, "geometry", min_chip_area, km_size, is_geographic=True)
-    xmin, ymin, xmax, ymax = bounds
-    conn.execute(f"""
-        DELETE FROM grid_table
-        WHERE NOT (bbox.xmin <= {xmax} AND bbox.xmax >= {xmin}
-                   AND bbox.ymin <= {ymax} AND bbox.ymax >= {ymin})
-    """)
 
 
 def _cut_remote_grid(conn: duckdb.DuckDBPyConnection, km_size: float) -> None:
@@ -574,18 +600,21 @@ def _load_remote_grid(
     Returns the grid geometry column.
 
     Raises:
-        ValueError: If the fields are not in EPSG:4326 degrees, which the remote grid needs.
+        ValueError: If the fields are not in EPSG:4326 degrees, which the FTW grid needs.
     """
     fields_crs = detect_crs(fields_path, fields_geom_col)
     if fields_crs.authority_code is None or fields_crs.authority_code.upper() != "EPSG:4326":
         raise ValueError(
-            f"Fields file must be in EPSG:4326 when using remote grid, "
+            f"Fields file must be in EPSG:4326 when using the FTW grid, "
             f"but has CRS '{fields_crs}'.\n"
             f"Please reproject first with:\n"
             f"  ftwd reproject {fields_file} --target-crs EPSG:4326"
         )
 
-    logger.info("Fetching grid from Source Coop...")
+    if is_dynamic_source(grid_source):
+        logger.info("Generating the FTW grid from MGRS (grid_source=dynamic)...")
+    else:
+        logger.info(f"Fetching grid from {grid_source}...")
 
     xmin, ymin, xmax, ymax = conn.execute(f"""
         SELECT
@@ -608,7 +637,7 @@ def _load_remote_grid(
         )
         raise ValueError(
             "Fields bounds appear to be in projected units, but EPSG:4326 is required "
-            "when using the remote grid. Please fix the CRS metadata and reproject to "
+            "when using the FTW grid. Please fix the CRS metadata and reproject to "
             "EPSG:4326."
         )
 
@@ -757,7 +786,8 @@ def add_field_stats(
         border_gap_chips: How wide an unlabelled gap must be, in chips, before it counts
             as a cluster edge
         grid_source: URL/path to fetch grid from when grid_file is None
-            (default: FTW grid on Source Coop)
+            (default: FTW grid on Source Coop), or "dynamic" to generate the same
+            cells from MGRS math instead (see ``dynamic_grid``)
         batch_size: Grid cells per coverage batch; the per-cell intersection
             union is materialised one batch at a time to bound memory.
 

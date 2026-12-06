@@ -1724,6 +1724,21 @@ class TestChipsStageBatchSize:
         assert seen["km_size"] == 0.5
 
 
+class TestChipsStageGridSource:
+    @pytest.mark.parametrize(
+        ("chips_cfg", "grid_source"),
+        [
+            ({}, field_stats.DEFAULT_FTW_GRID_SOURCE),
+            ({"grid_source": "dynamic"}, field_stats.DYNAMIC_GRID_SOURCE),
+        ],
+    )
+    def test_config_reaches_add_field_stats(
+        self, sample_geoparquet_4326: Path, tmp_path: Path, monkeypatch, chips_cfg, grid_source
+    ) -> None:
+        seen = _chips_stage_kwargs(sample_geoparquet_4326, tmp_path, monkeypatch, chips_cfg)
+        assert seen["grid_source"] == grid_source
+
+
 class TestChipsStageSizeFilter:
     @pytest.mark.parametrize(
         ("chips_cfg", "min_chip_area", "km_size"),

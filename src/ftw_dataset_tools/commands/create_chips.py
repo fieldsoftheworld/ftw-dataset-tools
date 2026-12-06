@@ -18,6 +18,15 @@ from ftw_dataset_tools.commands.options import KM_SIZE, KM_SIZE_HELP
     help="Grid file. If not specified, fetches from FTW grid on Source Coop.",
 )
 @click.option(
+    "--grid-source",
+    default=field_stats.DEFAULT_FTW_GRID_SOURCE,
+    show_default="FTW grid v0.2 on Source Coop",
+    help=(
+        "Where to get the FTW grid when --grid-file is not given: a URL or S3 glob of a "
+        "published grid, or 'dynamic' to generate the same cells from MGRS math."
+    ),
+)
+@click.option(
     "--grid-geom-col",
     default=None,
     help="Column name for grid geometry (auto-detected from GeoParquet metadata if not specified).",
@@ -111,6 +120,7 @@ from ftw_dataset_tools.commands.options import KM_SIZE, KM_SIZE_HELP
 def create_chips_cmd(
     fields_file: str,
     grid_file: str | None,
+    grid_source: str,
     grid_geom_col: str | None,
     fields_geom_col: str | None,
     grid_bbox_col: str | None,
@@ -145,6 +155,7 @@ def create_chips_cmd(
     Examples:
         ftwd create-chips fields.parquet
         ftwd create-chips fields.parquet --grid-file grid.parquet
+        ftwd create-chips fields.parquet --grid-source dynamic
         ftwd create-chips fields.parquet --km-size 0.5
         ftwd create-chips fields.parquet -o output.parquet
         ftwd create-chips fields.parquet --reproject
@@ -154,8 +165,12 @@ def create_chips_cmd(
     click.echo(f"Fields file: {fields_file}")
     if grid_file:
         click.echo(f"Grid file: {grid_file}")
-    else:
+    elif field_stats.is_dynamic_source(grid_source):
+        click.echo("Grid source: generated from MGRS (dynamic)")
+    elif grid_source == field_stats.DEFAULT_FTW_GRID_SOURCE:
         click.echo("Grid source: FTW grid on Source Coop (fetching by bounds)")
+    else:
+        click.echo(f"Grid source: {grid_source} (fetching by bounds)")
 
     try:
         # Show progress bar during calculation
@@ -165,6 +180,7 @@ def create_chips_cmd(
             result = field_stats.add_field_stats(
                 fields_file=fields_file,
                 grid_file=grid_file,
+                grid_source=grid_source,
                 output_file=output_file,
                 grid_geom_col=grid_geom_col,
                 fields_geom_col=fields_geom_col,

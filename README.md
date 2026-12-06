@@ -476,6 +476,7 @@ ftwd create-chips fields.parquet --reproject
 
 **Options:**
 - `--grid-file` - Local grid file (if not specified, fetches from FTW grid on Source Coop)
+- `--grid-source` - Where to get the FTW grid without `--grid-file`: a URL or S3 glob of a published grid (default: FTW grid v0.2 on Source Coop), or `dynamic` to generate the cells from MGRS math (see [Dynamic FTW grid](#dynamic-ftw-grid))
 - `-o, --output` - Output file path (defaults to `chips_<fields_basename>.parquet`)
 - `--coverage-col` - Name for coverage column (default: `field_coverage_pct`)
 - `--min-coverage` - Exclude grid cells below this coverage percentage
@@ -484,6 +485,19 @@ ftwd create-chips fields.parquet --reproject
 - `--reproject` - Reproject both inputs to EPSG:4326 if CRS don't match
 - `--grid-geom-col`, `--fields-geom-col` - Geometry column names (auto-detected)
 - `--grid-bbox-col`, `--fields-bbox-col` - Bbox column names (auto-detected)
+
+### Dynamic FTW grid
+
+`--grid-source dynamic` (or `stages.chips.grid_source: dynamic` in a `run` config) generates the FTW grid cells over the fields instead of fetching them from Source Coop. Each cell is a 2 km square of its UTM zone, aligned with the MGRS 100 km squares and clipped to its grid zone, with the Norway and Svalbard zone exceptions. The ids, cutting to `--km-size`, band-line joining and `--min-chip-area` work as with the published grid. It is opt-in for now; the remote grid stays the default.
+
+Whole cells match the published grid to within 1 cm, and every chip kept by `--min-chip-area` gets the same 10 m raster grid. They differ where the published grid has defects:
+
+* Some GZD files have another GZD's cells under their own code (e.g. Swedish 33W cells as `ftw-33C...`). The dynamic grid gives them their own GZD.
+* The published grid covers only 754 GZDs; the dynamic grid covers all of them.
+* Some GZDs in the source lack the 1 km cells smaller than about 10<sup>-6</sup> square degrees on zone and band lines, and some 100 km square edges are a few metres off. Chips on those lines can have a different shape or pass `--min-chip-area` in only one of the two grids.
+* The published zone lines are up to 5×10<sup>-6</sup> degrees off (22 cm at 64°N), and the top of band X is about 21 m north of 84°N. This only changes cells cut by those lines.
+
+The generator is based on #18 by calebrob6.
 
 ### create-masks
 

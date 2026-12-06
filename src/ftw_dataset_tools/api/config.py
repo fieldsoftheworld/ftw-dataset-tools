@@ -294,7 +294,8 @@ class ChipsConfig:
     # resolved relative to the config file. Optional.
     grid_file: str | None = None
     # Alternate remote grid source (URL / S3 glob) overriding the Source Coop
-    # default. Ignored when grid_file is set. Optional.
+    # default, or "dynamic" to generate the same cells from MGRS math instead of
+    # fetching them. Ignored when grid_file is set. Optional.
     grid_source: str | None = None
     # Per-chip HCAT crop composition (skipped automatically when the fields lack hcat:code).
     crop_stats: bool = True
