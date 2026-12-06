@@ -369,6 +369,92 @@ def test_drop_allows_losing_frozen_chips(world: World, later: Path) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Renamed chips
+# --------------------------------------------------------------------------- #
+
+OLD_ID, NEW_ID = "ftw-33CWM6472", "ftw-33WWM6472"
+
+
+def full_table(path: Path) -> dict[tuple[str, str], dict]:
+    con = duckdb.connect()
+    out = con.execute(
+        "SELECT dataset, id, block, split_legacy, split_predefined, split_hash_v1, "
+        "unit_admin2_v1, split_admin2_v1 "
+        f"FROM read_parquet('{path}')"
+    ).df()
+    con.close()
+    return {(r["dataset"], r["id"]): r for r in out.to_dict("records")}
+
+
+@pytest.fixture
+def renamed(world: World) -> World:
+    """aa_2021 published with a band C id, so frozen in the table under it."""
+    chips = [*AA, (OLD_ID, "test")]
+    world.publish_chips("zz", "aa_2021", chips)
+    write_previous(
+        world.root / "boot.parquet",
+        [("aa_2021", "block3x3", chips, True), ("bb_2022", "predefined", BB, False)],
+    )
+    return world
+
+
+def test_renamed_chip_keeps_its_published_splits(renamed: World) -> None:
+    boot = full_table(renamed.root / "boot.parquet")[("aa_2021", OLD_ID)]
+    renamed.local("aa_2021", [*AA, (NEW_ID, "train")])
+    out = full_table(renamed.build(renamed.root / "boot.parquet", local=("aa_2021",)))
+    assert ("aa_2021", OLD_ID) not in out
+    row = out[("aa_2021", NEW_ID)]
+    assert row["block"] == "33WWM_10_12", "the block follows the new id"
+    assert boot["block"] == "33CWM_10_12"
+    columns = ("split_legacy", "split_predefined", "split_hash_v1", "unit_admin2_v1")
+    for column in (*columns, "split_admin2_v1"):
+        assert row[column] == boot[column], column
+    before = full_table(renamed.root / "boot.parquet")
+    for key, other in out.items():
+        if key[1] != NEW_ID:
+            assert other == before[key], key
+
+
+def test_renamed_chip_is_stable_in_later_builds(renamed: World) -> None:
+    renamed.local("aa_2021", [*AA, (NEW_ID, "train")])
+    first = renamed.build(renamed.root / "boot.parquet", local=("aa_2021",), name="first")
+    second = renamed.build(first, local=("aa_2021",), name="second")
+    assert full_table(second) == full_table(first)
+
+
+def test_renamed_block_hashes_like_its_published_block() -> None:
+    # 6474 is no renamed chip, but it shares 6472's block, so the block stays whole
+    for new, old in [(NEW_ID, OLD_ID), ("ftw-33WWM6474", "ftw-33CWM6474")]:
+        (new_block,), (new_split,) = chips_table.hash_splits([new], 2.0)
+        (old_block,), (old_split,) = chips_table.hash_splits([old], 2.0)
+        assert (new_block, old_block) == ("33WWM_10_12", "33CWM_10_12")
+        assert new_split == old_split, new
+    assert chips_table.renamed_blocks(2.0)["33WXN_4_5"] == "33CXN_4_5"
+
+
+def test_every_renamed_chip_keeps_its_square_and_digits() -> None:
+    assert len(chips_table.RENAMED_CHIPS) == 18
+    for new, old in chips_table.RENAMED_CHIPS.items():
+        assert (new[:6], old[:6], new[7:]) == ("ftw-33", "ftw-33", old[7:])
+        assert (new[6], old[6]) == ("W", "C")
+
+
+def test_a_dataset_still_under_the_old_id_is_refused(renamed: World) -> None:
+    # A build that reads the band C id (published files not yet renamed) loses the frozen
+    # splits now keyed by the new id.
+    renamed.local("aa_2021", [*AA, (OLD_ID, "train")])
+    with pytest.raises(ChipsTableError, match=f"{OLD_ID} was renamed to {NEW_ID}"):
+        renamed.build(renamed.root / "boot.parquet", local=("aa_2021",))
+
+
+def test_refuses_previous_without_a_frozen_column(world: World) -> None:
+    thin = world.root / "thin.parquet"
+    rewrite_previous(world.root / "boot.parquet", thin, "* EXCLUDE (split_hash_v1)")
+    with pytest.raises(ChipsTableError, match="has no split_hash_v1"):
+        world.build(thin)
+
+
+# --------------------------------------------------------------------------- #
 # Refusals
 # --------------------------------------------------------------------------- #
 
@@ -384,7 +470,7 @@ def test_refuses_previous_without_admin2(world: World) -> None:
         world.root / "boot.parquet", old, "* EXCLUDE (unit_admin2_v1, split_admin2_v1)"
     )
     world.local("aa_2021", STAGED_ROWS)
-    with pytest.raises(ChipsTableError, match="has no split_admin2_v1"):
+    with pytest.raises(ChipsTableError, match="has no unit_admin2_v1, split_admin2_v1"):
         world.build(old, local=("aa_2021",))
 
 
