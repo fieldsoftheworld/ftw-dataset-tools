@@ -19,7 +19,8 @@ filters on ``dataset`` skips most row groups. Columns, in order:
     (``HASH_SALT``). A block's split comes from a stable hash of its id, so a location has
     the same split in every dataset and year, and new chips never move existing ones; a
     build refuses to change a carried chip's block or hash split. A chip renamed after
-    publication (``RENAMED_CHIPS``) keeps every split of its published id.
+    publication (``RENAMED_CHIPS``) keeps every split of its published id, and its block is
+    scored under the published block's id, not the ``block`` value in the table.
   - ``split_admin2_v1``, with its unit in ``unit_admin2_v1``: whole admin2 units, balanced
     to 80/10/10 of locations within each country (largest units first). A unit with any
     presence-only chip is train. A row with no admin2 name is in its admin1's unit; a row
