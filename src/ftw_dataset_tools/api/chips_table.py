@@ -57,7 +57,7 @@ from ftw_dataset_tools.api.geo import configure_source_coop_s3, ensure_spatial_l
 from ftw_dataset_tools.api.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Collection, Iterable, Mapping, Sequence
 
 logger = get_logger(__name__)
 
@@ -741,7 +741,12 @@ def _check_left_out(con: duckdb.DuckDBPyConnection, names: set[str], drop: set[s
         )
 
 
-def _check_gone(con: duckdb.DuckDBPyConnection, names: set[str], drop: set[str]) -> None:
+def _check_gone(
+    con: duckdb.DuckDBPyConnection,
+    names: set[str],
+    drop: set[str],
+    drop_chips: Mapping[str, Collection[str]],
+) -> None:
     """Refuse chips of the previous table that are gone with frozen splits; note the others."""
     for dataset, gone, frozen in con.execute(
         """
@@ -751,28 +756,73 @@ def _check_gone(con: duckdb.DuckDBPyConnection, names: set[str], drop: set[str])
         [sorted(names)],
     ).fetchall():
         if frozen and dataset not in drop:
-            raise ChipsTableError(
-                f"{dataset}: {gone:,} chips of the previous table are gone, with their frozen "
-                f"splits (changed chip ids, or an empty or wrong chips file?); --drop {dataset} "
-                f"if that is intended"
-            )
+            _check_gone_listed(con, dataset, gone, drop_chips.get(dataset, ()))
         logger.info(f"{dataset}: {gone:,} chips of the previous table are gone")
 
 
+def _check_gone_listed(
+    con: duckdb.DuckDBPyConnection, dataset: str, gone: int, allowed: Collection[str]
+) -> None:
+    """Refuse ``dataset``'s gone chips with a frozen split unless ``allowed`` lists each one."""
+    unlisted = [
+        row[0]
+        for row in con.execute(
+            """SELECT id FROM prev ANTI JOIN rows USING (dataset, id)
+               WHERE dataset = ? AND (split_legacy IS NOT NULL OR split_predefined IS NOT NULL)
+               ORDER BY id""",
+            [dataset],
+        ).fetchall()
+        if row[0] not in allowed
+    ]
+    if unlisted:
+        raise ChipsTableError(
+            f"{dataset}: {gone:,} chips of the previous table are gone, {len(unlisted):,} of "
+            f"them unlisted with their frozen splits (e.g. {unlisted[0]}; changed chip ids, or "
+            f"an empty or wrong chips file?); --drop {dataset}, or --drop-chips the chips, if "
+            f"that is intended"
+        )
+
+
+def read_drop_chips(path: Path | str) -> dict[str, frozenset[str]]:
+    """``{dataset: chip ids}`` from a CSV with ``dataset`` and ``id`` columns.
+
+    Raises:
+        ChipsTableError: If the file cannot be read or lacks either column.
+    """
+    import csv
+
+    try:
+        with Path(path).open(newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            if not {"dataset", "id"} <= set(reader.fieldnames or ()):
+                raise ChipsTableError(f"{path} needs dataset and id columns")
+            chips: dict[str, set[str]] = {}
+            for row in reader:
+                chips.setdefault(row["dataset"], set()).add(row["id"])
+    except (OSError, UnicodeDecodeError, csv.Error) as err:
+        raise ChipsTableError(f"can't read {path}: {err}") from err
+    return {dataset: frozenset(ids) for dataset, ids in chips.items()}
+
+
 def _carry_frozen(
-    con: duckdb.DuckDBPyConnection, inputs: list[DatasetInput], drop: set[str]
+    con: duckdb.DuckDBPyConnection,
+    inputs: list[DatasetInput],
+    drop: set[str],
+    drop_chips: Mapping[str, Collection[str]],
 ) -> None:
     """Fill ``split_legacy`` from the previous table, and ``split_predefined`` for published sets.
 
     Refuses when a dataset of the previous table is not an input (its frozen splits would be
-    lost), unless ``drop`` names it. Reports chips a local rebuild no longer has.
+    lost), unless ``drop`` names it, and when chips with a frozen split are gone, unless
+    ``drop`` names the dataset or ``drop_chips`` lists each chip. Reports chips a local
+    rebuild no longer has.
     """
     con.execute(
         "CREATE TABLE prev AS SELECT dataset, id, split_legacy, split_predefined FROM published"
     )
     names = {item.dataset for item in inputs}
     _check_left_out(con, names, drop)
-    _check_gone(con, names, drop)
+    _check_gone(con, names, drop, drop_chips)
     con.execute("""UPDATE rows SET split_legacy = prev.split_legacy FROM prev
                    WHERE rows.dataset = prev.dataset AND rows.id = prev.id""")
     predefined = sorted(i.dataset for i in inputs if i.split_type == "predefined" and not i.local)
@@ -863,13 +913,14 @@ def _assemble(
     inputs: list[DatasetInput],
     previous: str,
     drop: set[str],
+    drop_chips: Mapping[str, Collection[str]],
 ) -> None:
     """Load the per-dataset parts, carry and check the splits, and add the derived tables."""
     files = ", ".join(_sql(str(p)) for p in parts)
     con.execute(f"CREATE TABLE rows AS SELECT * FROM read_parquet([{files}])")
     _check_renamed(con)
     _load_previous(con, previous)
-    _carry_frozen(con, inputs, drop)
+    _carry_frozen(con, inputs, drop, drop_chips)
     _hash_table(con, inputs)
     check_rows(con, inputs)
     con.execute("CREATE TABLE prev_hash AS SELECT dataset, id, block, split_hash_v1 FROM published")
@@ -936,12 +987,15 @@ def build_chips_table(
     previous: str | Path,
     drop: Iterable[str] = (),
     workers: int = 8,
+    drop_chips: Mapping[str, Collection[str]] | None = None,
 ) -> int:
     """Write the table to ``out``, carrying frozen splits from ``previous``; the number of rows.
 
     ``previous`` (a path or URL) is the published table, which must have
     ``split_admin2_v1``. ``drop`` names datasets whose frozen splits may be lost: left
-    out entirely, or chips a rebuild no longer has.
+    out entirely, or chips a rebuild no longer has. ``drop_chips`` (``{dataset: ids}``,
+    see :func:`read_drop_chips`) allows exactly those chips of a dataset to go with their
+    frozen splits, so a partial update that drops a few chips cannot lose any other.
     """
     inputs = _keep_predefined(inputs, str(previous), frozenset(drop))
     _install_extensions([item.chips for item in inputs] + [str(previous)])
@@ -953,7 +1007,7 @@ def build_chips_table(
             list(pool.map(_read_dataset, inputs, parts))
         con = _connect(str(previous))
         try:
-            _assemble(con, parts, inputs, str(previous), set(drop))
+            _assemble(con, parts, inputs, str(previous), set(drop), drop_chips or {})
             return _write(con, Path(tmp) / "joined.parquet", out)
         finally:
             con.close()

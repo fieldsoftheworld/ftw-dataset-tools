@@ -717,7 +717,8 @@ admin names, `geometry` and `bbox`. Rows are sorted by group, dataset and id, so
 `--previous` (required, path or URL) is the published table the frozen splits are carried
 from, and must have `split_admin2_v1`. The build refuses to lose a frozen split (a dataset
 of the previous table left out, or chips that vanish from one) unless `--drop <id>` allows
-it for that dataset; to change a carried chip's block or `split_hash_v1`; a duplicate chip;
+it for that dataset, or `--drop-chips <csv>` (columns `dataset` and `id`) lists each chip
+that vanished, which keeps every other chip of the dataset guarded; to change a carried chip's block or `split_hash_v1`; a duplicate chip;
 a split value other than train, val or test; a `--local` predefined dataset whose chips file
 has no `split`; a predefined dataset no chip of which has a split; and a presence-only chip
 in a frozen val or test admin2 unit.

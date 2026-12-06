@@ -52,6 +52,14 @@ def _parse_groups(values: tuple[str, ...]) -> dict[str, str]:
     help="A dataset whose frozen splits may be lost: left out entirely, or chips a rebuild "
     "no longer has (repeatable).",
 )
+@click.option(
+    "--drop-chips",
+    "drop_chips_file",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="CSV with dataset and id columns: chips that may go with their frozen splits, "
+    "while every other chip of their datasets must stay.",
+)
 @click.option("--out", required=True, type=click.Path(dir_okay=False, path_type=Path))
 @click.option("--workers", type=click.IntRange(min=1), default=8, show_default=True)
 def chips_table(
@@ -61,6 +69,7 @@ def chips_table(
     groups: tuple[str, ...],
     previous: str,
     drop: tuple[str, ...],
+    drop_chips_file: Path | None,
     out: Path,
     workers: int,
 ) -> None:
@@ -79,12 +88,16 @@ def chips_table(
     from ftw_dataset_tools.api.chips_table import (
         ChipsTableError,
         build_chips_table,
+        read_drop_chips,
         resolve_inputs,
     )
 
     try:
+        drop_chips = read_drop_chips(drop_chips_file) if drop_chips_file else None
         inputs = resolve_inputs(catalog_json, data_base_url, local_dirs, _parse_groups(groups))
-        rows = build_chips_table(inputs, out, previous, drop=drop, workers=workers)
+        rows = build_chips_table(
+            inputs, out, previous, drop=drop, workers=workers, drop_chips=drop_chips
+        )
     except (ChipsTableError, OSError) as err:
         raise click.ClickException(str(err)) from err
     click.echo(f"Wrote {out}: {rows:,} chips from {len(inputs)} datasets")
