@@ -254,7 +254,7 @@ def _select_dataset(
         needs_decision=tuple(reasons),
     )
     logger.info(selection_summary(selection))
-    rows = picked[["id", "source_dataset", "stale"]].assign(year=d.year, file=d.candidates_file)
+    rows = picked[["id", "source_dataset", "stale"]].assign(year=d.year)
     return rows, selection
 
 
@@ -266,12 +266,10 @@ def _write_selection(
     previous_columns: Collection[str],
 ) -> Path:
     """Write the picks: current chips from their candidates file, stale ones as recorded."""
-    picked = picked.assign(file=picked["file"].map(str))
     con.register("_picked", picked)
     columns = ", ".join(f"c.{c}" for c in CANDIDATE_COLUMNS)
     union = " UNION ALL BY NAME ".join(
-        f"SELECT '{sql_path(d.candidates_file)}' AS _file, * "
-        f"FROM read_parquet('{sql_path(d.candidates_file)}')"
+        f"SELECT {int(d.year)} AS _year, * FROM read_parquet('{sql_path(d.candidates_file)}')"
         for d in datasets
     )
     stale = _stale_query(previous_columns) if picked["stale"].any() else ""
@@ -279,7 +277,7 @@ def _write_selection(
         SELECT id, source_dataset, year, {", ".join(CANDIDATE_COLUMNS)}, geometry, stale
         FROM (
             SELECT p.id, p.source_dataset, p.year, p.stale, {columns}, c.geometry
-            FROM _picked p JOIN ({union}) c ON c.id = p.id AND c._file = p.file
+            FROM _picked p JOIN ({union}) c ON c.id = p.id AND c._year = p.year
             WHERE NOT p.stale
             {stale}
         )

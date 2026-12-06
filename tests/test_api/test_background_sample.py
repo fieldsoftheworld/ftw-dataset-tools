@@ -407,3 +407,15 @@ def test_take_counts_chips_already_selected() -> None:
     picked = take(pool[pool["background_class"] == "ocean"], 20, {"land": 4, "ocean": 1})
     # Ocean is capped at land + coastal (4), one of which is taken already.
     assert Counter(picked["background_class"]) == {"ocean": 3}
+
+
+def test_years_sharing_one_candidates_file(tmp_path: Path) -> None:
+    # A source whose years share one candidates file must not repeat a chip.
+    path = write_candidates(tmp_path / "c.parquet", dict.fromkeys(ids("00", 300), "land"))
+    datasets = [DatasetCandidates(f"xx_{y}", y, path, 10_000) for y in (2020, 2021, 2022)]
+
+    result = select_background(datasets, tmp_path / "out.parquet")
+
+    frame = selected(result.output_path)
+    assert len(frame) == result.total == 300
+    assert frame["id"].is_unique
