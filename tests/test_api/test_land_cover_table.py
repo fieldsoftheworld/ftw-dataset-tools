@@ -554,6 +554,27 @@ class TestFailures:
         assert '"source": "LocalSource"' in manifest
         assert run_table(chips, output, source=source).keys_resumed == 1
 
+    def test_an_interrupt_keeps_the_rows_done(self, tmp_path: Path, tile: Path) -> None:
+        chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021), (B, "x_2021", 2021)])
+        output = tmp_path / "lc.parquet"
+
+        def interrupt(done: int, _total: int) -> None:
+            if done:
+                raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            run_table(
+                chips,
+                output,
+                source=LocalSource({"33U": {2021: str(tile)}}),
+                workers=1,
+                chips_per_read=1,
+                on_progress=interrupt,
+            )
+
+        parts = [str(p) for p in parts_dir_for(output).glob("part-*.parquet")]
+        assert duckdb.sql(f"SELECT id FROM read_parquet({parts})").fetchall() == [(A,)]
+
     def test_no_resume_starts_over(self, tmp_path: Path, tile: Path, reads: list) -> None:
         gone = tmp_path / "gone.tif"
         chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021), (A, "x_2022", 2022)])

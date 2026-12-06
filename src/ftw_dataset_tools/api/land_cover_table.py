@@ -773,9 +773,12 @@ def _execute(
             f"Reading IO land cover for {n_keys:,} keys ({len(chips):,} chips, "
             f"{sum(len(t.units) for t in tasks):,} chip reads in {len(tasks):,} tasks)"
         )
-        writer.add_no_map(no_map)
-        progress()
-        _read_all(tasks, writer, settings.workers, progress, settings.max_failed_tasks)
+        try:
+            writer.add_no_map(no_map)
+            progress()
+            _read_all(tasks, writer, settings.workers, progress, settings.max_failed_tasks)
+        finally:
+            writer.flush()  # also on an interrupt: keep the rows done for the rerun
     writer.flush()
     _combine(run.con, run.parts_dir, run.output_path)
     return _finish(run, writer)
