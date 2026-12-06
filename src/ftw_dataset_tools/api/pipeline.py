@@ -27,6 +27,7 @@ import duckdb
 
 from ftw_dataset_tools.api import (
     admin_names,
+    background_chips,
     boundaries,
     chip_fields,
     chips_io,
@@ -800,35 +801,60 @@ def _subset_local_grid(ctx: PipelineContext, grid_file: str) -> str:
         conn.close()
 
 
-def stage_chips(ctx: PipelineContext) -> None:
-    """Create chips with field coverage statistics."""
-    _require(ctx.field_polygons_path, stage="chips", produced_by=ctx.field_polygons_producer)
-    _require_hidden_fields_match(ctx, stage="chips")
+def _chips_grid(ctx: PipelineContext) -> tuple[str | None, str]:
+    """The local grid file (or None) and the remote grid source the chips stage reads."""
     chips_cfg = ctx.config.stages.chips
-    grid_file = chips_cfg.grid_file
     grid_source = chips_cfg.grid_source or field_stats.DEFAULT_FTW_GRID_SOURCE
+    if chips_cfg.background_cells:
+        # The selection is the grid, whole: cutting it to the fields' bounds as below
+        # would drop the offshore cells.
+        try:
+            grid = background_chips.write_background_grid(
+                chips_cfg.background_cells,
+                ctx.effective_year,
+                ctx.output_dir / f"{ctx.field_dataset}_grid.parquet",
+            )
+        except background_chips.BackgroundCellsError as err:
+            raise StageInputError(str(err)) from err
+        return str(grid.path), grid_source
+    grid_file = chips_cfg.grid_file
     if grid_file:
         logger.info(f"Using local FTW grid: {grid_file}")
         grid_file = _subset_local_grid(ctx, grid_file)
     elif chips_cfg.grid_source:
         logger.info(f"Using grid source: {grid_source}")
+    return grid_file, grid_source
+
+
+def stage_chips(ctx: PipelineContext) -> None:
+    """Create chips with field coverage statistics."""
+    _require(ctx.field_polygons_path, stage="chips", produced_by=ctx.field_polygons_producer)
+    _require_hidden_fields_match(ctx, stage="chips")
+    chips_cfg = ctx.config.stages.chips
+    background = chips_cfg.background_cells is not None
+    grid_file, grid_source = _chips_grid(ctx)
     logger.info("Creating chips with field coverage statistics...")
     ctx.chips_result = field_stats.add_field_stats(
         fields_file=str(ctx.field_polygons_path),
         grid_file=grid_file,
         grid_source=grid_source,
         output_file=str(ctx.chips_path),
-        min_coverage=ctx.config.stages.chips.min_coverage,
-        min_chip_area=chips_cfg.min_chip_area if chips_cfg.min_chip_area > 0 else None,
+        min_coverage=chips_cfg.min_coverage,
+        # Selected cells passed the size check when they were found.
+        min_chip_area=chips_cfg.min_chip_area
+        if chips_cfg.min_chip_area > 0 and not background
+        else None,
         km_size=chips_cfg.km_size,
-        drop_border_chips=ctx.config.stages.chips.drop_border_chips,
-        border_gap_chips=ctx.config.stages.chips.border_gap_chips,
+        drop_border_chips=chips_cfg.drop_border_chips,
+        border_gap_chips=chips_cfg.border_gap_chips,
         batch_size=chips_cfg.coverage_batch_size,
     )
     logger.info(
         f"Created chips: {ctx.chips_result.total_cells:,} cells, "
         f"{ctx.chips_result.cells_with_coverage:,} with coverage"
     )
+    if background:
+        background_chips.drop_cells_with_fields(ctx.chips_path)
     extent_file = ctx.config.stages.masks.label_extent
     if extent_file is not None:
         ctx.label_extent_result = label_extent.apply_label_extent(ctx.chips_path, extent_file)
@@ -878,7 +904,10 @@ def _add_admin_names(ctx: PipelineContext) -> None:
     if not ctx.config.stages.chips.admin_names:
         admin_names.drop_admin_names(ctx.chips_path)
         return
-    admin_names.add_admin_names(ctx.chips_path)
+    # Background chips include ocean cells, which touch no unit; the nearest one lets
+    # the admin2 split place them.
+    nearest = ctx.config.stages.chips.background_cells is not None
+    admin_names.add_admin_names(ctx.chips_path, nearest=nearest)
 
 
 def _add_land_cover(ctx: PipelineContext) -> None:

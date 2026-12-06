@@ -32,6 +32,7 @@ from pystac.utils import datetime_to_str
 
 from ftw_dataset_tools.api import (
     admin_names,
+    background_chips,
     field_embeddings,
     field_width,
     hidden_fields,
@@ -375,6 +376,9 @@ OPTIONAL_CHIP_COLUMNS = {
     "scale_score": "ftw:scale_score",
     **{col: f"ftw:{col}" for col in land_cover.OUTPUT_COLUMNS},
     **{col: f"ftw:{col}" for col in admin_names.OUTPUT_COLUMNS},
+    admin_names.NEAREST_COLUMN: f"ftw:{admin_names.NEAREST_COLUMN}",
+    # Background chips (stages.chips.background_cells), see api/background_chips.py.
+    **{col: f"ftw:{col}" for col in background_chips.CHIP_COLUMNS},
 }
 
 #: Columns that need an explicit cast (test fixtures built with geopandas can store
@@ -389,6 +393,8 @@ _OPTIONAL_COLUMN_CASTS = {
     "landcover_year_exact": "BOOLEAN",
     "landcover_dominant_code": "BIGINT",
     "landcover_dominant_pct": "DOUBLE",
+    admin_names.NEAREST_COLUMN: "DOUBLE",
+    "background": "BOOLEAN",
 }
 
 
@@ -545,6 +551,8 @@ def _collection_ftw_properties(config: DatasetConfig) -> dict:
     }
     if stages.masks.label_extent is not None:
         props["ftw:label_extent"] = True
+    if stages.chips.background_cells is not None:
+        props["ftw:background"] = True
     if stages.masks.boundary_width_m is not None:
         props["ftw:mask_boundary_width_m"] = stages.masks.boundary_width_m
     if stages.scale.percent < 100:

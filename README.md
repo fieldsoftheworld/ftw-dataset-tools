@@ -815,6 +815,17 @@ ftwd select-background \
     -o at_background.parquet
 ```
 
+To build the selected cells, run the source dataset's config with
+`stages.chips.background_cells` set to the selection, a separate `output_dir` and name,
+`min_coverage: 0` and `drop_border_chips: false` (the config refuses anything else, and
+presence-only or label-extent configs). The chips stage takes the selection's cells of the
+config's year as its grid, offshore ones included, and refuses a selection with stale
+chips. A cell that holds a field after all is dropped with a warning. Each chip gets
+`background`, `source_dataset` and `background_class`; masks, STAC and imagery run as for
+any chip, so the masks are all background. With `admin_names`, a chip that touches no GAUL
+unit takes the nearest one within 25 km, with the distance in `admin_nearest_km`, so the
+admin2 split can place it.
+
 ### redraw-previews
 
 Redraw a built dataset's stale chip overlays from the slot previews already on disk:

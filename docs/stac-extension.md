@@ -167,6 +167,10 @@ independently of imagery:
 | `ftw:landcover_dominant_name` | string | Name of the dominant class |
 | `ftw:landcover_dominant_pct` | number | Share (0-100) of the chip's valid pixels in the dominant class |
 | `ftw:landcover_classes` | array | Every class in the chip, largest first, each `{code, name, pct}` |
+| `ftw:admin_nearest_km` | number | Distance in km from the chip's centre to the GAUL unit its `ftw:admin*` names come from, for a background chip that touches no unit (at sea) and is named after the nearest one within 25 km. Absent on every other chip |
+| `ftw:background` | boolean | `true` on a background chip (built with `stages.chips.background_cells`): a grid cell with no field after the class filter, so its masks are all background |
+| `ftw:source_dataset` | string | For a background chip, the dataset whose region and year it was selected for |
+| `ftw:background_class` | string | For a background chip: `land` (at least 99% on land), `coastal` (some land) or `ocean` (none) |
 
 The `ftw:hcat_*` properties are only present when the field polygons carry the fiboa
 HCAT extension (an `hcat:code` column); otherwise crop composition is skipped and these
@@ -244,6 +248,7 @@ describing how the whole dataset was built:
 | `ftw:presence_only` | boolean | Whether labels are presence-only (semantic mask background is 3 instead of 0) |
 | `ftw:label_extent` | boolean | `true` when the labels are complete only inside a label extent: semantic masks use 0 inside it and 3 (unknown) outside it. Absent otherwise |
 | `ftw:min_coverage_pct` | number | Minimum field-coverage percentage required to keep a grid cell |
+| `ftw:background` | boolean | `true` for a collection of background chips (`stages.chips.background_cells`); absent otherwise |
 | `ftw:scale_percent` | number | Percent of 3x3 chip blocks kept (present only for scaled datasets) |
 | `ftw:scale_min_blocks_per_square` | integer | Blocks always kept per MGRS 100 km square (present only for scaled datasets) |
 | `ftw:scale_version` | string | Hash version used to score blocks (present only for scaled datasets) |

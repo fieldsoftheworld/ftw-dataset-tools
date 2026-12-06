@@ -1,0 +1,189 @@
+"""Build selected background cells as chips with the normal pipeline.
+
+With ``stages.chips.background_cells`` set to a selection file written by
+:func:`~ftw_dataset_tools.api.background_sample.select_background`, the chips stage
+takes the selection's cells of the run's year as its grid instead of the FTW grid
+around the fields (fieldsoftheworld/benchmark-data-catalog#62):
+
+* Every selected cell of the year becomes a chip, offshore ones included: the grid is
+  not cut to the fields' bounds, and no cell is dropped for its coverage or as a
+  border chip. The config must say so (``min_coverage: 0``, ``drop_border_chips:
+  false``) rather than have this mode override it.
+* A selection with a stale chip (no longer a candidate, or now excluded) is refused:
+  it needs a decision (keep it out through the exclude record) before it is built.
+* Each chip carries ``background`` (true), ``source_dataset`` and ``background_class``
+  from the selection; the run's year is the item's ``ftw:calendar_year`` as for any chip.
+* A cell that holds a field after all (the register changed since the candidates were
+  found) is not background: it is dropped from the chips with a warning naming it.
+* Admin names fall back to the nearest GAUL unit for chips that touch none (ocean
+  cells), so the admin2 split can place them.
+
+Masks, STAC and imagery then run as for any chip; the masks of a cell without fields
+are all background.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import duckdb
+
+from ftw_dataset_tools.api.chips_io import parquet_columns, write_chips
+from ftw_dataset_tools.api.geo import ensure_spatial_loaded, sql_path, write_geoparquet
+from ftw_dataset_tools.api.logging_config import get_logger
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+logger = get_logger(__name__)
+
+#: Selection columns the chips stage needs.
+REQUIRED_COLUMNS = ("id", "source_dataset", "year", "background_class", "geometry", "stale")
+
+#: Chips columns this mode adds, besides the coverage the chips stage measures.
+CHIP_COLUMNS = ("background", "source_dataset", "background_class")
+
+#: Ids named in a log line before the rest are counted.
+_IDS_SHOWN = 10
+
+
+class BackgroundCellsError(ValueError):
+    """The background selection cannot be built as chips."""
+
+
+@dataclass(frozen=True)
+class BackgroundGrid:
+    """The grid written from a selection: its path, cell count and source dataset."""
+
+    path: Path
+    cells: int
+    source_dataset: str
+
+
+def _ids(ids: Sequence[str]) -> str:
+    shown = ", ".join(ids[:_IDS_SHOWN])
+    more = len(ids) - _IDS_SHOWN
+    return shown + (f" and {more:,} more" if more > 0 else "")
+
+
+def _check_columns(path: Path) -> None:
+    try:
+        columns = parquet_columns(path)
+    except duckdb.Error as err:
+        raise BackgroundCellsError(
+            f"Could not read the background selection {path}: {err}"
+        ) from err
+    missing = [c for c in REQUIRED_COLUMNS if c not in columns]
+    if missing:
+        raise BackgroundCellsError(
+            f"{path} is not a select-background output: it has no {', '.join(missing)} column"
+        )
+
+
+def _check_rows(con: duckdb.DuckDBPyConnection, path: Path, year: int) -> str:
+    """The year's source dataset, after checking the year has cells and none is stale."""
+    source = f"read_parquet('{sql_path(path)}')"
+    stale = [
+        r[0]
+        for r in con.execute(
+            f"SELECT CAST(id AS VARCHAR) FROM {source} WHERE year = ? AND stale ORDER BY 1",
+            [year],
+        ).fetchall()
+    ]
+    if stale:
+        raise BackgroundCellsError(
+            f"{len(stale):,} background cells of {year} in {path.name} are stale (no longer "
+            f"a candidate, or now excluded): {_ids(stale)}. Decide them first: add them to the "
+            "exclude record and select again with --drop-stale, or rebuild the candidates."
+        )
+    datasets = [
+        r[0]
+        for r in con.execute(
+            f"SELECT DISTINCT source_dataset FROM {source} WHERE year = ? ORDER BY 1", [year]
+        ).fetchall()
+    ]
+    if not datasets:
+        raise BackgroundCellsError(f"{path.name} selects no background cells in {year}")
+    if len(datasets) > 1:
+        raise BackgroundCellsError(
+            f"{path.name} has background cells of several datasets in {year}: "
+            f"{', '.join(datasets)}; one selection holds one source"
+        )
+    repeated = con.execute(
+        f"SELECT count(*) - count(DISTINCT id) FROM {source} WHERE year = ?", [year]
+    ).fetchone()[0]
+    if repeated:
+        raise BackgroundCellsError(f"{path.name} lists {repeated:,} cells of {year} twice")
+    return datasets[0]
+
+
+def write_background_grid(
+    selection_file: str | Path, year: int | None, output_file: str | Path
+) -> BackgroundGrid:
+    """Write the selection's cells of ``year`` as a grid for the chips stage.
+
+    The grid holds ``id``, ``geometry`` and :data:`CHIP_COLUMNS`, in EPSG:4326 like the
+    selection.
+
+    Raises:
+        BackgroundCellsError: If there is no year, the file is missing or not a
+            selection, or its cells of the year are none, stale, repeated or of more
+            than one source dataset.
+    """
+    path = Path(selection_file)
+    if year is None:
+        raise BackgroundCellsError("Background cells need the dataset year: set year")
+    if not path.is_file():
+        raise BackgroundCellsError(f"Background selection not found: {path}")
+    _check_columns(path)
+    con = duckdb.connect(":memory:")
+    try:
+        ensure_spatial_loaded(con)
+        dataset = _check_rows(con, path, year)
+        out = write_geoparquet(
+            output_file,
+            conn=con,
+            query=f"""
+                SELECT CAST(id AS VARCHAR) AS id, TRUE AS background,
+                       CAST(source_dataset AS VARCHAR) AS source_dataset,
+                       CAST(background_class AS VARCHAR) AS background_class, geometry
+                FROM read_parquet('{sql_path(path)}') WHERE year = {int(year)} ORDER BY id""",
+        )
+        cells = con.execute(f"SELECT count(*) FROM read_parquet('{sql_path(out)}')").fetchone()[0]
+    finally:
+        con.close()
+    logger.info(f"Background cells: {cells:,} of {dataset} in {year} from {path.name}")
+    return BackgroundGrid(path=out, cells=cells, source_dataset=dataset)
+
+
+def drop_cells_with_fields(
+    chips_file: str | Path, coverage_col: str = "field_coverage_pct"
+) -> list[str]:
+    """Remove the chips that hold a field from a background chips file; returns their ids.
+
+    A cell selected as background holds no field kept by the class filter, so one with
+    coverage now has a field the register gained since: it is not background.
+    """
+    path = Path(chips_file)
+    con = duckdb.connect(":memory:")
+    try:
+        ensure_spatial_loaded(con)
+        source = f"read_parquet('{sql_path(path)}')"
+        hit = [
+            r[0]
+            for r in con.execute(
+                f'SELECT CAST(id AS VARCHAR) FROM {source} WHERE "{coverage_col}" > 0 ORDER BY 1'
+            ).fetchall()
+        ]
+        if hit:
+            write_chips(path, con, f'SELECT * FROM {source} WHERE NOT "{coverage_col}" > 0')
+    finally:
+        con.close()
+    if hit:
+        logger.warning(
+            f"Dropped {len(hit):,} background cells that hold a field (not background any "
+            f"more; keep them out through the exclude record): {_ids(hit)}"
+        )
+    return hit

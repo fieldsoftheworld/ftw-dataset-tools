@@ -311,6 +311,11 @@ class ChipsConfig:
     # Grid cells per coverage batch. Lower it when the coverage step runs the
     # machine out of memory on a dense, country-sized input.
     coverage_batch_size: int = field_stats.DEFAULT_COVERAGE_BATCH_SIZE
+    # Background selection (select-background output; path resolved relative to the
+    # config file) whose cells of the config's year become the chips instead of the
+    # grid cells under the fields. Needs min_coverage 0 and drop_border_chips false;
+    # see api/background_chips.py. Optional.
+    background_cells: str | None = None
 
 
 @dataclass
@@ -760,6 +765,8 @@ class DatasetConfig:
         if not isinstance(self.stages.chips.field_embeddings, bool):
             raise ConfigError("stages.chips.field_embeddings must be true or false")
 
+        self._validate_background_cells()
+
         batch_size = self.stages.chips.coverage_batch_size
         if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size < 1:
             raise ConfigError(
@@ -875,6 +882,27 @@ class DatasetConfig:
                 "stages.masks.crop_column requires a column name and mask_types: [instance]"
             )
 
+    def _validate_background_cells(self) -> None:
+        """Background cells are kept whatever their coverage, in wall-to-wall labels only."""
+        chips = self.stages.chips
+        cells = chips.background_cells
+        if cells is None:
+            return
+        if not isinstance(cells, str) or not cells.strip():
+            raise ConfigError("stages.chips.background_cells must be a path to a selection file")
+        problems = [
+            ("grid_file", chips.grid_file is not None, "the selection is the grid"),
+            ("min_coverage", chips.min_coverage != 0, "set it to 0: the cells hold no field"),
+            ("drop_border_chips", chips.drop_border_chips, "set it to false"),
+            ("presence_only", self.stages.masks.presence_only, "background needs full labels"),
+            ("label_extent", self.stages.masks.label_extent is not None, "as for presence_only"),
+        ]
+        for key, bad, why in problems:
+            if bad:
+                raise ConfigError(f"stages.chips.background_cells does not go with {key} ({why})")
+        if self.year is None:
+            raise ConfigError("stages.chips.background_cells needs year: the selection is by year")
+
     def _validate_hidden_fields(self) -> None:
         masks = self.stages.masks
         if not isinstance(masks.drop_hidden_fields, bool):
@@ -957,6 +985,8 @@ class DatasetConfig:
             del data["stages"]["masks"]["hidden_field_share"]
         if self.stages.masks.min_field_width is None:
             del data["stages"]["masks"]["min_field_width"]
+        if self.stages.chips.background_cells is None:
+            del data["stages"]["chips"]["background_cells"]
         if self.stages.splits.split_type is None:
             del data["stages"]["splits"]
         elif self.stages.splits.split_type == "predefined":  # the source sets the split
@@ -1013,6 +1043,14 @@ def load_config(path: str | Path) -> DatasetConfig:
             grid_path = (config_path.parent / grid_path).resolve()
         config.stages.chips.grid_file = str(grid_path)
         config.written_paths["chips", "grid_file"] = (grid_ref, str(grid_path))
+
+    cells_ref = config.stages.chips.background_cells
+    if cells_ref is not None:
+        cells_path = Path(cells_ref)
+        if not cells_path.is_absolute():
+            cells_path = (config_path.parent / cells_path).resolve()
+        config.stages.chips.background_cells = str(cells_path)
+        config.written_paths["chips", "background_cells"] = (cells_ref, str(cells_path))
 
     _resolve_label_extent(config, config_path)
 
