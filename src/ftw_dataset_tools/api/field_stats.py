@@ -814,7 +814,7 @@ def add_field_stats(
         km_size: Chip edge length in kilometres (default 2.0, the size of the FTW grid
             cells), e.g. 0.1 for 100 m chips. The FTW grid is cut to this size;
             a grid_file is used as-is, so km_size must match it. Also the reference for
-            min_chip_area.
+            min_chip_area and the border step.
         reproject_to_4326: If True, reproject both inputs to EPSG:4326 before processing
         drop_border_chips: If True, remove chips on the edge of any labelled cluster
             (where fields may have partial coverage)

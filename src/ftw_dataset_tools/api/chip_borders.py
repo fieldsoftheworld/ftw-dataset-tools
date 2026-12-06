@@ -76,6 +76,8 @@ def _grown(factor: float) -> str:
 
     A chip is scaled about its centroid, which keeps the shape and rotation of the
     grid; a piece under half a chip becomes an upright box of a full chip instead.
+    Gaps next to such pieces are measured from that box, so they are bridged up to
+    about half a chip more or less than ``gap_chips``.
     """
     half_x, half_y = f"({factor} * nom / 2 / xs)", f"({factor} * nom / 2)"
     return f"""CASE WHEN NOT piece

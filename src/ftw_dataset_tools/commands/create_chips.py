@@ -84,7 +84,7 @@ from ftw_dataset_tools.commands.options import KM_SIZE, KM_SIZE_HELP
     show_default=True,
     help=(
         f"{KM_SIZE_HELP} The FTW grid is cut to this size; with --grid-file it must "
-        "match that grid. Also the reference for --min-chip-area."
+        "match that grid. Also the reference for --min-chip-area and the border step."
     ),
 )
 @click.option(
