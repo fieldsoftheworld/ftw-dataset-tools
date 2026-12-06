@@ -80,6 +80,9 @@ class TestHashing:
         assert all(after[i] == 2026 for i in moved)
         assert 800 < len(moved) < 1200
 
+    def test_no_fraction_no_target(self) -> None:
+        assert target_count(14628, None) is None
+
     @pytest.mark.parametrize(("chips", "expected"), [(14628, 731), (10, 1), (9, 0), (0, 0)])
     def test_target_count(self, chips: int, expected: int) -> None:
         assert target_count(chips, 0.05) == expected
@@ -145,10 +148,26 @@ class TestSelectBackground:
             assert row.year == assigned_year(row.id, range(2020, 2024))
             assert row.source_dataset == f"xx_{row.year}"
 
+    def test_no_target_takes_every_candidate_with_ocean_capped(self, tmp_path: Path) -> None:
+        classes = dict.fromkeys(ids("10", 30), "land")
+        classes |= dict.fromkeys(ids("20", 20), "coastal")
+        classes |= dict.fromkeys(ids("30", 500), "ocean")
+        path = write_candidates(tmp_path / "c.parquet", classes)
+
+        result = select_background(
+            [DatasetCandidates("xx", 2020, path, 10)], tmp_path / "o.parquet"
+        )
+
+        assert result.datasets[0].target is None
+        assert result.datasets[0].selected == {"land": 30, "coastal": 20, "ocean": 50}
+        assert "of no target" in selection_summary(result.datasets[0])
+
     def test_target_per_dataset(self, tmp_path: Path) -> None:
         classes = dict.fromkeys(ids("00", 2000), "land")
         result = select_background(
-            self.datasets(tmp_path, classes, chips=2000), tmp_path / "out.parquet"
+            self.datasets(tmp_path, classes, chips=2000),
+            tmp_path / "out.parquet",
+            target_fraction=0.05,
         )
 
         assert [d.target for d in result.datasets] == [100] * 4
@@ -293,8 +312,11 @@ class TestFrozenSelection:
 
     def test_adding_a_year_keeps_every_previous_chip(self, tmp_path: Path) -> None:
         classes = dict.fromkeys(ids("00", 1200), "land")
+        # Capped, so cells are left over for the new year.
         first = select_background(
-            self.write(tmp_path, range(2020, 2023), classes), tmp_path / "first.parquet"
+            self.write(tmp_path, range(2020, 2023), classes),
+            tmp_path / "first.parquet",
+            target_fraction=0.05,
         )
         before = selected(first.output_path)
 
@@ -302,6 +324,7 @@ class TestFrozenSelection:
             self.write(tmp_path, range(2020, 2024), classes),
             tmp_path / "second.parquet",
             previous=first.output_path,
+            target_fraction=0.05,
         )
 
         after = selected(second.output_path)

@@ -750,10 +750,11 @@ it), `unfiltered_coverage_pct` (the share they cover) and `distance_to_field_km`
 cell's centre to the bounding-box centre of the nearest polygon of any class), so land far from any labelled data can
 be dropped. Lakes outside every GAUL unit come out as `ocean`.
 
-`select-background` takes one source's candidates across its years and picks about
-`--target-fraction` (default 0.05) of each year's chips. Each cell gets one year by a hash
-of its id, so the years are mixed and a cell appears once; each year takes land cells,
-then coastal, then ocean up to the land and coastal taken. `--exclude` lists chip ids to
+`select-background` takes one source's candidates across its years. Each cell gets one
+year by a hash of its id, so the years are mixed and a cell appears once; each year takes
+land cells, then coastal, then ocean up to the land and coastal taken. By default it takes
+all of them: there is no default share of background chips, as it is to be decided by an
+experiment. `--target-fraction` caps each year at that share of its chips. `--exclude` lists chip ids to
 leave out (`id`, and `year` to leave one out in that year only), such as chips of other
 datasets. The output has `id`, `source_dataset`, `year`, the candidate columns and
 `stale`.

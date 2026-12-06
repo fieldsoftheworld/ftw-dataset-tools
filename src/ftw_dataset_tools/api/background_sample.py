@@ -1,8 +1,11 @@
 """Select the background chips of a source from its yearly candidates.
 
 The candidates of one source (one file per year, from
-:func:`~ftw_dataset_tools.api.background.find_background_candidates`) are sampled to
-about ``target_fraction`` of each year's chips (fieldsoftheworld/benchmark-data-catalog#62):
+:func:`~ftw_dataset_tools.api.background.find_background_candidates`) are selected
+(fieldsoftheworld/benchmark-data-catalog#62). There is no default share of background
+chips: by default every candidate is taken (with the ocean cap below), and
+``target_fraction`` caps each year at a share of its chips. The share is to be decided
+by an experiment.
 
 * The selection is frozen: given the previous selection (the committed record), every
   chip in it is kept with its year, whatever the hashes would pick now, and new picks
@@ -21,7 +24,8 @@ about ``target_fraction`` of each year's chips (fieldsoftheworld/benchmark-data-
   years (rotation, fallow), which is intended: they make cleaner negatives.
 * Cells listed as excluded for their year (chips of another dataset that year) stay out.
 * Each year takes land cells first, then coastal, then ocean, with ocean capped at
-  the land and coastal cells, up to its target; previous chips count toward both.
+  the land and coastal cells, up to its target if there is one; previous chips count
+  toward both.
 * Within a class, cells are taken in the order of a hash of their id, so a rerun picks
   the same cells.
 
@@ -47,9 +51,6 @@ if TYPE_CHECKING:
     import pandas as pd
 
 logger = get_logger(__name__)
-
-#: Share of a dataset's chips to add as background chips.
-DEFAULT_TARGET_FRACTION = 0.05
 
 #: Columns of the selection file, which is also the record a later run freezes.
 OUTPUT_COLUMNS = ("id", "source_dataset", "year", *CANDIDATE_COLUMNS, "geometry", "stale")
@@ -79,7 +80,7 @@ class DatasetSelection:
 
     dataset: str
     year: int
-    target: int
+    target: int | None
     available: dict[str, int]
     selected: dict[str, int]
     carried: int = 0
@@ -110,9 +111,10 @@ class SelectionResult:
 def selection_summary(selection: DatasetSelection) -> str:
     """One line per dataset for a run summary."""
     taken = ", ".join(f"{selection.selected[c]:,}/{selection.available[c]:,} {c}" for c in CLASSES)
+    target = "no target" if selection.target is None else f"a target of {selection.target:,}"
     line = (
-        f"{selection.dataset}: {selection.total:,} background chips of a target of "
-        f"{selection.target:,} ({taken}), {selection.carried:,} kept from the previous selection"
+        f"{selection.dataset}: {selection.total:,} background chips of {target} "
+        f"({taken}), {selection.carried:,} kept from the previous selection"
     )
     if selection.needs_decision:
         line += f"; {len(selection.needs_decision):,} previous chips need a decision"
@@ -130,13 +132,20 @@ def assigned_year(chip_id: str, years: Sequence[int]) -> int:
     return max(years, key=lambda year: (hash_key(f"{year}:{chip_id}", _YEAR_SALT), year))
 
 
-def target_count(chip_count: int, fraction: float) -> int:
-    """Background chips wanted for a dataset of ``chip_count`` chips (rounded half up)."""
-    return int(chip_count * fraction + 0.5)
+def target_count(chip_count: int, fraction: float | None) -> int | None:
+    """Background chips wanted for a dataset of ``chip_count`` chips (rounded half up).
+
+    None (no cap) when there is no fraction.
+    """
+    return None if fraction is None else int(chip_count * fraction + 0.5)
 
 
-def take(pool: pd.DataFrame, target: int, already: Mapping[str, int] | None = None) -> pd.DataFrame:
+def take(
+    pool: pd.DataFrame, target: int | None, already: Mapping[str, int] | None = None
+) -> pd.DataFrame:
     """Up to ``target`` rows of ``pool``: land, then coastal, then ocean up to land + coastal.
+
+    With no ``target``, every land and coastal row is taken, and ocean up to the cap.
 
     ``pool`` needs ``id`` and ``background_class``; rows are taken by the hash of the id.
     ``already`` counts chips per class that are selected already: they fill the target
@@ -148,7 +157,7 @@ def take(pool: pd.DataFrame, target: int, already: Mapping[str, int] | None = No
     pool = pool.assign(_order=[hash_key(i, _ORDER_SALT) for i in pool["id"]])
     pool = pool.sort_values(["_order", "id"])
     by_class = {cls: pool[pool["background_class"] == cls] for cls in CLASSES}
-    room = target - sum(already.values())
+    room = len(pool) if target is None else target - sum(already.values())
     land = by_class["land"].head(max(room, 0))
     coastal = by_class["coastal"].head(max(room - len(land), 0))
     room -= len(land) + len(coastal)
@@ -157,14 +166,18 @@ def take(pool: pd.DataFrame, target: int, already: Mapping[str, int] | None = No
     return pd.concat([land, coastal, ocean]).drop(columns="_order")
 
 
-def _check(datasets: Sequence[DatasetCandidates], target_fraction: float) -> None:
+def _check(datasets: Sequence[DatasetCandidates], target_fraction: float | None) -> None:
     if not datasets:
         raise BackgroundError("No candidates to select from")
-    if not 0 < target_fraction <= 1:
-        raise BackgroundError(f"The target fraction must be in (0, 1], got {target_fraction}")
+    _check_fraction(target_fraction)
     _check_years([d.year for d in datasets])
     for d in datasets:
         _check_dataset(d)
+
+
+def _check_fraction(fraction: float | None) -> None:
+    if fraction is not None and not 0 < fraction <= 1:
+        raise BackgroundError(f"The target fraction must be in (0, 1], got {fraction}")
 
 
 def _check_years(years: list[int]) -> None:
@@ -235,7 +248,7 @@ def _select_dataset(
     d: DatasetCandidates,
     years: Sequence[int],
     excluded: Collection[str],
-    fraction: float,
+    fraction: float | None,
     previous: _Previous,
     drop_stale: bool,
 ) -> tuple[pd.DataFrame, DatasetSelection]:
@@ -377,7 +390,7 @@ def select_background(
     datasets: Sequence[DatasetCandidates],
     output_file: str | Path,
     *,
-    target_fraction: float = DEFAULT_TARGET_FRACTION,
+    target_fraction: float | None = None,
     exclude: Mapping[int | None, Collection[str]] | None = None,
     previous: str | Path | None = None,
     drop_stale: bool = False,
@@ -390,7 +403,9 @@ def select_background(
         output_file: GeoParquet of the selected cells: ``id``, ``source_dataset``,
             ``year``, the candidate columns, ``geometry`` and ``stale`` (a previous
             chip that is no longer a candidate or is now excluded).
-        target_fraction: Background chips per dataset as a share of its chips.
+        target_fraction: Cap on background chips per dataset, as a share of its chips.
+            None (the default) takes every candidate: there is no default share, as it
+            is to be decided by an experiment.
         exclude: Chip ids to leave out, by year; ids under ``None`` are left out in
             every year.
         previous: The previous selection: this function's earlier output, the committed

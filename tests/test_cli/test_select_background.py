@@ -98,3 +98,18 @@ def test_previous_chip_needing_a_decision_is_listed(tmp_path: Path) -> None:
     assert "ftw-gone (2020) is no longer a candidate; left out" in dropped.output
     assert "ftw-gone,2020" in dropped.output
     assert "ftw-gone" not in set(gpd.read_parquet(out)["id"])
+
+
+def test_target_fraction_caps_and_default_takes_all(tmp_path: Path) -> None:
+    a = write_candidates(tmp_path / "a.parquet", dict.fromkeys(ids("00", 200), "land"))
+    base = ["select-background", "--candidates", "xx_2020", "2020", str(a), "1000"]
+
+    capped = CliRunner().invoke(
+        cli, [*base, "--target-fraction", "0.05", "-o", str(tmp_path / "c.parquet")]
+    )
+    every = CliRunner().invoke(cli, [*base, "-o", str(tmp_path / "e.parquet")])
+
+    assert capped.exit_code == 0, capped.output
+    assert "Wrote 50 background chips" in capped.output
+    assert "Wrote 200 background chips" in every.output
+    assert "of no target" in every.output

@@ -32,9 +32,12 @@ from ftw_dataset_tools.api.background import BackgroundError
 @click.option(
     "--target-fraction",
     type=click.FloatRange(min=0, max=1, min_open=True),
-    default=background_sample.DEFAULT_TARGET_FRACTION,
-    show_default=True,
-    help="Background chips per dataset, as a share of its chips.",
+    default=None,
+    help=(
+        "Cap background chips per dataset at this share of its chips. Without it every "
+        "candidate is taken: there is no default share, as it is to be decided by an "
+        "experiment."
+    ),
 )
 @click.option(
     "--exclude",
@@ -66,7 +69,7 @@ from ftw_dataset_tools.api.background import BackgroundError
 def select_background_cmd(
     candidates: tuple[tuple[str, int, str, int], ...],
     output_file: str,
-    target_fraction: float,
+    target_fraction: float | None,
     exclude_file: str | None,
     previous_file: str | None,
     drop_stale: bool,
@@ -75,8 +78,9 @@ def select_background_cmd(
 
     Each cell gets one of the source's years by a hash of its id. Each year
     then takes land cells, then coastal, then ocean (no more ocean than land
-    and coastal together), up to --target-fraction of its chips. Reruns pick
-    the same cells.
+    and coastal together): all of them, or up to --target-fraction of its
+    chips. There is no default share; it is to be decided by an experiment.
+    Reruns pick the same cells.
 
     With --previous the selection is frozen: every previous chip is kept with
     its year, and new picks (a new year, or a top-up) come only from other
