@@ -5,6 +5,7 @@ from pathlib import Path
 from click.testing import CliRunner
 
 from ftw_dataset_tools.cli import cli
+from tests.conftest import pe_cell, utm_cell
 
 
 class TestCreateFTWGridCommand:
@@ -79,11 +80,10 @@ class TestCreateFTWGridCommand:
 def _write_cells(path: Path, mgrs: list[str]) -> None:
     """1km cells in 32U with empty EASTING/NORTHING, so ids come from the MGRS code."""
     import geopandas as gpd
-    from shapely.geometry import box
 
     gpd.GeoDataFrame(
         {"MGRS": mgrs, "GZD": ["32U"] * len(mgrs), "EASTING": [None] * len(mgrs)},
-        geometry=[box(9.0, 48.0, 9.01, 48.01)] * len(mgrs),
+        geometry=[pe_cell("32UPE0000")] * len(mgrs),
         crs="EPSG:4326",
     ).assign(NORTHING=[None] * len(mgrs)).to_parquet(path)
 
@@ -114,3 +114,23 @@ class TestCreateFTWGridBadCoordinates:
         assert result.exit_code == 0
         assert "Skipped 1 file(s)" in result.output
         assert "bad.parquet" in result.output
+
+
+class TestCreateFTWGridCellCheck:
+    """A cell that comes out larger than the cell size stops the command cleanly."""
+
+    def test_oversized_cell_is_a_clean_error(self, tmp_path: Path) -> None:
+        import geopandas as gpd
+
+        src = tmp_path / "mgrs.parquet"
+        gpd.GeoDataFrame(
+            {"GZD": ["32U"], "MGRS": ["32UPE0000"]},
+            geometry=[utm_cell(598_000, 5_898_000, size=5000)],
+            crs="EPSG:4326",
+        ).to_parquet(src)
+
+        result = CliRunner().invoke(cli, ["create-ftw-grid", str(src), "-o", str(tmp_path / "o")])
+
+        assert result.exit_code == 1
+        assert "not a single polygon at most 2.2 km across" in result.output
+        assert "Traceback" not in result.output
