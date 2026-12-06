@@ -70,6 +70,15 @@ class TestHashing:
         assert set(counts) == set(range(2018, 2026))
         assert all(850 < n < 1150 for n in counts.values())
 
+    def test_adding_a_year_moves_few_cells(self) -> None:
+        cells = ids("02", 9000)
+        before = {i: assigned_year(i, range(2018, 2026)) for i in cells}
+        after = {i: assigned_year(i, range(2018, 2027)) for i in cells}
+        moved = [i for i in cells if before[i] != after[i]]
+        # Only cells won by the new year move: about 1 in 9.
+        assert all(after[i] == 2026 for i in moved)
+        assert 800 < len(moved) < 1200
+
     @pytest.mark.parametrize(("chips", "expected"), [(14628, 731), (10, 1), (9, 0), (0, 0)])
     def test_target_count(self, chips: int, expected: int) -> None:
         assert target_count(chips, 0.05) == expected
@@ -220,6 +229,28 @@ class TestSelectBackground:
     def test_rejects_no_datasets(self, tmp_path: Path) -> None:
         with pytest.raises(BackgroundError, match="No candidates"):
             select_background([], tmp_path / "out.parquet")
+
+    def test_rejects_a_file_that_is_not_parquet(self, tmp_path: Path) -> None:
+        path = tmp_path / "chips.parquet"
+        path.write_text("not parquet")
+        with pytest.raises(BackgroundError, match="Could not read the candidates file"):
+            select_background([DatasetCandidates("x", 2020, path, 10)], tmp_path / "o.parquet")
+
+    def test_candidates_files_with_columns_in_another_order(self, tmp_path: Path) -> None:
+        a = write_candidates(tmp_path / "a.parquet", {"ftw-a": "land"})
+        b = tmp_path / "b.parquet"
+        frame = gpd.read_parquet(write_candidates(b, {"ftw-b": "land"}))
+        frame[frame.columns[::-1]].to_parquet(b)
+        year_a = assigned_year("ftw-a", [2020, 2021])
+        year_b = assigned_year("ftw-b", [2020, 2021])
+        files = {year_a: a, year_b: b} if year_a != year_b else {2020: a, 2021: b}
+        datasets = [DatasetCandidates(f"x_{y}", y, f, 100) for y, f in files.items()]
+
+        result = select_background(datasets, tmp_path / "out.parquet")
+
+        frame = gpd.read_parquet(result.output_path)
+        assert frame.geometry.notna().all()
+        assert (frame["background_class"] == "land").all()
 
     def test_rejects_a_file_without_classes(self, tmp_path: Path) -> None:
         path = tmp_path / "chips.parquet"

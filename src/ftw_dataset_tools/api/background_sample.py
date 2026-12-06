@@ -4,14 +4,18 @@ The candidates of one source (one file per year, from
 :func:`~ftw_dataset_tools.api.background.find_background_candidates`) are sampled to
 about ``target_fraction`` of each year's chips (fieldsoftheworld/benchmark-data-catalog#62):
 
-* Each cell gets one year, chosen by a hash of its id over the source's years, so a
-  cell that is empty every year appears once and the years are mixed evenly. A
-  cell stays out when it is not a candidate in its year.
+* Each cell gets one year, chosen by rendezvous hashing of its id over the source's
+  years (the year with the largest hash of ``year:id``), so a cell that is empty every
+  year appears once, the years are mixed evenly, and adding a year to a source moves
+  only the cells that the new year wins (about 1 in n + 1).
+* A cell that is not a candidate in its year stays out; it is not moved to another
+  year. This favours cells that never hold a field over land that is a field in some
+  years (rotation, fallow), which is intended: they make cleaner negatives.
 * Cells listed as excluded for their year (chips of another dataset that year) stay out.
 * Each year takes land cells first, then coastal, then ocean, with ocean capped at
   the land and coastal cells taken, up to its target.
 * Within a class, cells are taken in the order of a hash of their id, so a rerun picks
-  the same cells and adding candidates does not reshuffle the ones already picked.
+  the same cells, and new candidates only displace picked cells they outrank.
 
 Hashes are sha256 of a salted chip id.
 """
@@ -96,9 +100,8 @@ def hash_key(chip_id: str, salt: str) -> int:
 
 
 def assigned_year(chip_id: str, years: Sequence[int]) -> int:
-    """The one year of ``years`` (sorted) a cell may be a background chip in."""
-    ordered = sorted(years)
-    return ordered[hash_key(chip_id, _YEAR_SALT) % len(ordered)]
+    """The one year of ``years`` a cell may be a background chip in (rendezvous hashing)."""
+    return max(years, key=lambda year: (hash_key(f"{year}:{chip_id}", _YEAR_SALT), year))
 
 
 def target_count(chip_count: int, fraction: float) -> int:
@@ -152,6 +155,8 @@ def _read_candidates(con: duckdb.DuckDBPyConnection, path: Path) -> pd.DataFrame
         ).fetchdf()
     except duckdb.BinderException as err:
         raise BackgroundError(f"{path} is not a background candidates file: {err}") from err
+    except duckdb.Error as err:
+        raise BackgroundError(f"Could not read the candidates file {path}: {err}") from err
 
 
 def _pool(
@@ -199,7 +204,7 @@ def _write_selection(
 ) -> Path:
     con.register("_picked", picked)
     columns = ", ".join(f"c.{c}" for c in CANDIDATE_COLUMNS)
-    union = " UNION ALL ".join(
+    union = " UNION ALL BY NAME ".join(
         f"SELECT '{d.dataset.replace(chr(39), chr(39) * 2)}' AS source_dataset, * "
         f"FROM read_parquet('{sql_path(d.candidates_file)}')"
         for d in datasets
