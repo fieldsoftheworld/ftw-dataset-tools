@@ -995,3 +995,71 @@ class TestMixedBboxInputs:
             f"'{tmp_path / 'out' / 'gzd=32U' / 'ftw_32U.parquet'}') ORDER BY id"
         ).fetchall()
         assert rows == [("ftw-32UPE0000", True), ("ftw-32UPE0200", True)]
+
+
+def _point_code(lon: float, lat: float) -> str:
+    """The GZD, 100km square and 1km digits ftwd computes for a point."""
+    from ftw_dataset_tools.api.ftw_grid import _square_code_sql, _true_gzd_sql, _zone_sql
+
+    zone = _zone_sql("lon", "lat")
+    epsg = f"'EPSG:' || CAST((CASE WHEN lat < 0 THEN 32700 ELSE 32600 END) + {zone} AS VARCHAR)"
+    conn = duckdb.connect()
+    conn.execute("INSTALL spatial; LOAD spatial;")
+    return conn.execute(
+        f"""SELECT {_true_gzd_sql("NULL::VARCHAR", "lon", "lat")} || {
+            _square_code_sql(zone, "ST_X(p)", "ST_Y(p)")
+        } FROM (
+            SELECT lon, lat,
+                ST_Transform(ST_Point(lon, lat), 'EPSG:4326', {epsg}, always_xy := true) AS p
+            FROM (SELECT ?::DOUBLE AS lon, ?::DOUBLE AS lat)
+        )""",
+        [lon, lat],
+    ).fetchone()[0]
+
+
+class TestZonesAndBands:
+    """GZDs, squares and digits of points, including the 32V and 31X-37X exceptions."""
+
+    @pytest.mark.parametrize(
+        ("lon", "lat", "gzd"),
+        [
+            (2.0, 60.0, "31V"),  # west of the 32V widening
+            (3.0, 60.0, "32V"),  # 32V starts at 3E
+            (11.99, 63.99, "32V"),
+            (12.0, 60.0, "33V"),
+            (5.0, 64.0, "31W"),  # the 32V widening stops at 64N
+            (5.0, 72.0, "31X"),  # 31X: 0-9E
+            (8.99, 80.0, "31X"),
+            (9.0, 80.0, "33X"),  # 33X: 9-21E (no 32X)
+            (20.99, 80.0, "33X"),
+            (21.0, 80.0, "35X"),  # 35X: 21-33E
+            (33.0, 80.0, "37X"),  # 37X: 33-42E
+            (41.99, 80.0, "37X"),
+            (42.0, 80.0, "38X"),
+            (15.0, 71.99, "33W"),  # band W ends at 72N
+            (15.0, 84.0, "33X"),  # X runs to 84N
+            (15.0, 0.0, "33N"),
+            (15.0, -0.0001, "33M"),
+            (15.0, -80.0, "33C"),
+            (-180.0, 10.0, "01P"),
+            (179.99, 10.0, "60P"),
+        ],
+    )
+    def test_gzd(self, lon: float, lat: float, gzd: str) -> None:
+        assert _point_code(lon, lat)[:3] == gzd
+
+    @pytest.mark.parametrize(
+        ("lon", "lat", "code"),
+        [
+            # Centroids of Source Coop rows whose code matches their geometry.
+            (16.3522, 64.6892, "33WWM6474"),
+            (-149.4189, -22.1327, "06KTA5050"),
+            (-77.4189, -22.1327, "18KTA5050"),
+            (-167.9277, 72.0818, "03XUA9900"),
+            (-165.0146, 72.1037, "03XVA9900"),
+            (-54.7263, -8.1944, "21LYL5093"),
+            (-55.1799, -8.2238, "21LYL0090"),
+        ],
+    )
+    def test_code(self, lon: float, lat: float, code: str) -> None:
+        assert _point_code(lon, lat) == code
