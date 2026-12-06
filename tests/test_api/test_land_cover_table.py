@@ -369,6 +369,43 @@ class TestLandCoverTable:
         assert (row["landcover_trees_pct"], row["landcover_crops_pct"]) == (50.0, 50.0)
         assert row["landcover_nodata_pct"] == 0.0
 
+    def test_hrefs_are_signed_when_opened(
+        self, tmp_path: Path, tile: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Signatures expire within the run, so each open signs (not the index, once)."""
+        signed = tmp_path / "signed.tif"
+        tile.replace(signed)
+        asked: list[str] = []
+
+        def sign(href: str) -> str:
+            asked.append(href)
+            return str(signed)
+
+        monkeypatch.setattr(land_cover, "signed_href", sign)
+        chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021)])
+        unsigned = str(tmp_path / "unsigned.tif")
+
+        run_table(chips, tmp_path / "lc.parquet", source=LocalSource({"33U": {2021: unsigned}}))
+
+        assert asked == [unsigned]
+        assert read_output(tmp_path / "lc.parquet")[(A, 2021)]["landcover_dominant"] == "Trees"
+
+    def test_the_default_source_is_indexed_unsigned(
+        self, tmp_path: Path, tile: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        made: list[dict] = []
+
+        def io_source(**kwargs: object) -> LocalSource:
+            made.append(kwargs)
+            return LocalSource({"33U": {2021: str(tile)}})
+
+        monkeypatch.setattr(land_cover, "IOLulcSource", io_source)
+        chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021)])
+
+        run_table(chips, tmp_path / "lc.parquet")
+
+        assert made == [{"sign": False}]
+
 
 class TestFailures:
     def test_a_transient_error_is_retried(
