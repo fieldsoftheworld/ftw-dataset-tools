@@ -518,6 +518,35 @@ class TestFailures:
         rows = duckdb.sql(f"SELECT id, year FROM read_parquet({[str(p) for p in parts]})")
         assert rows.fetchall() == [(A, 2021)]
 
+    @pytest.mark.parametrize("change", ["format", "manifest gone"])
+    def test_parts_from_other_code_or_settings_are_not_resumed(
+        self, tmp_path: Path, tile: Path, monkeypatch: pytest.MonkeyPatch, change: str
+    ) -> None:
+        chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021), (A, "x_2022", 2022)])
+        source = LocalSource({"33U": {2021: str(tile), 2022: str(tmp_path / "gone.tif")}})
+        output = tmp_path / "lc.parquet"
+        run_table(chips, output, source=source)  # leaves the 2021 row in the parts
+        if change == "format":
+            monkeypatch.setattr(land_cover_table, "FORMAT_VERSION", 99)
+        else:
+            (parts_dir_for(output) / land_cover_table.MANIFEST_NAME).unlink()
+
+        with pytest.raises(LandCoverTableError, match=r"can.t be resumed.*--no-resume"):
+            run_table(chips, output, source=source)
+
+        assert run_table(chips, output, source=source, resume=False).keys_resumed == 0
+
+    def test_matching_parts_are_resumed(self, tmp_path: Path, tile: Path) -> None:
+        chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021), (A, "x_2022", 2022)])
+        source = LocalSource({"33U": {2021: str(tile), 2022: str(tmp_path / "gone.tif")}})
+        output = tmp_path / "lc.parquet"
+        run_table(chips, output, source=source)
+
+        manifest = (parts_dir_for(output) / land_cover_table.MANIFEST_NAME).read_text()
+
+        assert '"source": "LocalSource"' in manifest
+        assert run_table(chips, output, source=source).keys_resumed == 1
+
     def test_no_resume_starts_over(self, tmp_path: Path, tile: Path, reads: list) -> None:
         gone = tmp_path / "gone.tif"
         chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021), (A, "x_2022", 2022)])

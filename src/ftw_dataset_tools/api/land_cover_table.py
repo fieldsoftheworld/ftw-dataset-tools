@@ -22,6 +22,7 @@ written to ``<output stem>_failures.parquet`` instead and retried by the next ru
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import time
@@ -42,6 +43,7 @@ from rasterio._err import CPLE_BaseError
 from rasterio.errors import NotGeoreferencedWarning, RasterioError
 from requests import RequestException
 
+from ftw_dataset_tools import __version__
 from ftw_dataset_tools.api import land_cover
 from ftw_dataset_tools.api.chips_io import parquet_columns
 from ftw_dataset_tools.api.geo import ensure_spatial_loaded, sql_path
@@ -96,6 +98,11 @@ ROWS_PER_PART = 20_000
 
 READ_ATTEMPTS = 4
 READ_BACKOFF_S = 2.0
+# Bump when a code change alters the values a run writes, so parts written before the
+# change are not resumed into the same output.
+FORMAT_VERSION = 1
+MANIFEST_NAME = "manifest.json"
+
 # Consecutive tasks with no chip read before the run stops: the host is down, not a chip.
 MAX_FAILED_TASKS = 20
 
@@ -425,11 +432,55 @@ def _run_task(task: _Task) -> list[_UnitResult]:
 # ---- output ---------------------------------------------------------------
 
 
+def _describe(source: land_cover.TileSource | None) -> str:
+    if source is None:
+        return f"IOLulcSource({land_cover.STAC_API_URL})"
+    if isinstance(source, land_cover.IOLulcSource):
+        return f"IOLulcSource({source.stac_url})"
+    return type(source).__qualname__
+
+
+def _manifest(source: land_cover.TileSource | None) -> dict:
+    """What decides the values in the parts; a resumed run must match it."""
+    return {
+        "format": FORMAT_VERSION,
+        "ftwd": __version__,
+        "product": land_cover.PRODUCT,
+        "source": _describe(source),
+        "columns": list(OUTPUT_COLUMNS),
+    }
+
+
+def _check_manifest(parts_dir: Path, expected: dict) -> None:
+    """Refuse to resume parts that a run with other settings or code wrote."""
+    if not any(parts_dir.glob("part-*.parquet")):
+        return
+    path = parts_dir / MANIFEST_NAME
+    try:
+        found = json.loads(path.read_text())
+    except (OSError, ValueError):
+        found = None
+    if found == expected:
+        return
+    if isinstance(found, dict):
+        changed = sorted(
+            k for k in expected.keys() | found.keys() if found.get(k) != expected.get(k)
+        )
+        why = "differ in " + ", ".join(changed)
+    else:
+        why = f"have no readable {MANIFEST_NAME}"
+    raise LandCoverTableError(
+        f"The unfinished rows in {parts_dir} {why} from this run, so they can't be resumed. "
+        "Pass --no-resume (resume=False) to start over"
+    )
+
+
 class _Writer:
     """Buffers rows and failures; writes rows as numbered parts under ``parts_dir``."""
 
-    def __init__(self, parts_dir: Path, rows_per_part: int) -> None:
+    def __init__(self, parts_dir: Path, rows_per_part: int, manifest: dict) -> None:
         self.parts_dir = parts_dir
+        self.manifest = manifest
         self.rows_per_part = rows_per_part
         self.rows: list[dict] = []
         self.failures: list[dict] = []
@@ -476,6 +527,9 @@ class _Writer:
         if not self.rows:
             return
         self.parts_dir.mkdir(parents=True, exist_ok=True)
+        manifest = self.parts_dir / MANIFEST_NAME
+        if not manifest.exists():
+            manifest.write_text(json.dumps(self.manifest, indent=2))
         path = self.parts_dir / f"part-{self._next:06d}.parquet"
         tmp = path.with_name(path.name + ".tmp")
         pq.write_table(pa.Table.from_pylist(self.rows, schema=_SCHEMA), tmp)
@@ -607,11 +661,13 @@ def _open_run(
     year_col: str,
     dataset_col: str,
     resume: bool,
+    manifest: dict,
 ) -> Iterator[_Run]:
     output_path = Path(output_file).resolve()
     parts_dir = parts_dir_for(output_path)
     if not resume and parts_dir.exists():
         shutil.rmtree(parts_dir)
+    _check_manifest(parts_dir, manifest)
     con = duckdb.connect(":memory:")
     try:
         ensure_spatial_loaded(con)
@@ -665,7 +721,8 @@ def land_cover_table(
             stay in the parts for the next run.
     """
     settings = _Settings(workers, max(1, chips_per_read), rows_per_part, max_failed_tasks)
-    with _open_run(chips_file, output_file, id_col, year_col, dataset_col, resume) as run:
+    manifest = _manifest(source)
+    with _open_run(chips_file, output_file, id_col, year_col, dataset_col, resume, manifest) as run:
         return _execute(run, source, settings, on_progress)
 
 
@@ -683,7 +740,7 @@ def _execute(
     settings: _Settings,
     on_progress: Callable[[int, int], None] | None,
 ) -> LandCoverTableResult:
-    writer = _Writer(run.parts_dir, settings.rows_per_part)
+    writer = _Writer(run.parts_dir, settings.rows_per_part, _manifest(source))
 
     def progress() -> None:
         if on_progress is not None:
