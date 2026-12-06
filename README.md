@@ -201,9 +201,10 @@ reach the output.
 where part of the chip falls outside the labelled area and its unlabelled side would be
 rasterised as background. Label collections are often sampled as separate blocks, so this
 is applied per cluster rather than once over the whole dataset. `border_gap_chips`
-(default 2) sets how wide an unlabelled gap must be, in chips, before it counts as a
-cluster edge; gaps narrower than that, and holes fully enclosed by labelled chips such as
-lakes or towns, are treated as interior. Keep it at 2 or more when `min_chip_area` is on:
+(default 2) sets the widest unlabelled gap, in chips, that still counts as interior;
+wider gaps are cluster edges. Gaps up to that width, and holes fully enclosed by labelled
+chips such as lakes or towns, are treated as interior. Each chip is measured in its own
+size, so the rule is the same at every latitude. Keep it at 2 or more when `min_chip_area` is on:
 the chips it drops along a UTM zone seam leave a gap of up to two chips.
 
 #### Class filter (optional)
@@ -461,7 +462,7 @@ Chips never cross an MGRS 100 km square or UTM zone, so those on a boundary are 
 Create chip definitions with field coverage statistics. Calculates what percentage of each grid cell is covered by field boundary polygons.
 
 ```bash
-# Fetch grid from FTW grid on Source Coop
+# Generate the FTW grid over the fields
 ftwd create-chips fields.parquet
 
 # Use local grid file
@@ -475,7 +476,8 @@ ftwd create-chips fields.parquet --reproject
 ```
 
 **Options:**
-- `--grid-file` - Local grid file (if not specified, fetches from FTW grid on Source Coop)
+- `--grid-file` - Local grid file (if not specified, the cells come from `--grid-source`)
+- `--grid-source` - Where to get the FTW grid without `--grid-file`: `dynamic` (the default) to generate the cells from MGRS math (see [Dynamic FTW grid](#dynamic-ftw-grid)), or a URL or S3 glob of a published grid such as v0.2 on Source Coop (`s3://us-west-2.opendata.source.coop/ftw/ftw-grid/v0.2/partitioned/by_gzd/gzd=*/*.parquet`)
 - `-o, --output` - Output file path (defaults to `chips_<fields_basename>.parquet`)
 - `--coverage-col` - Name for coverage column (default: `field_coverage_pct`)
 - `--min-coverage` - Exclude grid cells below this coverage percentage
@@ -484,6 +486,19 @@ ftwd create-chips fields.parquet --reproject
 - `--reproject` - Reproject both inputs to EPSG:4326 if CRS don't match
 - `--grid-geom-col`, `--fields-geom-col` - Geometry column names (auto-detected)
 - `--grid-bbox-col`, `--fields-bbox-col` - Bbox column names (auto-detected)
+
+### Dynamic FTW grid
+
+By default, ftwd generates the FTW grid cells over the fields instead of fetching them from Source Coop (`--grid-source dynamic`, or `stages.chips.grid_source: dynamic` in a `run` config). Each cell is a 2 km square of its UTM zone, aligned with the MGRS 100 km squares and clipped to its grid zone, with the Norway and Svalbard zone exceptions. The ids, cutting to `--km-size`, band-line joining and `--min-chip-area` work as with the published grid.
+
+Whole cells match the published grid to within 1 cm, and every chip kept by `--min-chip-area` gets the same 10 m raster grid. They differ where the published grid has defects:
+
+* Some GZD files have another GZD's cells under their own code (e.g. Swedish 33W cells as `ftw-33C...`). The dynamic grid gives them their own GZD.
+* The published grid covers only 754 GZDs; the dynamic grid covers all of them.
+* Some GZDs in the source lack the 1 km cells smaller than about 10<sup>-6</sup> square degrees on zone and band lines, and some 100 km square edges are a few metres off. Chips on those lines can have a different shape or pass `--min-chip-area` in only one of the two grids.
+* The published zone lines are up to 5×10<sup>-6</sup> degrees off (22 cm at 64°N), and the top of band X is about 21 m north of 84°N. This only changes cells cut by those lines.
+
+The generator is based on #18 by calebrob6.
 
 ### create-masks
 
@@ -602,6 +617,8 @@ ftwd create-ftw-grid ./mgrs_partitioned/ -o ./ftw_output/
 **Options:**
 - `-o, --output` - Output path (required for folder input)
 - `--km-size` - Grid cell size in km (default: 2). Must divide 100 evenly (1, 2, 4, 5, 10, 20, 25, 50, 100)
+
+The geometry decides where each 1km cell goes. A cell goes to the GZD its centroid lies in, even if its `GZD` column and code name another (the Source Coop MGRS grid files 06K cells under 18K, 33W under 33C, and so on). A cell whose code names another 100km square or 1km cell gets its centroid's code. If the cell its centroid lies in is already there, it's one of the source's slivers along 100km square edges (up to 0.006 km²): it's dropped, and the strip it covered, which no other cell covers, is left out of the grid (3.5 km² over the whole Source Coop grid). Such a row larger than 0.01 km² stops the command, as do `kmSQ_ID`/`EASTING`/`NORTHING` columns that disagree with the code. Folder output is partitioned by those GZDs, so one input file can feed two partitions. The command also stops if a grid cell isn't a single polygon at most 1.1 × `--km-size` across.
 
 **Output columns:**
 - `gzd` - Grid Zone Designator

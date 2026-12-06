@@ -277,7 +277,7 @@ def join_band_pieces(
         CREATE OR REPLACE TEMP TABLE _band_pairs AS
         WITH pieces AS (
             SELECT
-                rowid AS rid,
+                id,
                 CAST(regexp_extract(id, '{pattern}', 1) AS INTEGER) AS zone,
                 strpos('{_BANDS}', regexp_extract(id, '{pattern}', 2)) AS band,
                 regexp_extract(id, '{pattern}', 3) AS rest,
@@ -287,7 +287,7 @@ def join_band_pieces(
         ),
         small AS (SELECT * FROM pieces WHERE {area_expr} < {max_area}),
         pairs AS (
-            SELECT s.rid AS south, n.rid AS north, ST_Union(s.g, n.g) AS u
+            SELECT s.id AS south, n.id AS north, ST_Union(s.g, n.g) AS u
             FROM small s
             JOIN small n ON n.zone = s.zone AND n.rest = s.rest AND n.band = s.band + 1
             WHERE ST_Intersects(s.g, n.g)
@@ -305,11 +305,16 @@ def join_band_pieces(
         for name, ctype in columns.items()
         if _BBOX_STRUCT.fullmatch(ctype)
     ]
+    # Rows are matched by id, not rowid. Rowids are not stable across statements: a
+    # checkpoint after earlier deletes compacts the table and renumbers them (DuckDB
+    # checkpoints on writes to any table), and DuckDB 1.5 also gives a row whose
+    # geometry is updated a new rowid. A rowid read before the UPDATE may therefore
+    # point at another chip after it.
     conn.execute(f"""
         UPDATE "{table}" SET {", ".join(sets)}
-        FROM _band_pairs _bp WHERE "{table}".rowid = _bp.south
+        FROM _band_pairs _bp WHERE "{table}".id = _bp.south
     """)
-    conn.execute(f'DELETE FROM "{table}" WHERE rowid IN (SELECT north FROM _band_pairs)')
+    conn.execute(f'DELETE FROM "{table}" WHERE id IN (SELECT north FROM _band_pairs)')
     conn.execute("DROP TABLE _band_pairs")
     return before - conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]
 
@@ -380,20 +385,24 @@ def drop_stray_parts(
         WHERE ST_NumGeometries("{geom_col}") > 1
     """).fetchall()
     fixed: list[tuple[int, bytes]] = []
-    dropped: list[int] = []
+    dropped: list[str] = []
     for rowid, cell_id, wkb in rows:
         geom = shapely.from_wkb(bytes(wkb))
         clean = _clean_cell(cell_id, geom)
-        if clean is None:
-            dropped.append(rowid)
+        if clean is None:  # only a cell with an FTW chip id can be dropped
+            dropped.append(cell_id)
         elif not shapely.equals(clean, geom):  # a part was cut off
             fixed.append((rowid, shapely.to_wkb(clean)))
-    if dropped:
-        conn.register("_stray_drop", pa.table({"rid": pa.array(dropped, pa.int64())}))
-        conn.execute(f'DELETE FROM "{table}" WHERE rowid IN (SELECT rid FROM _stray_drop)')
-        conn.unregister("_stray_drop")
+    # The rowids read above are used in the very next write, before anything can
+    # renumber them: any later write can trigger a checkpoint that compacts the table
+    # after deletes, and DuckDB 1.5 gives a row whose geometry is updated a new rowid.
+    # The cells to drop are matched by id, which neither changes.
     if fixed:
         _replace_geometries(conn, table, geom_col, columns, fixed)
+    if dropped:
+        conn.register("_stray_drop", pa.table({"id": pa.array(dropped, pa.string())}))
+        conn.execute(f'DELETE FROM "{table}" WHERE id IN (SELECT id FROM _stray_drop)')
+        conn.unregister("_stray_drop")
     return len(fixed), len(dropped)
 
 

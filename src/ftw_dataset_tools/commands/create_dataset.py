@@ -235,7 +235,8 @@ def _selection_year(fields_file: Path, year: int | None) -> int | None:
     default=chip_borders.DEFAULT_BORDER_GAP_CHIPS,
     show_default=True,
     help=(
-        "How wide an unlabelled gap must be, in chips, before it counts as a cluster edge. "
+        "Widest unlabelled gap, in chips, that still counts as interior; wider gaps are "
+        "cluster edges. "
         "Below 2, UTM zone seams count as edges."
     ),
 )

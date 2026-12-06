@@ -18,7 +18,9 @@ filters on ``dataset`` skips most row groups. Columns, in order:
   - ``split_hash_v1``: ``block3x3-hash`` at 80/10/10 with the salt pinned here
     (``HASH_SALT``). A block's split comes from a stable hash of its id, so a location has
     the same split in every dataset and year, and new chips never move existing ones; a
-    build refuses to change a carried chip's block or hash split.
+    build refuses to change a carried chip's block or hash split. A chip renamed after
+    publication (``RENAMED_CHIPS``) keeps every split of its published id, and its block is
+    scored under the published block's id, not the ``block`` value in the table.
   - ``split_admin2_v1``, with its unit in ``unit_admin2_v1``: whole admin2 units, balanced
     to 80/10/10 of locations within each country (largest units first). A unit with any
     presence-only chip is train. A row with no admin2 name is in its admin1's unit; a row
@@ -50,7 +52,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 
-from ftw_dataset_tools.api.blocks import block_scores, chip_block_ids
+from ftw_dataset_tools.api.blocks import block_scores, chip_block_ids, mgrs_squares
 from ftw_dataset_tools.api.geo import configure_source_coop_s3, ensure_spatial_loaded, sql_path
 from ftw_dataset_tools.api.logging_config import get_logger
 
@@ -68,6 +70,45 @@ ADMIN2_SALT = "ftw-split-admin2-v1"  # never change it; a new scheme is split_ad
 # A country needs this many admin2 units to give each split one; with fewer, blocks are units.
 MIN_ADMIN2_UNITS = 3
 DEFAULT_CHIP_SIZE_KM = 2.0
+# Chip ids corrected after they were published: new id -> published id. FTW grid v0.2 gave
+# 18 cells in Vasterbotten, Sweden, band C instead of W (same digits, same geometry); grid
+# v0.3 fixes them. A renamed chip keeps the frozen splits of its published id: the previous
+# table is read with each published id under its new id and block, and split_hash_v1 scores
+# the published block (every chip in a renamed chip's block does, so the block stays whole).
+# Never remove an entry: the hash of those blocks depends on it.
+_BAND_C_TO_W = [
+    "WM6472",
+    "WM6678",
+    "WM6866",
+    "WM6868",
+    "WM6880",
+    "WM7060",
+    "WM7074",
+    "WM7078",
+    "WM7084",
+    "WM7086",
+    "XM0076",
+    "XM0276",
+    "XN1266",
+    "XN2436",
+    "XN2438",
+    "XN2634",
+    "XN2636",
+    "XN2834",
+]
+RENAMED_CHIPS = {f"ftw-33W{cell}": f"ftw-33C{cell}" for cell in _BAND_C_TO_W}
+# The columns of the previous table a build reads, and those it can't do without.
+_PREVIOUS_COLUMNS = (
+    "dataset",
+    "id",
+    "block",
+    "split_legacy",
+    "split_predefined",
+    "split_hash_v1",
+    "unit_admin2_v1",
+    "split_admin2_v1",
+)
+_PREVIOUS_REQUIRED = _PREVIOUS_COLUMNS[:6]
 # license_category, most to least permissive. The first three are open: any use, including
 # commercial, with at most attribution or share-alike.
 LICENSE_CATEGORIES = (
@@ -458,11 +499,55 @@ def _copy_dataset(item: DatasetInput, out: Path) -> None:
 def hash_splits(ids: Sequence[str], km_size: float) -> tuple[np.ndarray, np.ndarray]:
     """``(block, split_hash_v1)`` for each chip id: block3x3-hash at HASH_PERCENTS."""
     blocks = chip_block_ids(pd.Series(ids), km_size)
-    scores = block_scores(blocks, HASH_SALT).to_numpy()
+    scores = block_scores(blocks.replace(renamed_blocks(km_size)), HASH_SALT).to_numpy()
     train, val = HASH_PERCENTS[0] / 100, (HASH_PERCENTS[0] + HASH_PERCENTS[1]) / 100
     return blocks.to_numpy(), np.where(
         scores < train, "train", np.where(scores < val, "val", "test")
     )
+
+
+def renamed_blocks(km_size: float) -> dict[str, str]:
+    """Block of each renamed chip -> the block of its published id (``RENAMED_CHIPS``)."""
+    new = chip_block_ids(pd.Series(list(RENAMED_CHIPS)), km_size)
+    old = chip_block_ids(pd.Series(list(RENAMED_CHIPS.values())), km_size)
+    return dict(zip(new, old, strict=True))
+
+
+def _load_previous(con: duckdb.DuckDBPyConnection, previous: str) -> None:
+    """Table ``published``: the previous table, each renamed chip under its new id and block.
+
+    Every frozen value (split_legacy, split_predefined, split_hash_v1, the admin2 unit and
+    split) then carries to the new id as it would to an unchanged one.
+    """
+    try:
+        cols = _columns(con, previous)
+    except duckdb.Error as err:
+        raise ChipsTableError(f"can't read the previous table {previous}: {err}") from err
+    missing = [c for c in _PREVIOUS_REQUIRED if c not in cols]
+    if missing:
+        raise ChipsTableError(
+            f"can't read the previous table {previous}: it has no {', '.join(missing)}"
+        )
+    select = ", ".join(f'"{c}"' for c in _PREVIOUS_COLUMNS if c in cols)
+    con.execute(f"CREATE TABLE published AS SELECT {select} FROM read_parquet({_sql(previous)})")
+    old_ids = pd.Series(list(RENAMED_CHIPS.values()))
+    new_ids = pd.Series(list(RENAMED_CHIPS))
+    con.register(
+        "renames_df",
+        pd.DataFrame(
+            {
+                "old": old_ids,
+                "new": new_ids,
+                "old_square": mgrs_squares(old_ids),
+                "new_square": mgrs_squares(new_ids),
+            }
+        ),
+    )
+    con.execute("""
+        UPDATE published SET id = r.new,
+               block = r.new_square || substr(published.block, length(r.old_square) + 1)
+        FROM renames_df r WHERE published.id = r.old""")
+    con.unregister("renames_df")
 
 
 def _score(key: str) -> float:
@@ -600,14 +685,16 @@ def _admin2_table(con: duckdb.DuckDBPyConnection, previous: str) -> None:
                      min(h.block) AS block, bool_or(r.presence_only) AS presence_only
               FROM rows r JOIN sizes s USING (dataset)
               JOIN hashed h ON h.id = r.id AND h.km_size = s.km_size GROUP BY r.id)""").df()
-    if "split_admin2_v1" not in _columns(con, previous):
+    published = {r[0] for r in con.execute("DESCRIBE published").fetchall()}
+    missing = [c for c in ("unit_admin2_v1", "split_admin2_v1") if c not in published]
+    if missing:
         raise ChipsTableError(
-            f"the previous table {previous} has no split_admin2_v1, so the split would start "
-            f"from scratch"
+            f"the previous table {previous} has no {', '.join(missing)}, so the split would "
+            f"start from scratch"
         )
-    prev = con.execute(f"""
+    prev = con.execute("""
         SELECT id, any_value(unit_admin2_v1) AS unit, any_value(split_admin2_v1) AS split
-        FROM read_parquet({_sql(previous)}) GROUP BY id""").df()
+        FROM published GROUP BY id""").df()
     out = admin2_splits(locations, prev)
     con.register(
         "admin2_df", out.rename(columns={"unit": "unit_admin2_v1", "split": "split_admin2_v1"})
@@ -673,20 +760,16 @@ def _check_gone(con: duckdb.DuckDBPyConnection, names: set[str], drop: set[str])
 
 
 def _carry_frozen(
-    con: duckdb.DuckDBPyConnection, previous: str, inputs: list[DatasetInput], drop: set[str]
+    con: duckdb.DuckDBPyConnection, inputs: list[DatasetInput], drop: set[str]
 ) -> None:
     """Fill ``split_legacy`` from the previous table, and ``split_predefined`` for published sets.
 
     Refuses when a dataset of the previous table is not an input (its frozen splits would be
     lost), unless ``drop`` names it. Reports chips a local rebuild no longer has.
     """
-    try:
-        con.execute(
-            f"CREATE TABLE prev AS SELECT dataset, id, split_legacy, split_predefined "
-            f"FROM read_parquet({_sql(previous)})"
-        )
-    except duckdb.Error as err:
-        raise ChipsTableError(f"can't read the previous table {previous}: {err}") from err
+    con.execute(
+        "CREATE TABLE prev AS SELECT dataset, id, split_legacy, split_predefined FROM published"
+    )
     names = {item.dataset for item in inputs}
     _check_left_out(con, names, drop)
     _check_gone(con, names, drop)
@@ -725,6 +808,19 @@ def _check_values(con: duckdb.DuckDBPyConnection) -> None:
         ).fetchone()
         if bad:
             raise ChipsTableError(f"{bad[0]}: {column} has the value {bad[1]!r}")
+
+
+def _check_renamed(con: duckdb.DuckDBPyConnection) -> None:
+    """Refuse a chip still under the id it had before ``RENAMED_CHIPS`` renamed it."""
+    stale = con.execute(
+        "SELECT dataset, id FROM rows WHERE id IN (SELECT unnest(?)) ORDER BY ALL LIMIT 1",
+        [list(RENAMED_CHIPS.values())],
+    ).fetchone()
+    if stale:
+        new = {v: k for k, v in RENAMED_CHIPS.items()}[stale[1]]
+        raise ChipsTableError(
+            f"{stale[0]}: chip {stale[1]} was renamed to {new}; rebuild its chips file"
+        )
 
 
 def check_rows(con: duckdb.DuckDBPyConnection, inputs: list[DatasetInput]) -> None:
@@ -771,13 +867,12 @@ def _assemble(
     """Load the per-dataset parts, carry and check the splits, and add the derived tables."""
     files = ", ".join(_sql(str(p)) for p in parts)
     con.execute(f"CREATE TABLE rows AS SELECT * FROM read_parquet([{files}])")
-    _carry_frozen(con, previous, inputs, drop)
+    _check_renamed(con)
+    _load_previous(con, previous)
+    _carry_frozen(con, inputs, drop)
     _hash_table(con, inputs)
     check_rows(con, inputs)
-    con.execute(
-        f"CREATE TABLE prev_hash AS SELECT dataset, id, block, split_hash_v1 "
-        f"FROM read_parquet({_sql(previous)})"
-    )
+    con.execute("CREATE TABLE prev_hash AS SELECT dataset, id, block, split_hash_v1 FROM published")
     check_hash_unchanged(con)
     _admin2_table(con, previous)
 

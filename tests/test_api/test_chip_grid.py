@@ -294,6 +294,29 @@ def _rows(conn: duckdb.DuckDBPyConnection) -> dict[str, tuple]:
     return {cid: (gzd, wkt.loads(text), bbox) for cid, gzd, text, bbox in rows}
 
 
+class _MovingRowsConnection:
+    """A connection that renumbers grid_table's rows after every UPDATE and DELETE.
+
+    DuckDB 1.5 rewrites a row whose geometry is updated, and the rowids of other rows
+    can change with it (issue 147: lacuna_2021 lost 12,070 chips that way). Reversing
+    the row order makes any rowid read before a change point at another row after it.
+    """
+
+    def __init__(self, conn: duckdb.DuckDBPyConnection) -> None:
+        self._conn = conn
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._conn, name)
+
+    def execute(self, query: str, *args: object) -> duckdb.DuckDBPyConnection:
+        result = self._conn.execute(query, *args)
+        if query.lstrip().upper().startswith(("UPDATE", "DELETE")):
+            self._conn.execute(
+                "CREATE OR REPLACE TABLE grid_table AS SELECT * FROM grid_table ORDER BY rowid DESC"
+            )
+        return result
+
+
 # Pieces are joined only when both are under 99.5% of a 2 km chip.
 _MAX_AREA = 0.995 * 4_000_000
 
@@ -380,6 +403,18 @@ class TestJoinBandPieces:
         conn.execute("CREATE TABLE grid_table AS SELECT ST_Point(0, 0) AS geometry")
         assert _join(conn) == 0
 
+    def test_rows_that_move_on_update_still_join_the_right_pieces(self) -> None:
+        full, south, north = _band_line_pieces()
+        below = _to_lonlat(box(X0, 5_000_000, X0 + 2000, 5_002_000))
+        conn = _lonlat_grid(
+            {"ftw-33UWP0016": north, "ftw-33TWP0016": south, "ftw-33TWP0014": below}
+        )
+        assert _join(_MovingRowsConnection(conn)) == 1
+        rows = _rows(conn)
+        assert set(rows) == {"ftw-33TWP0016", "ftw-33TWP0014"}
+        assert rows["ftw-33TWP0016"][1].symmetric_difference(full).area < 1e-12 * full.area
+        assert rows["ftw-33TWP0014"][1].equals_exact(below, 1e-12)
+
 
 def _stray_cell() -> tuple[object, object]:
     """A 2 km cell of 33UXP and the same cell with a near-empty sliver 100 km south."""
@@ -422,6 +457,19 @@ class TestDropStrayParts:
         conn = _lonlat_grid({"ftw-42XUE9690": outside, "ftw-33UXP1098": stray})
         assert drop_stray_parts(conn, "grid_table") == (1, 1)
         assert set(_rows(conn)) == {"ftw-33UXP1098"}
+
+    def test_rows_that_move_still_get_their_own_fix(self) -> None:
+        cell, stray = _stray_cell()
+        outside = MultiPolygon([box(68.0, -0.09, 68.01, -0.07), box(40.0, 72.0, 40.04, 72.01)])
+        other = _to_lonlat(_cell(20, 20))
+        conn = _lonlat_grid(
+            {"ftw-33UXP1098": stray, "ftw-42XUE9690": outside, "ftw-33UXP2020": other}
+        )
+        assert drop_stray_parts(_MovingRowsConnection(conn), "grid_table") == (1, 1)
+        rows = _rows(conn)
+        assert set(rows) == {"ftw-33UXP1098", "ftw-33UXP2020"}
+        assert rows["ftw-33UXP1098"][1].equals_exact(cell, 1e-9)
+        assert rows["ftw-33UXP2020"][1].equals_exact(other, 1e-9)
 
     def test_copy_in_another_zone_is_cut_off_even_when_listed_first(self) -> None:
         # As in GZDs 18K, 18L and 20E of grid v0.2: an equal copy 72 degrees west.

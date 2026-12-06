@@ -130,26 +130,44 @@ def sample_grid_geoparquet(tmp_path: Path) -> Path:
     return path
 
 
+# UTM 32N easting/northing of the south-west corner of MGRS square 32UPE (near Hamburg).
+PE_ORIGIN = (600_000, 5_900_000)
+
+
+def utm_cell(easting: float, northing: float, epsg: int = 32632, size: float = 1000) -> Polygon:
+    """The lon/lat polygon of the ``size`` m UTM square whose south-west corner is given.
+
+    Its centroid's MGRS code is that of the square, so the grid keeps the code it is given.
+    """
+    from pyproj import Transformer
+
+    to_lonlat = Transformer.from_crs(epsg, 4326, always_xy=True)
+    corners = [(0, 0), (size, 0), (size, size), (0, size)]
+    return Polygon([to_lonlat.transform(easting + dx, northing + dy) for dx, dy in corners])
+
+
+def pe_cell(mgrs: str) -> Polygon:
+    """The 1km cell of a ``32UPE<ee><nn>`` code."""
+    e, n = int(mgrs[5:7]), int(mgrs[7:9])
+    return utm_cell(PE_ORIGIN[0] + e * 1000, PE_ORIGIN[1] + n * 1000)
+
+
 @pytest.fixture
 def sample_mgrs_1km_geoparquet(tmp_path: Path) -> Path:
     """Create a sample MGRS 1km GeoParquet with a single GZD.
 
     Creates 4 1km cells in GZD 32U, kmSQ ID PE, forming a 2x2 block.
     """
+    mgrs = ["32UPE0000", "32UPE0100", "32UPE0001", "32UPE0101"]
     gdf = gpd.GeoDataFrame(
         {
-            "MGRS": ["32UPE0000", "32UPE0100", "32UPE0001", "32UPE0101"],
+            "MGRS": mgrs,
             "GZD": ["32U", "32U", "32U", "32U"],
             "kmSQ_ID": ["PE", "PE", "PE", "PE"],
             "EASTING": [0, 1, 0, 1],
             "NORTHING": [0, 0, 1, 1],
         },
-        geometry=[
-            box(9.0, 48.0, 9.01, 48.01),
-            box(9.01, 48.0, 9.02, 48.01),
-            box(9.0, 48.01, 9.01, 48.02),
-            box(9.01, 48.01, 9.02, 48.02),
-        ],
+        geometry=[pe_cell(m) for m in mgrs],
         crs="EPSG:4326",
     )
     path = tmp_path / "mgrs_1km.parquet"
@@ -160,17 +178,10 @@ def sample_mgrs_1km_geoparquet(tmp_path: Path) -> Path:
 @pytest.fixture
 def sample_mgrs_1km_minimal_geoparquet(tmp_path: Path) -> Path:
     """Create MGRS 1km GeoParquet with only required columns (MGRS, GZD, geometry)."""
+    mgrs = ["32UPE0000", "32UPE0100", "32UPE0001", "32UPE0101"]
     gdf = gpd.GeoDataFrame(
-        {
-            "MGRS": ["32UPE0000", "32UPE0100", "32UPE0001", "32UPE0101"],
-            "GZD": ["32U", "32U", "32U", "32U"],
-        },
-        geometry=[
-            box(9.0, 48.0, 9.01, 48.01),
-            box(9.01, 48.0, 9.02, 48.01),
-            box(9.0, 48.01, 9.01, 48.02),
-            box(9.01, 48.01, 9.02, 48.02),
-        ],
+        {"MGRS": mgrs, "GZD": ["32U", "32U", "32U", "32U"]},
+        geometry=[pe_cell(m) for m in mgrs],
         crs="EPSG:4326",
     )
     path = tmp_path / "mgrs_1km_minimal.parquet"

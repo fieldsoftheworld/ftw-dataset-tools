@@ -15,7 +15,16 @@ from ftw_dataset_tools.commands.options import KM_SIZE, KM_SIZE_HELP
     "--grid-file",
     type=click.Path(exists=True),
     default=None,
-    help="Grid file. If not specified, fetches from FTW grid on Source Coop.",
+    help="Grid file. If not specified, the cells come from --grid-source.",
+)
+@click.option(
+    "--grid-source",
+    default=field_stats.DEFAULT_FTW_GRID_SOURCE,
+    show_default=True,
+    help=(
+        "Where to get the FTW grid when --grid-file is not given: 'dynamic' to generate the "
+        "cells from MGRS math, or a URL or S3 glob of a published grid."
+    ),
 )
 @click.option(
     "--grid-geom-col",
@@ -75,7 +84,7 @@ from ftw_dataset_tools.commands.options import KM_SIZE, KM_SIZE_HELP
     show_default=True,
     help=(
         f"{KM_SIZE_HELP} The FTW grid is cut to this size; with --grid-file it must "
-        "match that grid. Also the reference for --min-chip-area."
+        "match that grid. Also the reference for --min-chip-area and the border step."
     ),
 )
 @click.option(
@@ -97,7 +106,8 @@ from ftw_dataset_tools.commands.options import KM_SIZE, KM_SIZE_HELP
     default=field_stats.DEFAULT_BORDER_GAP_CHIPS,
     show_default=True,
     help=(
-        "How wide an unlabelled gap must be, in chips, before it counts as a cluster edge. "
+        "Widest unlabelled gap, in chips, that still counts as interior; wider gaps are "
+        "cluster edges. "
         "Below 2, UTM zone seams emptied by --min-chip-area count as edges."
     ),
 )
@@ -111,6 +121,7 @@ from ftw_dataset_tools.commands.options import KM_SIZE, KM_SIZE_HELP
 def create_chips_cmd(
     fields_file: str,
     grid_file: str | None,
+    grid_source: str,
     grid_geom_col: str | None,
     fields_geom_col: str | None,
     grid_bbox_col: str | None,
@@ -130,9 +141,9 @@ def create_chips_cmd(
     Calculates what percentage of each grid cell is covered by field boundary
     polygons using DuckDB's spatial extension.
 
-    If no grid file is provided, fetches grid cells from the FTW grid on
-    Source Cooperative, filtered by the bounds of the fields file, and cuts
-    them to --km-size (in kilometres; 2 km by default).
+    If no grid file is provided, generates the FTW grid cells over the bounds
+    of the fields file (or fetches them from --grid-source) and cuts them to
+    --km-size (in kilometres; 2 km by default).
 
     When using a local grid file, the grid and fields files must have the same
     CRS. If they don't match, use --reproject to automatically reproject both
@@ -154,8 +165,10 @@ def create_chips_cmd(
     click.echo(f"Fields file: {fields_file}")
     if grid_file:
         click.echo(f"Grid file: {grid_file}")
+    elif field_stats.is_dynamic_source(grid_source):
+        click.echo("Grid source: generated from MGRS (dynamic)")
     else:
-        click.echo("Grid source: FTW grid on Source Coop (fetching by bounds)")
+        click.echo(f"Grid source: {grid_source} (fetching by bounds)")
 
     try:
         # Show progress bar during calculation
@@ -165,6 +178,7 @@ def create_chips_cmd(
             result = field_stats.add_field_stats(
                 fields_file=fields_file,
                 grid_file=grid_file,
+                grid_source=grid_source,
                 output_file=output_file,
                 grid_geom_col=grid_geom_col,
                 fields_geom_col=fields_geom_col,
