@@ -10,6 +10,9 @@ about ``target_fraction`` of each year's chips (fieldsoftheworld/benchmark-data-
   changes a chip already chosen. A previous chip that is no longer a candidate (the
   register now has a field there) or is now excluded is kept and reported as needing
   a decision; it is left out only when asked (``drop_stale``).
+* Cells that must stay out for good (dropped stale chips, chips rejected in the visual
+  review) go into the committed exclude record (``exclude``, by year or for every year),
+  so no later run picks them again.
 * Each new cell gets one year, chosen by rendezvous hashing of its id over the source's
   years (the year with the largest hash of ``year:id``), so a cell that is empty every
   year appears once and the years are mixed evenly.
@@ -47,6 +50,9 @@ logger = get_logger(__name__)
 
 #: Share of a dataset's chips to add as background chips.
 DEFAULT_TARGET_FRACTION = 0.05
+
+#: Columns of the selection file, which is also the record a later run freezes.
+OUTPUT_COLUMNS = ("id", "source_dataset", "year", *CANDIDATE_COLUMNS, "geometry", "stale")
 
 _YEAR_SALT = "background-year"
 _ORDER_SALT = "background-order"
@@ -302,9 +308,12 @@ def _load_previous(
 ) -> list[str]:
     """Table ``_previous`` from the previous selection file; returns its columns.
 
+    The file must be this function's own earlier output (GeoParquet with every output
+    column), so a stale chip is written back, and counted, as it was recorded.
+
     Raises:
-        BackgroundError: If the file is missing, lacks ``id``, ``year`` or
-            ``source_dataset``, repeats an id, or holds a year not being selected.
+        BackgroundError: If the file is missing, lacks an output column, repeats an id,
+            or holds a year not being selected.
     """
     if path is None:
         con.execute(
@@ -315,8 +324,15 @@ def _load_previous(
     path = Path(path)
     if not path.is_file():
         raise BackgroundError(f"Previous selection not found: {path}")
-    reader = "read_csv" if path.suffix.lower() == ".csv" else "read_parquet"
-    con.execute(f"CREATE TEMP TABLE _previous AS SELECT * FROM {reader}('{sql_path(path)}')")
+    try:
+        con.execute(
+            f"CREATE TEMP TABLE _previous AS SELECT * FROM read_parquet('{sql_path(path)}')"
+        )
+    except duckdb.Error as err:
+        raise BackgroundError(
+            f"Could not read the previous selection {path} (an earlier select-background "
+            f"output): {err}"
+        ) from err
     columns = [row[0] for row in con.execute("DESCRIBE _previous").fetchall()]
     _check_previous(con, path, columns, years)
     return columns
@@ -325,9 +341,7 @@ def _load_previous(
 def _check_previous(
     con: duckdb.DuckDBPyConnection, path: Path, columns: list[str], years: Sequence[int]
 ) -> None:
-    missing = {"id", "year", "source_dataset"} - set(columns)
-    if missing:
-        raise BackgroundError(f"{path} has no {', '.join(sorted(missing))} column")
+    _check_previous_columns(path, columns)
     repeated = con.execute("SELECT count(*) - count(DISTINCT id) FROM _previous").fetchone()[0]
     if repeated:
         raise BackgroundError(f"{path} lists {repeated:,} chip ids more than once")
@@ -339,11 +353,20 @@ def _check_previous(
         )
 
 
-def _previous_for(con: duckdb.DuckDBPyConnection, year: int, columns: list[str]) -> _Previous:
-    cls = "CAST(background_class AS VARCHAR)" if "background_class" in columns else "NULL"
+def _check_previous_columns(path: Path, columns: list[str]) -> None:
+    missing = [c for c in OUTPUT_COLUMNS if c not in columns]
+    if missing:
+        raise BackgroundError(
+            f"{path} is not an earlier select-background output: it has no "
+            f"{', '.join(missing)} column"
+        )
+
+
+def _previous_for(con: duckdb.DuckDBPyConnection, year: int) -> _Previous:
     rows = con.execute(
-        f"SELECT CAST(id AS VARCHAR) AS id, CAST(source_dataset AS VARCHAR) AS source_dataset, "
-        f"{cls}::VARCHAR AS background_class FROM _previous WHERE year = ? ORDER BY id",
+        "SELECT CAST(id AS VARCHAR) AS id, CAST(source_dataset AS VARCHAR) AS source_dataset, "
+        "CAST(background_class AS VARCHAR) AS background_class FROM _previous "
+        "WHERE year = ? ORDER BY id",
         [year],
     ).fetchdf()
     ids = {row[0] for row in con.execute("SELECT CAST(id AS VARCHAR) FROM _previous").fetchall()}
@@ -370,11 +393,12 @@ def select_background(
         target_fraction: Background chips per dataset as a share of its chips.
         exclude: Chip ids to leave out, by year; ids under ``None`` are left out in
             every year.
-        previous: The previous selection (Parquet or CSV with ``id``, ``year`` and
-            ``source_dataset``; this function's output works). Its chips are kept as
-            they are and no new pick repeats one of its ids. Stale chips are written
-            with the columns the file records.
-        drop_stale: Leave the stale previous chips out instead of keeping them.
+        previous: The previous selection: this function's earlier output, the committed
+            record. Its chips are kept as they are and no new pick repeats one of its
+            ids. Stale chips are written as the file records them.
+        drop_stale: Leave the stale previous chips out instead of keeping them. A
+            dropped id is blocked only in this run: add it to the committed exclude
+            record, as for chips rejected in the visual review, to keep it out.
 
     Raises:
         BackgroundError: If the inputs are unusable (no datasets, two in one year, a
@@ -398,7 +422,7 @@ def select_background(
                 years,
                 excluded,
                 target_fraction,
-                _previous_for(con, d.year, previous_columns),
+                _previous_for(con, d.year),
                 drop_stale,
             )
             frames.append(rows)

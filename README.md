@@ -746,8 +746,8 @@ out of the region, such as islands the dataset doesn't cover; regions crossing t
 antimeridian are refused. Polygons with no class count as background. Each cell gets
 `background_class` (`land` when at least 99% of it is on land, `coastal`, or `ocean`),
 `land_pct`, `distance_to_land_km`, `source_polygons` (polygons of any class overlapping
-it), `unfiltered_coverage_pct` (the share they cover) and `distance_to_field_km` (to the
-bounding box of the nearest polygon of any class), so land far from any labelled data can
+it), `unfiltered_coverage_pct` (the share they cover) and `distance_to_field_km` (from the
+cell's centre to the bounding-box centre of the nearest polygon of any class), so land far from any labelled data can
 be dropped. Lakes outside every GAUL unit come out as `ocean`.
 
 `select-background` takes one source's candidates across its years and picks about
@@ -758,11 +758,12 @@ leave out (`id`, and `year` to leave one out in that year only), such as chips o
 datasets. The output has `id`, `source_dataset`, `year`, the candidate columns and
 `stale`.
 
-`--previous` freezes an earlier selection (its output, or a table with `id`, `year` and
-`source_dataset`): every chip in it is kept with its year, and new picks, for a year
-added to the source or to top up a target, come only from cells not in it. A previous
-chip that is no longer a candidate or is now excluded is kept with `stale` set and
-listed as needing a decision; `--drop-stale` leaves those out.
+`--previous` freezes an earlier selection (its committed output): every chip in it is
+kept with its year, and new picks, for a year added to the source or to top up a target,
+come only from cells not in it. A previous chip that is no longer a candidate or is now
+excluded is kept with `stale` set and listed as needing a decision; `--drop-stale` leaves
+those out and prints their ids. Keep the `--exclude` file committed too: chips rejected in
+the visual review and dropped stale chips go into it, so no later run picks them again.
 
 ```bash
 ftwd select-background \

@@ -315,14 +315,14 @@ class TestFrozenSelection:
 
     def test_previous_chip_keeps_its_year_against_the_hash(self, tmp_path: Path) -> None:
         classes = dict.fromkeys(ids("00", 50), "land")
-        chip = next(i for i in classes if assigned_year(i, [2020, 2021]) == 2021)
-        previous = tmp_path / "previous.csv"
-        previous.write_text(f"id,year,source_dataset\n{chip},2020,xx_2020\n")
+        datasets = self.write(tmp_path, range(2020, 2022), classes)
+        first = gpd.read_parquet(select_background(datasets, tmp_path / "a.parquet").output_path)
+        chip = first.loc[first["year"] == 2021, "id"].iloc[0]
+        first.loc[first["id"] == chip, ["year", "source_dataset"]] = [2020, "xx_2020"]
+        first.to_parquet(tmp_path / "previous.parquet")
 
         result = select_background(
-            self.write(tmp_path, range(2020, 2022), classes),
-            tmp_path / "out.parquet",
-            previous=previous,
+            datasets, tmp_path / "out.parquet", previous=tmp_path / "previous.parquet"
         )
 
         frame = selected(result.output_path)
@@ -376,19 +376,65 @@ class TestFrozenSelection:
         pd.testing.assert_frame_equal(selected(a.output_path), selected(b.output_path))
 
     @pytest.mark.parametrize(
-        ("text", "match"),
+        ("edit", "match"),
         [
-            ("id,year\na,2020\n", "no source_dataset column"),
-            ("id,year,source_dataset\na,2020,x\na,2020,x\n", "more than once"),
-            ("id,year,source_dataset\na,2019,x\n", "years without a candidates file"),
+            (lambda f: f.drop(columns="background_class"), "no background_class column"),
+            (lambda f: pd.concat([f, f.iloc[:1]]), "more than once"),
+            (lambda f: f.assign(year=2019), "years without a candidates file"),
         ],
     )
-    def test_rejects_bad_previous_files(self, tmp_path: Path, text: str, match: str) -> None:
-        previous = tmp_path / "previous.csv"
-        previous.write_text(text)
-        datasets = self.write(tmp_path, range(2020, 2021), {"a": "land"})
+    def test_rejects_bad_previous_files(self, tmp_path: Path, edit, match: str) -> None:
+        datasets = self.write(tmp_path, range(2020, 2021), {"a": "land", "b": "land"})
+        first = select_background(datasets, tmp_path / "first.parquet").output_path
+        previous = tmp_path / "previous.parquet"
+        gpd.GeoDataFrame(edit(gpd.read_parquet(first))).to_parquet(previous)
         with pytest.raises(BackgroundError, match=match):
             select_background(datasets, tmp_path / "out.parquet", previous=previous)
+
+    def test_rejects_a_csv_record(self, tmp_path: Path) -> None:
+        # A previous selection must be this command's output, geometry included.
+        previous = tmp_path / "previous.csv"
+        previous.write_text("id,year,source_dataset\na,2020,xx_2020\n")
+        datasets = self.write(tmp_path, range(2020, 2021), {"a": "land"})
+        with pytest.raises(BackgroundError, match="Could not read the previous selection"):
+            select_background(datasets, tmp_path / "out.parquet", previous=previous)
+
+    def test_stale_chips_count_toward_the_totals(self, tmp_path: Path) -> None:
+        classes = dict.fromkeys(ids("00", 40), "land")
+        first = select_background(
+            self.write(tmp_path, range(2020, 2021), classes), tmp_path / "first.parquet"
+        )
+        gone = selected(first.output_path)["id"].iloc[0]
+        datasets = self.write(
+            tmp_path, range(2020, 2021), {i: c for i, c in classes.items() if i != gone}
+        )
+
+        result = select_background(datasets, tmp_path / "out.parquet", previous=first.output_path)
+
+        assert result.datasets[0].selected["land"] == 40
+        assert result.total == len(selected(result.output_path)) == 40
+
+    def test_dropped_chip_in_the_exclude_record_is_never_picked_again(self, tmp_path: Path) -> None:
+        classes = dict.fromkeys(ids("00", 40), "land")
+        full = self.write(tmp_path, range(2020, 2021), classes)
+        first = select_background(full, tmp_path / "first.parquet")
+        gone = selected(first.output_path)["id"].iloc[0]
+        (tmp_path / "less").mkdir()
+        less = self.write(
+            tmp_path / "less", range(2020, 2021), {i: c for i, c in classes.items() if i != gone}
+        )
+        second = select_background(
+            less, tmp_path / "second.parquet", previous=first.output_path, drop_stale=True
+        )
+        assert gone not in set(selected(second.output_path)["id"])
+
+        # The cell is a candidate again (the field went), but the record keeps it out.
+        third = select_background(
+            full, tmp_path / "third.parquet", previous=second.output_path, exclude={None: {gone}}
+        )
+        assert gone not in set(selected(third.output_path)["id"])
+        again = select_background(full, tmp_path / "fourth.parquet", previous=second.output_path)
+        assert gone in set(selected(again.output_path)["id"])  # without the record it returns
 
     def test_missing_previous_file(self, tmp_path: Path) -> None:
         datasets = self.write(tmp_path, range(2020, 2021), {"a": "land"})

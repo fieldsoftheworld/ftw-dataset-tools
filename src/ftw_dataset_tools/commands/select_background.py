@@ -42,8 +42,9 @@ from ftw_dataset_tools.api.background import BackgroundError
     type=click.Path(exists=True, dir_okay=False),
     default=None,
     help=(
-        "Parquet or CSV of chip ids to leave out (chips of other datasets): column id, "
-        "and year to leave an id out in that year only."
+        "Parquet or CSV of chip ids to leave out: column id, and year to leave an id out "
+        "in that year only. Keep it committed: chips of other datasets, chips rejected "
+        "in review and dropped stale chips go here so no later run picks them."
     ),
 )
 @click.option(
@@ -52,8 +53,8 @@ from ftw_dataset_tools.api.background import BackgroundError
     type=click.Path(exists=True, dir_okay=False),
     default=None,
     help=(
-        "The previous selection (this command's output, or Parquet/CSV with id, year and "
-        "source_dataset). Its chips are kept as they are; new picks never repeat its ids."
+        "The previous selection (this command's earlier output). Its chips are kept as "
+        "they are; new picks never repeat its ids."
     ),
 )
 @click.option(
@@ -76,6 +77,13 @@ def select_background_cmd(
     then takes land cells, then coastal, then ocean (no more ocean than land
     and coastal together), up to --target-fraction of its chips. Reruns pick
     the same cells.
+
+    With --previous the selection is frozen: every previous chip is kept with
+    its year, and new picks (a new year, or a top-up) come only from other
+    cells. Previous chips that are no longer candidates or are now excluded
+    are listed as needing a decision and kept, unless --drop-stale. Add the
+    ids dropped with --drop-stale, and chips rejected in review, to the
+    --exclude file so they stay out of later runs.
 
     \b
     Example:
@@ -114,6 +122,17 @@ def _report_decisions(result: background_sample.SelectionResult, drop_stale: boo
     action = "left out" if drop_stale else "kept"
     for chip_id, year, reason in result.needs_decision:
         click.echo(f"Needs a decision: {chip_id} ({year}) is {reason}; {action}")
+    if drop_stale:
+        _list_dropped(result)
+
+
+def _list_dropped(result: background_sample.SelectionResult) -> None:
+    """The dropped ids as exclude-file rows, so they can be added to the committed record."""
+    if not result.needs_decision:
+        return
+    click.echo("Add the ids left out to the --exclude file to keep them out of later runs:")
+    for chip_id, year, _ in result.needs_decision:
+        click.echo(f"{chip_id},{year}")
 
 
 # Alias for registration
