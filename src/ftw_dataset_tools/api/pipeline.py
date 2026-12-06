@@ -18,7 +18,7 @@ convention, so any stage can be re-run on its own as long as its inputs exist:
 from __future__ import annotations
 
 import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -27,6 +27,7 @@ import duckdb
 
 from ftw_dataset_tools.api import (
     admin_names,
+    background_chips,
     boundaries,
     chip_fields,
     chips_io,
@@ -203,6 +204,8 @@ class PipelineContext:
     splits_result: splits.CreateSplitsResult | None = None
     boundaries_result: boundaries.CreateBoundariesResult | None = None
     masks_results: dict[str, masks.CreateMasksResult] = field(default_factory=dict)
+    # Background chips whose masks hold field pixels (stages.chips.background_cells).
+    labelled_background_chips: list[str] = field(default_factory=list)
     stac_result: stac.STACGenerationResult | None = None
     selection_result: Any = None
     download_result: Any = None
@@ -836,35 +839,67 @@ def _subset_local_grid(ctx: PipelineContext, grid_file: str) -> str:
         conn.close()
 
 
-def stage_chips(ctx: PipelineContext) -> None:
-    """Create chips with field coverage statistics."""
-    _require(ctx.field_polygons_path, stage="chips", produced_by=ctx.field_polygons_producer)
-    _require_hidden_fields_match(ctx, stage="chips")
+def _chips_grid(ctx: PipelineContext) -> tuple[str | None, str]:
+    """The local grid file (or None) and the remote grid source the chips stage reads."""
     chips_cfg = ctx.config.stages.chips
-    grid_file = chips_cfg.grid_file
     grid_source = chips_cfg.grid_source or field_stats.DEFAULT_FTW_GRID_SOURCE
+    if chips_cfg.background_cells:
+        # The selection is the grid, whole: cutting it to the fields' bounds as below
+        # would drop the offshore cells.
+        try:
+            grid = background_chips.write_background_grid(
+                chips_cfg.background_cells,
+                ctx.effective_year,
+                ctx.output_dir / f"{ctx.field_dataset}_grid.parquet",
+                dataset=ctx.field_dataset,
+            )
+        except background_chips.BackgroundCellsError as err:
+            raise StageInputError(str(err)) from err
+        return str(grid.path), grid_source
+    grid_file = chips_cfg.grid_file
     if grid_file:
         logger.info(f"Using local FTW grid: {grid_file}")
         grid_file = _subset_local_grid(ctx, grid_file)
     elif chips_cfg.grid_source:
         logger.info(f"Using grid source: {grid_source}")
+    return grid_file, grid_source
+
+
+def stage_chips(ctx: PipelineContext) -> None:
+    """Create chips with field coverage statistics."""
+    _require(ctx.field_polygons_path, stage="chips", produced_by=ctx.field_polygons_producer)
+    _require_hidden_fields_match(ctx, stage="chips")
+    chips_cfg = ctx.config.stages.chips
+    background = chips_cfg.background_cells is not None
+    grid_file, grid_source = _chips_grid(ctx)
     logger.info("Creating chips with field coverage statistics...")
     ctx.chips_result = field_stats.add_field_stats(
         fields_file=str(ctx.field_polygons_path),
         grid_file=grid_file,
         grid_source=grid_source,
         output_file=str(ctx.chips_path),
-        min_coverage=ctx.config.stages.chips.min_coverage,
-        min_chip_area=chips_cfg.min_chip_area if chips_cfg.min_chip_area > 0 else None,
+        min_coverage=chips_cfg.min_coverage,
+        # Selected cells passed the size check when they were found.
+        min_chip_area=chips_cfg.min_chip_area
+        if chips_cfg.min_chip_area > 0 and not background
+        else None,
         km_size=chips_cfg.km_size,
-        drop_border_chips=ctx.config.stages.chips.drop_border_chips,
-        border_gap_chips=ctx.config.stages.chips.border_gap_chips,
+        drop_border_chips=chips_cfg.drop_border_chips,
+        border_gap_chips=chips_cfg.border_gap_chips,
         batch_size=chips_cfg.coverage_batch_size,
     )
     logger.info(
         f"Created chips: {ctx.chips_result.total_cells:,} cells, "
         f"{ctx.chips_result.cells_with_coverage:,} with coverage"
     )
+    if background:
+        dropped = background_chips.drop_cells_with_fields(ctx.chips_path)
+        if dropped:
+            ctx.chips_result = replace(
+                ctx.chips_result,
+                total_cells=ctx.chips_result.total_cells - len(dropped),
+                cells_with_coverage=ctx.chips_result.cells_with_coverage - len(dropped),
+            )
     extent_file = ctx.config.stages.masks.label_extent
     if extent_file is not None:
         ctx.label_extent_result = label_extent.apply_label_extent(ctx.chips_path, extent_file)
@@ -914,7 +949,10 @@ def _add_admin_names(ctx: PipelineContext) -> None:
     if not ctx.config.stages.chips.admin_names:
         admin_names.drop_admin_names(ctx.chips_path)
         return
-    admin_names.add_admin_names(ctx.chips_path)
+    # Background chips include ocean cells, which touch no unit; the nearest one lets
+    # the admin2 split place them.
+    nearest = ctx.config.stages.chips.background_cells is not None
+    admin_names.add_admin_names(ctx.chips_path, nearest=nearest)
 
 
 def _add_land_cover(ctx: PipelineContext) -> None:
@@ -1109,6 +1147,14 @@ def stage_masks(ctx: PipelineContext) -> None:
         ctx.masks_results[subdir_by_type[mask_type]] = mask_result
         logger.info(f"Created {mask_result.total_created} {mask_type.value} masks")
         _log_skipped_masks(mask_type, mask_result)
+
+    if ctx.config.stages.chips.background_cells is not None:
+        ctx.labelled_background_chips = background_chips.warn_labelled_chips(
+            (item_id, path)
+            for item_id, chip_dir in chip_dirs.items()
+            for path in sorted(chip_dir.glob(f"{item_id}_*.tif"))
+            if any(path.stem.endswith(t.value) for t in requested_types)
+        )
 
     if masks_cfg.field_vectors:
         _write_chip_fields(ctx, masks_cfg, chip_dirs.values())

@@ -16,12 +16,19 @@ by an experiment.
 * Cells that must stay out for good (dropped stale chips, chips rejected in the visual
   review) go into the committed exclude record (``exclude``, by year or for every year),
   so no later run picks them again.
-* Each new cell gets one year, chosen by rendezvous hashing of its id over the source's
-  years (the year with the largest hash of ``year:id``), so a cell that is empty every
-  year appears once and the years are mixed evenly.
-* A cell that is not a candidate in its year stays out; it is not moved to another
-  year. This favours cells that never hold a field over land that is a field in some
-  years (rotation, fallow), which is intended: they make cleaner negatives.
+* Each new cell gets one year, chosen by rendezvous hashing of its id over the years of
+  the source's datasets that cover it (the year with the largest hash of ``year:id``),
+  so a cell that is empty every year appears once and the years are mixed evenly. A
+  dataset covers every cell unless it has a coverage file (the cells of its region,
+  from ``find_background_candidates(region_cells_file=...)``): datasets of one source
+  can then have different regions, such as a national register and regional ones of
+  another year. Where several datasets of the chosen year cover a cell, a second hash
+  (of ``dataset:id``) gives it to one of them.
+* A cell is taken only if it is a candidate of every dataset covering it, in every
+  year: a background chip has no field in any register of its source that covers it
+  (land that is a field in some years, rotation or fallow, stays out), and a cell that
+  is not a candidate in its own year is not moved to another year. A previous chip with
+  a field in a covering dataset is stale.
 * Cells listed as excluded for their year (chips of another dataset that year) stay out.
 * Each year takes land cells first, then coastal, then ocean, with ocean capped at
   the land and coastal cells, up to its target if there is one; previous chips count
@@ -46,7 +53,7 @@ from ftw_dataset_tools.api.geo import ensure_spatial_loaded, sql_path, write_geo
 from ftw_dataset_tools.api.logging_config import get_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Collection, Iterable, Mapping, Sequence
 
     import pandas as pd
 
@@ -56,17 +63,23 @@ logger = get_logger(__name__)
 OUTPUT_COLUMNS = ("id", "source_dataset", "year", *CANDIDATE_COLUMNS, "geometry", "stale")
 
 _YEAR_SALT = "background-year"
+_DATASET_SALT = "background-dataset"
 _ORDER_SALT = "background-order"
 
 
 @dataclass(frozen=True)
 class DatasetCandidates:
-    """One dataset (a source in one year): its candidates file and its chip count."""
+    """One dataset of a source: its year, candidates file and chip count.
+
+    ``coverage_file`` lists the cells of the dataset's region (column ``id``); None
+    when the dataset covers the source's whole region.
+    """
 
     dataset: str
     year: int
     candidates_file: Path
     chip_count: int
+    coverage_file: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -132,6 +145,53 @@ def assigned_year(chip_id: str, years: Sequence[int]) -> int:
     return max(years, key=lambda year: (hash_key(f"{year}:{chip_id}", _YEAR_SALT), year))
 
 
+class Owners:
+    """Which dataset of a source each cell may be a background chip of."""
+
+    def __init__(
+        self,
+        datasets: Sequence[DatasetCandidates],
+        coverage: Mapping[str, set[str]],
+        candidates: Mapping[str, set[str]] | None = None,
+    ):
+        self._datasets = sorted(datasets, key=lambda d: (d.year, d.dataset))
+        self._coverage = coverage
+        self._candidates = candidates
+
+    def fields_in(self, chip_id: str) -> list[str]:
+        """The datasets covering the cell that have a field in it (it is not their candidate).
+
+        Empty when the candidates of every dataset are not known.
+        """
+        if self._candidates is None:
+            return []
+        return [
+            d.dataset
+            for d in self.covering(chip_id)
+            if chip_id not in self._candidates.get(d.dataset, set())
+        ]
+
+    def covering(self, chip_id: str) -> list[DatasetCandidates]:
+        """The datasets whose region holds the cell."""
+        return [
+            d
+            for d in self._datasets
+            if d.dataset not in self._coverage or chip_id in self._coverage[d.dataset]
+        ]
+
+    def uncovered(self, d: DatasetCandidates, chip_ids: Iterable[str]) -> list[str]:
+        """The ids of ``d``'s candidates that its own coverage leaves out."""
+        coverage = self._coverage.get(d.dataset)
+        return [] if coverage is None else [i for i in chip_ids if i not in coverage]
+
+    def owner(self, chip_id: str) -> str:
+        """The dataset the cell goes to: computed over every dataset covering it."""
+        covering = self.covering(chip_id)
+        year = assigned_year(chip_id, sorted({d.year for d in covering}))
+        same_year = [d.dataset for d in covering if d.year == year]
+        return max(same_year, key=lambda name: (hash_key(f"{name}:{chip_id}", _DATASET_SALT), name))
+
+
 def target_count(chip_count: int, fraction: float | None) -> int | None:
     """Background chips wanted for a dataset of ``chip_count`` chips (rounded half up).
 
@@ -170,9 +230,10 @@ def _check(datasets: Sequence[DatasetCandidates], target_fraction: float | None)
     if not datasets:
         raise BackgroundError("No candidates to select from")
     _check_fraction(target_fraction)
-    _check_years([d.year for d in datasets])
+    _check_names([d.dataset for d in datasets])
     for d in datasets:
         _check_dataset(d)
+    _check_coverage(datasets)
 
 
 def _check_fraction(fraction: float | None) -> None:
@@ -180,9 +241,21 @@ def _check_fraction(fraction: float | None) -> None:
         raise BackgroundError(f"The target fraction must be in (0, 1], got {fraction}")
 
 
-def _check_years(years: list[int]) -> None:
-    if len(set(years)) != len(years):
-        raise BackgroundError(f"One dataset per year, got years {sorted(years)}")
+def _check_coverage(datasets: Sequence[DatasetCandidates]) -> None:
+    """All datasets have a coverage file or none: one without would cover every cell, so
+    a cell outside its candidates would count as a field in it."""
+    without = [d.dataset for d in datasets if d.coverage_file is None]
+    if without and len(without) < len(datasets):
+        raise BackgroundError(
+            f"Coverage files for some datasets but not for {', '.join(without)}: give every "
+            "dataset of the source one, or none"
+        )
+
+
+def _check_names(names: list[str]) -> None:
+    repeated = sorted({n for n in names if names.count(n) > 1})
+    if repeated:
+        raise BackgroundError(f"Each dataset once, got {', '.join(repeated)} more than once")
 
 
 def _check_dataset(d: DatasetCandidates) -> None:
@@ -190,12 +263,14 @@ def _check_dataset(d: DatasetCandidates) -> None:
         raise BackgroundError(f"{d.dataset}: chip count must be at least 0")
     if not Path(d.candidates_file).is_file():
         raise BackgroundError(f"{d.dataset}: candidates file not found: {d.candidates_file}")
+    if d.coverage_file is not None and not Path(d.coverage_file).is_file():
+        raise BackgroundError(f"{d.dataset}: coverage file not found: {d.coverage_file}")
 
 
 def _read_candidates(con: duckdb.DuckDBPyConnection, path: Path) -> pd.DataFrame:
     try:
         return con.execute(
-            f"SELECT id, background_class FROM read_parquet('{sql_path(path)}')"
+            f"SELECT CAST(id AS VARCHAR) AS id, background_class FROM read_parquet('{sql_path(path)}')"
         ).fetchdf()
     except duckdb.BinderException as err:
         raise BackgroundError(f"{path} is not a background candidates file: {err}") from err
@@ -203,11 +278,42 @@ def _read_candidates(con: duckdb.DuckDBPyConnection, path: Path) -> pd.DataFrame
         raise BackgroundError(f"Could not read the candidates file {path}: {err}") from err
 
 
+def _read_coverage(con: duckdb.DuckDBPyConnection, d: DatasetCandidates) -> set[str]:
+    path = Path(d.coverage_file)
+    reader = "read_csv" if path.suffix.lower() == ".csv" else "read_parquet"
+    try:
+        rows = con.execute(
+            f"SELECT DISTINCT CAST(id AS VARCHAR) FROM {reader}('{sql_path(path)}')"
+        ).fetchall()
+    except duckdb.Error as err:
+        raise BackgroundError(
+            f"{d.dataset}: could not read the coverage file {path} (column id): {err}"
+        ) from err
+    return {row[0] for row in rows}
+
+
 def _pool(
-    candidates: pd.DataFrame, year: int, years: Sequence[int], excluded: Collection[str]
+    candidates: pd.DataFrame, d: DatasetCandidates, owners: Owners, excluded: Collection[str]
 ) -> pd.DataFrame:
-    """The candidates whose year is ``year`` and that are not excluded."""
-    mine = [assigned_year(i, years) == year for i in candidates["id"]]
+    """The candidates that go to dataset ``d``, that no covering dataset has a field in
+    (in any year), and that are not excluded.
+
+    Raises:
+        BackgroundError: If ``d``'s coverage leaves out some of its candidates (a stale
+            or foreign coverage file), as the cell's owner would then be ambiguous.
+    """
+    uncovered = owners.uncovered(d, candidates["id"])
+    if uncovered:
+        raise BackgroundError(
+            f"{d.dataset}: {len(uncovered):,} candidates are not in its coverage file "
+            f"(e.g. {uncovered[0]}); write both from the same background-candidates run"
+        )
+    # A boolean Series: an empty list would select columns, not rows.
+    mine = (
+        candidates["id"]
+        .map(lambda i: owners.owner(i) == d.dataset and not owners.fields_in(i))
+        .astype(bool)
+    )
     pool = candidates[mine]
     return pool[~pool["id"].isin(excluded)]
 
@@ -221,16 +327,19 @@ class _Previous:
 
 
 def _carry(
-    previous: _Previous, candidates: pd.DataFrame, excluded: Collection[str]
+    previous: _Previous, candidates: pd.DataFrame, excluded: Collection[str], owners: Owners
 ) -> tuple[pd.DataFrame, list[tuple[str, str]]]:
     """The previous chips with their current class and a ``stale`` flag, and the reasons."""
     rows = previous.rows.drop(columns="background_class").merge(candidates, on="id", how="left")
     reasons = []
     for chip_id, cls in zip(rows["id"], rows["background_class"], strict=True):
+        fields = owners.fields_in(chip_id)
         if chip_id in excluded:
             reasons.append((chip_id, "excluded"))
         elif not isinstance(cls, str):
             reasons.append((chip_id, "no longer a candidate"))
+        elif fields:
+            reasons.append((chip_id, f"a field in {', '.join(fields)}"))
     stale_ids = {i for i, _ in reasons}
     rows = rows.assign(stale=rows["id"].isin(stale_ids))
     old_class = previous.rows.set_index("id")["background_class"]
@@ -244,9 +353,9 @@ def _counts(frame: pd.DataFrame) -> dict[str, int]:
 
 
 def _select_dataset(
-    con: duckdb.DuckDBPyConnection,
+    candidates: pd.DataFrame,
     d: DatasetCandidates,
-    years: Sequence[int],
+    owners: Owners,
     excluded: Collection[str],
     fraction: float | None,
     previous: _Previous,
@@ -254,11 +363,10 @@ def _select_dataset(
 ) -> tuple[pd.DataFrame, DatasetSelection]:
     import pandas as pd
 
-    candidates = _read_candidates(con, Path(d.candidates_file))
-    carried, reasons = _carry(previous, candidates, excluded)
+    carried, reasons = _carry(previous, candidates, excluded, owners)
     if drop_stale:
         carried = carried[~carried["stale"]]
-    pool = _pool(candidates, d.year, years, excluded)
+    pool = _pool(candidates, d, owners, excluded)
     pool = pool[~pool["id"].isin(previous.all_ids)]
     target = target_count(d.chip_count, fraction)
     new = take(pool, target, _counts(carried)).assign(source_dataset=d.dataset, stale=False)
@@ -288,7 +396,8 @@ def _write_selection(
     con.register("_picked", picked)
     columns = ", ".join(f"c.{c}" for c in CANDIDATE_COLUMNS)
     union = " UNION ALL BY NAME ".join(
-        f"SELECT {int(d.year)} AS _year, * FROM read_parquet('{sql_path(d.candidates_file)}')"
+        f"SELECT '{_sql_text(d.dataset)}' AS _dataset, * "
+        f"FROM read_parquet('{sql_path(d.candidates_file)}')"
         for d in datasets
     )
     stale = _stale_query(previous_columns) if picked["stale"].any() else ""
@@ -296,7 +405,7 @@ def _write_selection(
         SELECT id, source_dataset, year, {", ".join(CANDIDATE_COLUMNS)}, geometry, stale
         FROM (
             SELECT p.id, p.source_dataset, p.year, p.stale, {columns}, c.geometry
-            FROM _picked p JOIN ({union}) c ON c.id = p.id AND c._year = p.year
+            FROM _picked p JOIN ({union}) c ON c.id = p.id AND c._dataset = p.source_dataset
             WHERE NOT p.stale
             {stale}
         )
@@ -305,6 +414,10 @@ def _write_selection(
         return write_geoparquet(output_path, conn=con, query=query)
     finally:
         con.unregister("_picked")
+
+
+def _sql_text(value: str) -> str:
+    return value.replace("'", "''")
 
 
 def _stale_query(previous_columns: Collection[str]) -> str:
@@ -317,7 +430,7 @@ def _stale_query(previous_columns: Collection[str]) -> str:
 
 
 def _load_previous(
-    con: duckdb.DuckDBPyConnection, path: str | Path | None, years: Sequence[int]
+    con: duckdb.DuckDBPyConnection, path: str | Path | None, datasets: Sequence[DatasetCandidates]
 ) -> list[str]:
     """Table ``_previous`` from the previous selection file; returns its columns.
 
@@ -326,7 +439,7 @@ def _load_previous(
 
     Raises:
         BackgroundError: If the file is missing, lacks an output column, repeats an id,
-            or holds a year not being selected.
+            or holds a dataset or year not being selected.
     """
     if path is None:
         con.execute(
@@ -347,22 +460,29 @@ def _load_previous(
             f"output): {err}"
         ) from err
     columns = [row[0] for row in con.execute("DESCRIBE _previous").fetchall()]
-    _check_previous(con, path, columns, years)
+    _check_previous(con, path, columns, datasets)
     return columns
 
 
 def _check_previous(
-    con: duckdb.DuckDBPyConnection, path: Path, columns: list[str], years: Sequence[int]
+    con: duckdb.DuckDBPyConnection,
+    path: Path,
+    columns: list[str],
+    datasets: Sequence[DatasetCandidates],
 ) -> None:
     _check_previous_columns(path, columns)
     repeated = con.execute("SELECT count(*) - count(DISTINCT id) FROM _previous").fetchone()[0]
     if repeated:
         raise BackgroundError(f"{path} lists {repeated:,} chip ids more than once")
-    recorded = con.execute("SELECT list(DISTINCT year ORDER BY year) FROM _previous").fetchone()[0]
-    other = sorted(set(recorded or ()) - set(years))
+    recorded = con.execute(
+        "SELECT list(DISTINCT (CAST(source_dataset AS VARCHAR), year)) FROM _previous"
+    ).fetchone()[0]
+    known = {(d.dataset, d.year) for d in datasets}
+    other = sorted(f"{n} {y}" for n, y in map(_pair, recorded or ()) if (n, y) not in known)
     if other:
         raise BackgroundError(
-            f"{path} has chips in years without a candidates file: {other}; pass every year"
+            f"{path} has chips of datasets without a candidates file: {', '.join(other)}; "
+            "pass every dataset of the source"
         )
 
 
@@ -375,12 +495,18 @@ def _check_previous_columns(path: Path, columns: list[str]) -> None:
         )
 
 
-def _previous_for(con: duckdb.DuckDBPyConnection, year: int) -> _Previous:
+def _pair(row) -> tuple[str, int]:
+    """(dataset, year) from a DuckDB struct, which comes back as a dict or a tuple."""
+    values = list(row.values()) if isinstance(row, dict) else list(row)
+    return str(values[0]), int(values[1])
+
+
+def _previous_for(con: duckdb.DuckDBPyConnection, dataset: str) -> _Previous:
     rows = con.execute(
         "SELECT CAST(id AS VARCHAR) AS id, CAST(source_dataset AS VARCHAR) AS source_dataset, "
         "CAST(background_class AS VARCHAR) AS background_class FROM _previous "
-        "WHERE year = ? ORDER BY id",
-        [year],
+        "WHERE CAST(source_dataset AS VARCHAR) = ? ORDER BY id",
+        [dataset],
     ).fetchdf()
     ids = {row[0] for row in con.execute("SELECT CAST(id AS VARCHAR) FROM _previous").fetchall()}
     return _Previous(rows=rows, all_ids=frozenset(ids))
@@ -398,8 +524,8 @@ def select_background(
     """Write the background chips selected from one source's candidates across its years.
 
     Args:
-        datasets: The source's datasets, one per year; their years are the years the
-            cells are spread over.
+        datasets: The source's datasets; a cell's year is picked from the years of
+            those that cover it (all, unless they have coverage files).
         output_file: GeoParquet of the selected cells: ``id``, ``source_dataset``,
             ``year``, the candidate columns, ``geometry`` and ``stale`` (a previous
             chip that is no longer a candidate or is now excluded).
@@ -417,34 +543,42 @@ def select_background(
 
     Raises:
         BackgroundError: If the inputs are unusable (no datasets, two in one year, a
-            missing or malformed candidates or previous file, a fraction outside (0, 1]).
+            missing or malformed candidates, coverage or previous file, a fraction
+            outside (0, 1]).
     """
     import pandas as pd
 
     _check(datasets, target_fraction)
     exclude = exclude or {}
-    years = sorted(d.year for d in datasets)
     con = duckdb.connect(":memory:")
     try:
         ensure_spatial_loaded(con)
-        previous_columns = _load_previous(con, previous, years)
+        coverage = {d.dataset: _read_coverage(con, d) for d in datasets if d.coverage_file}
+        frames_by_dataset = {
+            d.dataset: _read_candidates(con, Path(d.candidates_file)) for d in datasets
+        }
+        candidate_ids = {name: set(frame["id"]) for name, frame in frames_by_dataset.items()}
+        owners = Owners(datasets, coverage, candidate_ids)
+        previous_columns = _load_previous(con, previous, datasets)
         frames, selections = [], []
-        for d in sorted(datasets, key=lambda d: d.year):
+        for d in sorted(datasets, key=lambda d: (d.year, d.dataset)):
             excluded = set(exclude.get(d.year, ())) | set(exclude.get(None, ()))
             rows, selection = _select_dataset(
-                con,
+                frames_by_dataset[d.dataset],
                 d,
-                years,
+                owners,
                 excluded,
                 target_fraction,
-                _previous_for(con, d.year),
+                _previous_for(con, d.dataset),
                 drop_stale,
             )
             frames.append(rows)
             selections.append(selection)
-        output_path = _write_selection(
-            con, datasets, pd.concat(frames), Path(output_file), previous_columns
-        )
+        picked = pd.concat(frames)
+        repeated = sorted(set(picked["id"][picked["id"].duplicated()]))
+        if repeated:  # a guard: ownership and the frozen ids should make this impossible
+            raise BackgroundError(f"{len(repeated):,} cells picked twice, e.g. {repeated[0]}")
+        output_path = _write_selection(con, datasets, picked, Path(output_file), previous_columns)
     finally:
         con.close()
     return SelectionResult(output_path=output_path, datasets=tuple(selections))

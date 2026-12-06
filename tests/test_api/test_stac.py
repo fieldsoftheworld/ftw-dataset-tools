@@ -1809,6 +1809,36 @@ class TestChipsPathEscaping:
         assert chips[0].properties["ftw:split"] == "test"
 
 
+class TestBackgroundChipProperties:
+    def test_background_and_nearest_admin_columns_reach_the_item(self, tmp_path: Path) -> None:
+        import geopandas as gpd
+        from shapely.geometry import box
+
+        from ftw_dataset_tools.api.stac import _extract_chips_info
+
+        chips_path = tmp_path / "bg_chips.parquet"
+        gpd.GeoDataFrame(
+            {
+                "id": ["ftw-32VNH0101", "ftw-32VNH0102"],
+                "field_coverage_pct": [0.0, 0.0],
+                "background": [True, True],
+                "source_dataset": ["dk_2023", "dk_2023"],
+                "background_class": ["ocean", "land"],
+                "admin_nearest_km": [1.25, None],
+            },
+            geometry=[box(0, 0, 1, 1), box(1, 0, 2, 1)],
+            crs="EPSG:4326",
+        ).to_parquet(chips_path)
+
+        sea, land = _extract_chips_info(chips_path, year=2023)
+
+        assert sea.properties["ftw:background"] is True
+        assert sea.properties["ftw:source_dataset"] == "dk_2023"
+        assert sea.properties["ftw:background_class"] == "ocean"
+        assert sea.properties["ftw:admin_nearest_km"] == 1.25
+        assert "ftw:admin_nearest_km" not in land.properties
+
+
 RENDER_SCHEMA_URI = "https://stac-extensions.github.io/render/v2.0.0/schema.json"
 MEDIA_TYPE_COG = "image/tiff; application=geotiff; profile=cloud-optimized"
 CHIP_ID = "ftw-33UXP0410_2024"

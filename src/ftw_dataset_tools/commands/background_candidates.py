@@ -66,6 +66,17 @@ from ftw_dataset_tools.commands.options import KM_SIZE, KM_SIZE_HELP
     help="FTW grid to take the cells from: 'dynamic' to generate them, or a URL or S3 glob of a published grid.",
 )
 @click.option(
+    "--region-cells",
+    "region_cells_file",
+    type=click.Path(dir_okay=False),
+    default=None,
+    help=(
+        "Also write the ids of every cell in the region, with or without a field "
+        "(Parquet): the dataset's coverage, for select-background --coverage when the "
+        "datasets of a source have different regions."
+    ),
+)
+@click.option(
     "--gaul-source",
     default=GAUL_SOURCE,
     show_default=True,
@@ -80,6 +91,7 @@ def background_candidates_cmd(
     band_km: float,
     km_size: float,
     grid_source: str,
+    region_cells_file: str | None,
     gaul_source: str,
 ) -> None:
     """Find the grid cells of a region that hold no field.
@@ -112,11 +124,14 @@ def background_candidates_cmd(
             km_size=km_size,
             grid_source=grid_source,
             gaul_source=gaul_source,
+            region_cells_file=region_cells_file,
         )
     except (background.BackgroundError, ConfigError, SourceFetchError) as err:
         raise click.ClickException(str(err)) from err
     click.echo(background.candidates_summary(result))
     click.echo(f"Wrote {result.output_path}")
+    if region_cells_file:
+        click.echo(f"Wrote {region_cells_file}")
 
 
 def _split(values: tuple[str, ...]) -> list[str]:

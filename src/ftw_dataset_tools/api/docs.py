@@ -132,6 +132,15 @@ CHIP_COLUMN_NOTES = {
     "mgrs_10km": "MGRS 100 km square plus 10 km cell identifier the chip belongs to",
     "grid_id": "identifier of the FTW grid cell the chip was cut from",
     "year": "calendar year the field boundaries were declared for",
+    "admin_nearest_km": "for a chip that touches no GAUL unit (at sea), the distance in km "
+    "from its centre to the unit its admin names come from, the nearest one; empty for "
+    "every other chip",
+    "background": "true for a background chip: a grid cell with no field after the class "
+    "filter, so its masks are all background",
+    "source_dataset": "for a background chip, the dataset whose region and year it was "
+    "selected for",
+    "background_class": "for a background chip, where it lies: land (at least 99% on land), "
+    "coastal (some land) or ocean (none)",
 }
 
 # The fields table's columns whose meaning FTW sets; the rest come from the source.

@@ -17,6 +17,7 @@ import duckdb
 import geopandas as gpd
 import geoparquet_io as gpio
 import numpy as np
+import pandas as pd
 import pytest
 import yaml
 from shapely.geometry import box
@@ -197,6 +198,28 @@ class TestFindBackgroundCandidates:
         assert result.candidates == {"land": 2, "coastal": 1, "ocean": 3}
         assert result.class_filter_catch == 1
         assert result.with_field == 7
+
+    def test_region_cells_hold_every_cell_in_the_region(self, tmp_path: Path, world: dict) -> None:
+        cf = write_filter(tmp_path / "filter.yaml")
+        fields = write_fields(tmp_path / "fields.parquet")
+        cells = tmp_path / "sub" / "cells.parquet"
+
+        result = find_background_candidates(
+            fields,
+            ["AAA"],
+            tmp_path / "out.parquet",
+            class_filter=cf,
+            band_km=5,
+            region_cells_file=cells,
+            **world,
+        )
+
+        frame = pd.read_parquet(cells)
+        assert list(frame.columns) == ["id"]
+        region = frame["id"]
+        assert region.is_unique
+        assert len(region) == result.with_field + result.total == 13
+        assert set(read(result.output_path)) < set(region)
 
     def test_excludes_straddlers_and_cells_past_the_halfway_line(
         self, tmp_path: Path, world: dict

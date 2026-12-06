@@ -49,6 +49,8 @@ def test_writes_candidates(tmp_path: Path) -> None:
             "5",
             "-o",
             str(out),
+            "--region-cells",
+            str(tmp_path / "cells.parquet"),
             *sources(tmp_path),
         ],
     )
@@ -56,6 +58,7 @@ def test_writes_candidates(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     assert "Background candidates: 6 (2 land, 1 coastal, 3 ocean)" in result.output
     assert cell_id(2, 0) in set(gpd.read_parquet(out)["id"])
+    assert f"Wrote {tmp_path / 'cells.parquet'}" in result.output
 
 
 def test_unknown_unit_is_a_click_error(tmp_path: Path) -> None:
