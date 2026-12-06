@@ -747,8 +747,8 @@ antimeridian are refused. Polygons with no class count as background. Each cell 
 `background_class` (`land` when at least 99% of it is on land, `coastal`, or `ocean`),
 `land_pct`, `distance_to_land_km`, `source_polygons` (polygons of any class overlapping
 it), `unfiltered_coverage_pct` (the share they cover) and `distance_to_field_km` (from the
-cell's centre to the bounding-box centre of the nearest polygon of any class), so land far from any labelled data can
-be dropped. Lakes outside every GAUL unit come out as `ocean`.
+cell's centre to the bounding-box centre of the nearest polygon of any class), reported only: far
+land can be true background, so leave units the source doesn't cover out of the region instead. Lakes outside every GAUL unit come out as `ocean`.
 
 `select-background` takes one source's candidates across its years. Each cell gets one
 year by a hash of its id, so the years are mixed and a cell appears once; each year takes

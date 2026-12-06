@@ -21,7 +21,8 @@ benchmark-data-catalog#62):
 * Each candidate is classed by the share of it on land: ``land`` (at least 99%),
   ``coastal`` (some land) or ``ocean`` (none), with its distance to land, and gets the
   distance from its centre to the nearest polygon of the source (any class), so land far from any
-  labelled data (an island the source does not cover) can be dropped or reviewed.
+  labelled data (an island the source does not cover) shows up. It is reported only:
+  far cells can be true background, so uncovered units are left out of the region instead.
 * Water outside every GAUL unit counts as sea, so a lake that GAUL leaves out (such as
   parts of Lake Constance) gives ``ocean`` cells. The visual review sees them.
 
