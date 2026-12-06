@@ -96,6 +96,8 @@ ROWS_PER_PART = 20_000
 
 READ_ATTEMPTS = 4
 READ_BACKOFF_S = 2.0
+# Consecutive tasks with no chip read before the run stops: the host is down, not a chip.
+MAX_FAILED_TASKS = 20
 
 #: Errors worth another attempt: GDAL, HTTP and STAC I/O. Anything else is a bug or bad
 #: input and stops the run as a LandCoverTableError.
@@ -352,13 +354,20 @@ class _Maps:
 
     def __init__(self) -> None:
         self._open: dict[str, DatasetReader] = {}
+        #: Whether the last ``counts`` failed while opening a COG, not reading it.
+        self.open_failed = False
 
     def _src(self, href: str) -> DatasetReader:
         if href not in self._open:
-            self._open[href] = rasterio.open(land_cover.signed_href(href))
+            try:
+                self._open[href] = rasterio.open(land_cover.signed_href(href))
+            except Exception:
+                self.open_failed = True
+                raise
         return self._open[href]
 
     def counts(self, href: str, unit: _Unit) -> np.ndarray:
+        self.open_failed = False
         if not unit.other_hrefs:
             return land_cover.chip_class_counts(self._src(href), unit.chip.geometry)
         srcs = [self._src(h) for h in (href, *unit.other_hrefs)]
@@ -375,24 +384,39 @@ class _Maps:
 _UnitResult = tuple[_Unit, "np.ndarray | None", "str | None"]
 
 
+def _count_unit(maps: _Maps, task: _Task, unit: _Unit) -> _UnitResult:
+    what = f"chip {unit.chip.chip_id} (IO {task.map_year})"
+    try:
+        counts = _with_retries(lambda: maps.counts(task.href, unit), what, maps.close)
+    except _IO_ERRORS as err:
+        logger.warning(f"Could not read {what} after {READ_ATTEMPTS} attempts: {err}")
+        return (unit, None, f"{type(err).__name__}: {err}")
+    return (unit, counts, None)
+
+
 def _run_task(task: _Task) -> list[_UnitResult]:
-    """Count classes for each of the task's chips, opening the map once."""
+    """Count classes for each of the task's chips, opening the map once.
+
+    When a map can't be opened after the retries, the task's remaining chips fail at
+    once with the same error instead of each waiting out its own retries.
+    """
     results: list[_UnitResult] = []
     with capture_logs(task.logs), rasterio.Env(**_GDAL_ENV):
         maps = _Maps()
         try:
-            for unit in task.units:
-                what = f"chip {unit.chip.chip_id} (IO {task.map_year})"
-                try:
-                    counts = _with_retries(
-                        lambda u=unit: maps.counts(task.href, u), what, maps.close
-                    )
-                except _IO_ERRORS as err:
-                    logger.warning(f"Could not read {what} after {READ_ATTEMPTS} attempts: {err}")
-                    results.append((unit, None, f"{type(err).__name__}: {err}"))
+            for i, unit in enumerate(task.units):
+                result = _count_unit(maps, task, unit)
+                results.append(result)
+                if result[1] is None and maps.open_failed:
+                    rest = task.units[i + 1 :]
+                    if rest:
+                        logger.warning(
+                            f"Skipping the task's other {len(rest)} chips: an IO map can't be opened"
+                        )
+                    results.extend((other, None, result[2]) for other in rest)
+                    break
+                if result[1] is None:
                     maps.close()
-                else:
-                    results.append((unit, counts, None))
         finally:
             maps.close()
     return results
@@ -508,12 +532,36 @@ def _index(source: land_cover.TileSource, bbox: tuple[float, float, float, float
         raise LandCoverTableError(f"Cannot search the IO tile index: {err}") from err
 
 
+class _FailedTasks:
+    """Counts consecutive tasks that read no chip; stops the run past ``limit``."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.run = 0
+
+    def record(self, results: list[_UnitResult]) -> None:
+        if any(counts is not None for _, counts, _ in results):
+            self.run = 0
+            return
+        self.run += 1
+        if self.run >= self.limit:
+            last = results[-1][2] if results else "no chips"
+            raise LandCoverTableError(
+                f"Stopped after {self.run} read tasks in a row could not read any chip "
+                f"(last error: {last}). Finished rows are kept; rerun the same command "
+                "to resume once IO is reachable"
+            )
+
+
 def _read_all(
     tasks: list[_Task],
     writer: _Writer,
     workers: int,
     progress: Callable[[], None],
+    max_failed_tasks: int = MAX_FAILED_TASKS,
 ) -> None:
+    failed = _FailedTasks(max(1, max_failed_tasks))
+
     def apply(outcome: ParallelOutcome[_Task, list[_UnitResult]]) -> None:
         replay(outcome.task.logs)
         if outcome.error is not None:
@@ -522,6 +570,11 @@ def _read_all(
         for result in outcome.value or []:
             writer.add(result, outcome.task.map_year)
         progress()
+        try:
+            failed.record(outcome.value or [])
+        except LandCoverTableError:
+            writer.flush()
+            raise
 
     # reproject() and rasterize build in-memory datasets that warn before their transform
     # is set, inside a catch_warnings() that isn't thread-safe; ignoring the warning
@@ -582,6 +635,7 @@ def land_cover_table(
     chips_per_read: int = CHIPS_PER_READ,
     rows_per_part: int = ROWS_PER_PART,
     resume: bool = True,
+    max_failed_tasks: int = MAX_FAILED_TASKS,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> LandCoverTableResult:
     """Write the IO land cover of every distinct (id, year) in a chips table to Parquet.
@@ -600,26 +654,36 @@ def land_cover_table(
         chips_per_read: Chips per read task; bounds work per task, not the result.
         rows_per_part: Rows per resumable part file.
         resume: Skip the keys finished by an earlier run into the same output.
+        max_failed_tasks: Stop the run after this many tasks in a row read no chip
+            (an outage), keeping the finished rows for the rerun.
         on_progress: Called with (keys done, total keys).
 
     Raises:
         LandCoverTableError: If the table lacks the columns or is not in lon/lat, the IO
-            index cannot be searched, or a chip fails for a reason other than I/O. Rows
-            finished before the error stay in the parts for the next run.
+            index cannot be searched, a chip fails for a reason other than I/O, or
+            ``max_failed_tasks`` tasks in a row fail. Rows finished before the error
+            stay in the parts for the next run.
     """
+    settings = _Settings(workers, max(1, chips_per_read), rows_per_part, max_failed_tasks)
     with _open_run(chips_file, output_file, id_col, year_col, dataset_col, resume) as run:
-        return _execute(run, source, workers, max(1, chips_per_read), rows_per_part, on_progress)
+        return _execute(run, source, settings, on_progress)
+
+
+@dataclass(frozen=True)
+class _Settings:
+    workers: int
+    chips_per_read: int
+    rows_per_part: int
+    max_failed_tasks: int
 
 
 def _execute(
     run: _Run,
     source: land_cover.TileSource | None,
-    workers: int,
-    chips_per_read: int,
-    rows_per_part: int,
+    settings: _Settings,
     on_progress: Callable[[int, int], None] | None,
 ) -> LandCoverTableResult:
-    writer = _Writer(run.parts_dir, rows_per_part)
+    writer = _Writer(run.parts_dir, settings.rows_per_part)
 
     def progress() -> None:
         if on_progress is not None:
@@ -630,7 +694,7 @@ def _execute(
     years, chips = _pending(run.con)
     if years:
         index = _index(source or land_cover.IOLulcSource(sign=False), _index_bbox(run.con))
-        tasks, no_map = _plan(years, chips, index, chips_per_read)
+        tasks, no_map = _plan(years, chips, index, settings.chips_per_read)
         n_keys = sum(len(y) for y in years.values())
         logger.info(
             f"Reading IO land cover for {n_keys:,} keys ({len(chips):,} chips, "
@@ -638,7 +702,7 @@ def _execute(
         )
         writer.add_no_map(no_map)
         progress()
-        _read_all(tasks, writer, workers, progress)
+        _read_all(tasks, writer, settings.workers, progress, settings.max_failed_tasks)
     writer.flush()
     _combine(run.con, run.parts_dir, run.output_path)
     return _finish(run, writer)

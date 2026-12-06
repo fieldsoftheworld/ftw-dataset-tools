@@ -25,6 +25,13 @@ from ftw_dataset_tools.api.imagery.parallel import MAX_WORKERS
     help="Read tasks run at once.",
 )
 @click.option(
+    "--max-failed-tasks",
+    type=click.IntRange(min=1),
+    default=land_cover_table.MAX_FAILED_TASKS,
+    show_default=True,
+    help="Stop after this many read tasks in a row read no chip (an outage); rerun to resume.",
+)
+@click.option(
     "--resume/--no-resume",
     default=True,
     show_default=True,
@@ -37,6 +44,7 @@ def chips_land_cover_cmd(
     year_col: str,
     dataset_col: str,
     workers: int,
+    max_failed_tasks: int,
     resume: bool,
 ) -> None:
     """Write the Impact Observatory land cover of every chip and year in a chips table.
@@ -76,6 +84,7 @@ def chips_land_cover_cmd(
                 dataset_col=dataset_col,
                 workers=workers,
                 resume=resume,
+                max_failed_tasks=max_failed_tasks,
                 on_progress=progress,
             )
         except (land_cover_table.LandCoverTableError, OSError) as err:

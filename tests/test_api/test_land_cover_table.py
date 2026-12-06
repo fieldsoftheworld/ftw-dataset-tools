@@ -444,6 +444,43 @@ class TestFailures:
         assert reads == [str(tile), str(tile)]  # A once in the first run, B in the rerun
         assert list(read_output(output)) == [(A, 2021), (B, 2021)]
 
+    def test_a_map_that_cannot_be_opened_fails_the_rest_of_its_task_at_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        opens: list[str] = []
+        monkeypatch.setattr(land_cover, "signed_href", lambda href: opens.append(href) or href)
+        chips = write_table(
+            tmp_path / "chips.parquet",
+            [(A, "x_2021", 2021), (B, "x_2021", 2021), ("ftw-33UXP0003", "x_2021", 2021)],
+        )
+        gone = str(tmp_path / "gone.tif")
+
+        result = run_table(
+            chips, tmp_path / "lc.parquet", source=LocalSource({"33U": {2021: gone}})
+        )
+
+        assert opens == [gone] * land_cover_table.READ_ATTEMPTS  # the first chip's attempts only
+        assert result.failures == 3
+        assert all("gone.tif" in r["error"] for r in read_output(result.failures_path).values())
+
+    def test_an_outage_stops_the_run_and_keeps_finished_rows(self, tmp_path: Path) -> None:
+        good = write_tile(tmp_path / "a.tif")
+        chips = write_table(
+            tmp_path / "chips.parquet",
+            [(A, "x_2021", 2021)]
+            + [(i, "x_2022", 2022) for i in (A, B, "ftw-33UXP0003", "ftw-33UXP0004")],
+        )
+        source = LocalSource({"33U": {2021: str(good), 2022: str(tmp_path / "z_gone.tif")}})
+        output = tmp_path / "lc.parquet"
+
+        with pytest.raises(LandCoverTableError, match="Stopped after 2 read tasks in a row"):
+            run_table(chips, output, source=source, workers=1, chips_per_read=1, max_failed_tasks=2)
+
+        assert not output.exists()
+        parts = list(parts_dir_for(output).glob("part-*.parquet"))
+        rows = duckdb.sql(f"SELECT id, year FROM read_parquet({[str(p) for p in parts]})")
+        assert rows.fetchall() == [(A, 2021)]
+
     def test_no_resume_starts_over(self, tmp_path: Path, tile: Path, reads: list) -> None:
         gone = tmp_path / "gone.tif"
         chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021), (A, "x_2022", 2022)])
