@@ -739,8 +739,9 @@ that wrote it, and a run with different ones refuses to resume it. Once a run fi
 without failures the parts are deleted, so running it again recomputes everything. A chip
 that still fails to read after a few attempts is listed in `<output stem>_failures.parquet`
 and the command exits with an error; rerun it to retry those chips. When an IO map can't
-be opened, the rest of its read task fails at once, and after `--max-failed-tasks`
-(default 20) tasks in a row read nothing the run stops, keeping what it finished.
+be opened, the rest of its read task fails at once, and when tasks on `--max-failed-tasks`
+(default 20) different maps in a row read nothing the run stops, keeping what it
+finished. One bad map alone never stops the run; its chips go to the failures file.
 
 On the full root chips table (3.09M rows, 2.49M chip reads) the run takes about 70
 minutes with `--workers 32` on a large instance, and loading and planning use about 5 GB

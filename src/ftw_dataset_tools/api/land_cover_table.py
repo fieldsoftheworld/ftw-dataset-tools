@@ -26,8 +26,8 @@ skips the keys already there, provided the parts' manifest (format version, ftwd
 source, columns) matches. A finished run without failures deletes the parts, so running
 it again recomputes everything. A chip that still cannot be read after a few attempts is
 written to ``<output stem>_failures.parquet`` instead and retried by the next run; a map
-that cannot be opened fails the rest of its task at once, and ``max_failed_tasks`` tasks
-in a row without a read stop the run.
+that cannot be opened fails the rest of its task at once, and failed tasks on
+``max_failed_tasks`` different maps in a row stop the run.
 
 For the full root chips table (3.09M rows), loading and planning peak at about 5 GB of
 memory (measured 4.6 GB).
@@ -116,7 +116,7 @@ READ_BACKOFF_S = 2.0
 FORMAT_VERSION = 1
 MANIFEST_NAME = "manifest.json"
 
-# Consecutive tasks with no chip read before the run stops: the host is down, not a chip.
+# Different maps whose tasks read no chip, in a row, before the run stops: IO is down.
 MAX_FAILED_TASKS = 20
 
 #: Errors worth another attempt: GDAL, HTTP and STAC I/O. Anything else is a bug or bad
@@ -635,21 +635,27 @@ def _index(source: land_cover.TileSource, bbox: tuple[float, float, float, float
 
 
 class _FailedTasks:
-    """Counts consecutive tasks that read no chip; stops the run past ``limit``."""
+    """Stops the run when tasks on ``limit`` different maps in a row read no chip.
+
+    Only distinct maps count: the tasks of one bad map are submitted together and fail
+    fast, so counting them would stop the run over a single bad tile; many different
+    maps failing in a row means IO is unreachable.
+    """
 
     def __init__(self, limit: int) -> None:
         self.limit = limit
-        self.run = 0
+        self.hrefs: set[str] = set()
 
-    def record(self, results: list[_UnitResult]) -> None:
+    def record(self, task: _Task, results: list[_UnitResult]) -> None:
         if any(counts is not None for _, counts, _ in results):
-            self.run = 0
+            self.hrefs.clear()
             return
-        self.run += 1
-        if self.run >= self.limit:
+        self.hrefs.add(task.href)
+        if len(self.hrefs) >= self.limit:
             last = results[-1][2] if results else "no chips"
             raise LandCoverTableError(
-                f"Stopped after {self.run} read tasks in a row could not read any chip "
+                f"Stopped after read tasks on {len(self.hrefs)} different IO maps in a row "
+                "could not read any chip "
                 f"(last error: {last}). Finished rows are kept; rerun the same command "
                 "to resume once IO is reachable"
             )
@@ -673,7 +679,7 @@ def _read_all(
             writer.add(result, outcome.task.map_year)
         progress()
         try:
-            failed.record(outcome.value or [])
+            failed.record(outcome.task, outcome.value or [])
         except LandCoverTableError:
             writer.flush()
             raise
@@ -758,14 +764,14 @@ def land_cover_table(
         chips_per_read: Chips per read task; bounds work per task, not the result.
         rows_per_part: Rows per resumable part file.
         resume: Skip the keys finished by an earlier run into the same output.
-        max_failed_tasks: Stop the run after this many tasks in a row read no chip
-            (an outage), keeping the finished rows for the rerun.
+        max_failed_tasks: Stop the run after tasks on this many different maps in a row
+            read no chip (an outage), keeping the finished rows for the rerun.
         on_progress: Called with (keys done, total keys).
 
     Raises:
         LandCoverTableError: If the table lacks the columns or is not in lon/lat, the IO
             index cannot be searched, a chip fails for a reason other than I/O, or
-            ``max_failed_tasks`` tasks in a row fail. Rows finished before the error
+            tasks on ``max_failed_tasks`` different maps in a row fail. Rows finished before the error
             stay in the parts for the next run.
     """
     settings = _Settings(workers, max(1, chips_per_read), rows_per_part, max_failed_tasks)

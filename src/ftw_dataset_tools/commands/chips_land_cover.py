@@ -29,7 +29,10 @@ from ftw_dataset_tools.api.imagery.parallel import MAX_WORKERS
     type=click.IntRange(min=1),
     default=land_cover_table.MAX_FAILED_TASKS,
     show_default=True,
-    help="Stop after this many read tasks in a row read no chip (an outage); rerun to resume.",
+    help=(
+        "Stop after read tasks on this many different IO maps in a row read no chip "
+        "(an outage); rerun to resume."
+    ),
 )
 @click.option(
     "--resume/--no-resume",

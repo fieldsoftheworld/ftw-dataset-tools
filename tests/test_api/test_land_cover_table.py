@@ -575,22 +575,39 @@ class TestFailures:
         assert list(read_output(tmp_path / "lc.parquet")) == [(B, 2021)]
 
     def test_an_outage_stops_the_run_and_keeps_finished_rows(self, tmp_path: Path) -> None:
+        """Tasks on 20 different maps fail in a row: IO is down, so the run stops."""
         good = write_tile(tmp_path / "a.tif")
+        years = range(2001, 2021)
         chips = write_table(
-            tmp_path / "chips.parquet",
-            [(A, "x_2021", 2021)]
-            + [(i, "x_2022", 2022) for i in (A, B, "ftw-33UXP0003", "ftw-33UXP0004")],
+            tmp_path / "chips.parquet", [(A, "x_2021", 2021)] + [(B, f"x_{y}", y) for y in years]
         )
-        source = LocalSource({"33U": {2021: str(good), 2022: str(tmp_path / "z_gone.tif")}})
+        maps = {2021: str(good)} | {y: str(tmp_path / f"z_gone_{y}.tif") for y in years}
         output = tmp_path / "lc.parquet"
 
-        with pytest.raises(LandCoverTableError, match="Stopped after 2 read tasks in a row"):
-            run_table(chips, output, source=source, workers=1, chips_per_read=1, max_failed_tasks=2)
+        with pytest.raises(LandCoverTableError, match="20 different IO maps in a row"):
+            run_table(chips, output, source=LocalSource({"33U": maps}), workers=1)
 
         assert not output.exists()
         parts = list(parts_dir_for(output).glob("part-*.parquet"))
         rows = duckdb.sql(f"SELECT id, year FROM read_parquet({[str(p) for p in parts]})")
         assert rows.fetchall() == [(A, 2021)]
+
+    def test_many_failed_tasks_on_one_bad_map_do_not_stop_the_run(self, tmp_path: Path) -> None:
+        good = write_tile(tmp_path / "a.tif")
+        bad_ids = [f"ftw-33UXP{n:04d}" for n in range(10, 35)]
+        chips = write_table(
+            tmp_path / "chips.parquet",
+            [(i, "x_2022", 2022) for i in bad_ids] + [(A, "x_2021", 2021), (B, "x_2021", 2021)],
+        )
+        source = LocalSource({"33U": {2021: str(good), 2022: str(tmp_path / "z_gone.tif")}})
+
+        result = run_table(
+            chips, tmp_path / "lc.parquet", source=source, workers=1, chips_per_read=1
+        )
+
+        assert result.failures == 25
+        assert sorted(i for i, _ in read_output(result.failures_path)) == bad_ids
+        assert list(read_output(tmp_path / "lc.parquet")) == [(A, 2021), (B, 2021)]
 
     @pytest.mark.parametrize("change", ["format", "manifest gone"])
     def test_parts_from_other_code_or_settings_are_not_resumed(
