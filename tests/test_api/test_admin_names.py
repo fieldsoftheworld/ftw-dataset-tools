@@ -10,6 +10,7 @@ import pytest
 from shapely.geometry import Polygon, box
 
 from ftw_dataset_tools.api.admin_names import (
+    NEAREST_COLUMN,
     OUTPUT_COLUMNS,
     UNNAMED,
     AdminNamesError,
@@ -265,3 +266,69 @@ class TestNameChips:
 
         with pytest.raises(AdminNamesError, match="no 'chip_id' column"):
             add_admin_names(chips, source=str(gaul), chips_id_col="chip_id")
+
+
+# Two coastal units at 55N; the sea lies east of x = 10.1.
+COAST = [
+    ("DNK", "Denmark", "Midt", "West", 11, box(10.0, 55.0, 10.1, 55.05)),
+    ("DNK", "Denmark", "Midt", "East", 12, box(10.0, 55.05, 10.1, 55.1)),
+]
+
+
+class TestNearestFallback:
+    def _chips(self, tmp_path: Path) -> Path:
+        return write_chips(
+            tmp_path / "chips.parquet",
+            {
+                "land": box(10.01, 55.01, 10.02, 55.02),
+                # ~0.02 degrees east of the coast, nearer "East" (its centre is at y 55.08).
+                "sea": box(10.12, 55.075, 10.13, 55.085),
+                # Far out at sea, beyond NEAREST_MAX_KM.
+                "far": box(11.0, 55.075, 11.01, 55.085),
+            },
+        )
+
+    def test_a_chip_touching_no_unit_takes_the_nearest(self, tmp_path: Path) -> None:
+        gaul = write_gaul(tmp_path / "gaul.parquet", COAST)
+        chips = self._chips(tmp_path)
+
+        result = add_admin_names(chips, source=str(gaul), nearest=True)
+
+        names = read_names(chips)
+        assert names["sea"] == ("DNK", "Denmark", "Midt", "East")
+        assert names["land"] == ("DNK", "Denmark", "Midt", "West")
+        assert names["far"] == (None, None, None, None)
+        km = dict(duckdb.sql(f"SELECT id, {NEAREST_COLUMN} FROM '{chips}'").fetchall())
+        # The centre (10.125, 55.08) is 0.025 degrees of longitude east: about 1.6 km.
+        assert km["sea"] == pytest.approx(1.6, abs=0.1)
+        assert km["land"] is None and km["far"] is None
+        assert (result.by_centre, result.by_nearest, result.unnamed) == (1, 1, 1)
+        assert "1 after the nearest unit" in admin_names_summary(result)
+
+    def test_tie_picks_the_lowest_code(self, tmp_path: Path) -> None:
+        gaul = write_gaul(tmp_path / "gaul.parquet", COAST)
+        # Centre (10.125, 55.05): as near to both units.
+        chips = write_chips(tmp_path / "chips.parquet", {"c": box(10.12, 55.045, 10.13, 55.055)})
+
+        add_admin_names(chips, source=str(gaul), nearest=True)
+
+        assert read_names(chips)["c"][3] == "West"
+
+    def test_off_by_default_and_no_column(self, tmp_path: Path) -> None:
+        gaul = write_gaul(tmp_path / "gaul.parquet", COAST)
+        chips = self._chips(tmp_path)
+
+        result = add_admin_names(chips, source=str(gaul))
+
+        assert read_names(chips)["sea"] == (None, None, None, None)
+        assert NEAREST_COLUMN not in gpd.read_parquet(chips).columns
+        assert result.by_nearest == 0
+
+    def test_drop_removes_the_distance_too(self, tmp_path: Path) -> None:
+        gaul = write_gaul(tmp_path / "gaul.parquet", COAST)
+        chips = self._chips(tmp_path)
+        add_admin_names(chips, source=str(gaul), nearest=True)
+
+        drop_admin_names(chips)
+
+        assert NEAREST_COLUMN not in gpd.read_parquet(chips).columns

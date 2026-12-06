@@ -854,3 +854,19 @@ def test_extensions_are_installed_once_before_the_pool(monkeypatch: pytest.Monke
     run.clear()
     chips_table._install_extensions(["/data/a.parquet", "https://x.org/b.parquet"])
     assert run == ["INSTALL spatial", "INSTALL httpfs"]
+
+
+def test_admin2_ocean_chip_named_after_the_nearest_unit_takes_its_split() -> None:
+    """A background chip at sea, named by admin_names' nearest fallback, joins that unit."""
+    first = chips_table.admin2_splits(locs(BIG))
+    unit_split = dict(zip(first["unit"], first["split"], strict=True))
+    val_unit = next(u for u, s in unit_split.items() if s == "val")
+    country, admin1, admin2 = val_unit.split("|")
+    out = chips_table.admin2_splits(
+        locs([*BIG, ("s0001", country, admin1, admin2, False), ("s0002", None, None, None, False)]),
+        first,
+    ).set_index("id")
+    assert out.loc["s0001", "unit"] == val_unit
+    assert out.loc["s0001", "split"] == "val"
+    # Unnamed, it would be a block of no country instead.
+    assert out.loc["s0002", "unit"] == "|block:s000"
