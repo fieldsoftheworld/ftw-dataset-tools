@@ -90,7 +90,8 @@ def select_background_cmd(
     """Select the background chips of one source from its candidates.
 
     Each cell gets one of the source's years by a hash of its id (with
-    --coverage, one of the years of the datasets covering it). Each dataset
+    --coverage, one of the years of the datasets covering it). A cell any
+    covering dataset has a field in, in any year, is left out. Each dataset
     then takes land cells, then coastal, then ocean (no more ocean than land
     and coastal together): all of them, or up to --target-fraction of its
     chips. There is no default share; it is to be decided by an experiment.

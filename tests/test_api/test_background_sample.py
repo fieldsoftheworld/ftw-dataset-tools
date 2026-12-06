@@ -184,6 +184,27 @@ class TestSelectBackground:
 
         pd.testing.assert_frame_equal(first, second)
 
+    def test_a_field_in_another_year_keeps_the_cell_out(self, tmp_path: Path) -> None:
+        cells = ids("00", 100)
+        rotated = cells[:50]  # a field in 2021 only
+        datasets = [
+            DatasetCandidates(
+                "xx_2020",
+                2020,
+                write_candidates(tmp_path / "a.parquet", dict.fromkeys(cells, "land")),
+                1000,
+            ),
+            DatasetCandidates(
+                "xx_2021",
+                2021,
+                write_candidates(tmp_path / "b.parquet", dict.fromkeys(cells[50:], "land")),
+                1000,
+            ),
+        ]
+        frame = selected(select_background(datasets, tmp_path / "out.parquet").output_path)
+        assert set(frame["id"]) == set(cells[50:])
+        assert not set(frame["id"]) & set(rotated)
+
     def test_a_cell_missing_from_its_year_is_not_moved(self, tmp_path: Path) -> None:
         chip_id = next(i for i in ids("00", 100) if assigned_year(i, [2020, 2021]) == 2021)
         only_2020 = write_candidates(tmp_path / "a.parquet", {chip_id: "land"})
@@ -376,6 +397,28 @@ class TestFrozenSelection:
         assert gone not in set(selected(dropped.output_path)["id"])
         assert dropped.needs_decision == kept.needs_decision
 
+    def test_previous_chip_with_a_field_in_another_year_needs_a_decision(
+        self, tmp_path: Path
+    ) -> None:
+        classes = dict.fromkeys(ids("00", 50), "land")
+        first = select_background(
+            self.write(tmp_path, range(2020, 2021), classes), tmp_path / "first.parquet"
+        )
+        chip = selected(first.output_path)["id"].iloc[0]
+        datasets = [
+            *self.write(tmp_path, range(2020, 2021), classes),
+            DatasetCandidates(  # 2021 has a field in the chip
+                "xx_2021",
+                2021,
+                write_candidates(
+                    tmp_path / "new.parquet", {i: c for i, c in classes.items() if i != chip}
+                ),
+                4000,
+            ),
+        ]
+        again = select_background(datasets, tmp_path / "a.parquet", previous=first.output_path)
+        assert again.needs_decision == ((chip, 2020, "a field in xx_2021"),)
+
     def test_previous_chip_now_excluded_needs_a_decision(self, tmp_path: Path) -> None:
         classes = dict.fromkeys(ids("00", 50), "land")
         datasets = self.write(tmp_path, range(2020, 2021), classes)
@@ -543,7 +586,7 @@ class TestPooledSource:
             for chip_id, row in got.iterrows():
                 assert row["year"] == assigned_year(chip_id, [2024, 2025])
 
-    def test_a_cell_with_a_field_in_its_year_stays_out(self, tmp_path: Path) -> None:
+    def test_a_field_in_any_covering_register_keeps_the_cell_out(self, tmp_path: Path) -> None:
         cells = ids("00", 200)
         datasets = [
             DatasetCandidates(  # the 2025 register has a field in every cell but one elsewhere
@@ -558,8 +601,34 @@ class TestPooledSource:
             ),
         ]
         frame = selected(select_background(datasets, tmp_path / "out.parquet").output_path)
-        expected = {c for c in cells if assigned_year(c, [2024, 2025]) == 2024}
-        assert set(frame["id"]) == expected | {"ftw-x"}
+        # Even the cells hashed to 2024: the 2025 register covers them and has a field.
+        assert set(frame["id"]) == {"ftw-x"}
+
+    def test_a_national_pick_with_a_regional_field_stays_out(self, tmp_path: Path) -> None:
+        # es_2025 picks cells of Castilla-La Mancha where es_cm_2024 has fields.
+        national, regional = ids("00", 100), ids("10", 100)
+        empty_both, field_in_cm = regional[:50], regional[50:]
+        datasets = [
+            DatasetCandidates(
+                "es_2025",
+                2025,
+                write_candidates(
+                    tmp_path / "es.parquet", dict.fromkeys(national + regional, "land")
+                ),
+                10,
+                write_ids(tmp_path / "es_cells.parquet", national + regional),
+            ),
+            DatasetCandidates(
+                "es_cm_2024",
+                2024,
+                write_candidates(tmp_path / "cm.parquet", dict.fromkeys(empty_both, "land")),
+                10,
+                write_ids(tmp_path / "cm_cells.parquet", regional),
+            ),
+        ]
+        frame = selected(select_background(datasets, tmp_path / "out.parquet").output_path)
+        assert set(frame["id"]) == set(national) | set(empty_both)
+        assert not set(frame["id"]) & set(field_in_cm)
 
     def test_overlapping_datasets_of_one_year_share_the_cell_once(self, tmp_path: Path) -> None:
         cells = ids("00", 300)

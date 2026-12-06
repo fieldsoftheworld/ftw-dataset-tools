@@ -24,9 +24,11 @@ by an experiment.
   can then have different regions, such as a national register and regional ones of
   another year. Where several datasets of the chosen year cover a cell, a second hash
   (of ``dataset:id``) gives it to one of them.
-* A cell that is not a candidate in its year stays out; it is not moved to another
-  year. This favours cells that never hold a field over land that is a field in some
-  years (rotation, fallow), which is intended: they make cleaner negatives.
+* A cell is taken only if it is a candidate of every dataset covering it, in every
+  year: a background chip has no field in any register of its source that covers it
+  (land that is a field in some years, rotation or fallow, stays out), and a cell that
+  is not a candidate in its own year is not moved to another year. A previous chip with
+  a field in a covering dataset is stale.
 * Cells listed as excluded for their year (chips of another dataset that year) stay out.
 * Each year takes land cells first, then coastal, then ocean, with ocean capped at
   the land and coastal cells, up to its target if there is one; previous chips count
@@ -146,9 +148,28 @@ def assigned_year(chip_id: str, years: Sequence[int]) -> int:
 class Owners:
     """Which dataset of a source each cell may be a background chip of."""
 
-    def __init__(self, datasets: Sequence[DatasetCandidates], coverage: Mapping[str, set[str]]):
+    def __init__(
+        self,
+        datasets: Sequence[DatasetCandidates],
+        coverage: Mapping[str, set[str]],
+        candidates: Mapping[str, set[str]] | None = None,
+    ):
         self._datasets = sorted(datasets, key=lambda d: (d.year, d.dataset))
         self._coverage = coverage
+        self._candidates = candidates
+
+    def fields_in(self, chip_id: str) -> list[str]:
+        """The datasets covering the cell that have a field in it (it is not their candidate).
+
+        Empty when the candidates of every dataset are not known.
+        """
+        if self._candidates is None:
+            return []
+        return [
+            d.dataset
+            for d in self.covering(chip_id)
+            if chip_id not in self._candidates.get(d.dataset, set())
+        ]
 
     def covering(self, chip_id: str) -> list[DatasetCandidates]:
         """The datasets whose region holds the cell."""
@@ -262,7 +283,8 @@ def _read_coverage(con: duckdb.DuckDBPyConnection, d: DatasetCandidates) -> set[
 def _pool(
     candidates: pd.DataFrame, d: DatasetCandidates, owners: Owners, excluded: Collection[str]
 ) -> pd.DataFrame:
-    """The candidates that go to dataset ``d`` and are not excluded.
+    """The candidates that go to dataset ``d``, that no covering dataset has a field in
+    (in any year), and that are not excluded.
 
     Raises:
         BackgroundError: If ``d``'s coverage leaves out some of its candidates (a stale
@@ -275,7 +297,11 @@ def _pool(
             f"(e.g. {uncovered[0]}); write both from the same background-candidates run"
         )
     # A boolean Series: an empty list would select columns, not rows.
-    mine = candidates["id"].map(lambda i: owners.owner(i) == d.dataset).astype(bool)
+    mine = (
+        candidates["id"]
+        .map(lambda i: owners.owner(i) == d.dataset and not owners.fields_in(i))
+        .astype(bool)
+    )
     pool = candidates[mine]
     return pool[~pool["id"].isin(excluded)]
 
@@ -289,16 +315,19 @@ class _Previous:
 
 
 def _carry(
-    previous: _Previous, candidates: pd.DataFrame, excluded: Collection[str]
+    previous: _Previous, candidates: pd.DataFrame, excluded: Collection[str], owners: Owners
 ) -> tuple[pd.DataFrame, list[tuple[str, str]]]:
     """The previous chips with their current class and a ``stale`` flag, and the reasons."""
     rows = previous.rows.drop(columns="background_class").merge(candidates, on="id", how="left")
     reasons = []
     for chip_id, cls in zip(rows["id"], rows["background_class"], strict=True):
+        fields = owners.fields_in(chip_id)
         if chip_id in excluded:
             reasons.append((chip_id, "excluded"))
         elif not isinstance(cls, str):
             reasons.append((chip_id, "no longer a candidate"))
+        elif fields:
+            reasons.append((chip_id, f"a field in {', '.join(fields)}"))
     stale_ids = {i for i, _ in reasons}
     rows = rows.assign(stale=rows["id"].isin(stale_ids))
     old_class = previous.rows.set_index("id")["background_class"]
@@ -323,7 +352,7 @@ def _select_dataset(
     import pandas as pd
 
     candidates = _read_candidates(con, Path(d.candidates_file))
-    carried, reasons = _carry(previous, candidates, excluded)
+    carried, reasons = _carry(previous, candidates, excluded, owners)
     if drop_stale:
         carried = carried[~carried["stale"]]
     pool = _pool(candidates, d, owners, excluded)
@@ -514,7 +543,10 @@ def select_background(
     try:
         ensure_spatial_loaded(con)
         coverage = {d.dataset: _read_coverage(con, d) for d in datasets if d.coverage_file}
-        owners = Owners(datasets, coverage)
+        candidate_ids = {
+            d.dataset: set(_read_candidates(con, Path(d.candidates_file))["id"]) for d in datasets
+        }
+        owners = Owners(datasets, coverage, candidate_ids)
         previous_columns = _load_previous(con, previous, datasets)
         frames, selections = [], []
         for d in sorted(datasets, key=lambda d: (d.year, d.dataset)):

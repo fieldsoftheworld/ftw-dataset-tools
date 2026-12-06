@@ -815,7 +815,8 @@ land cells, then coastal, then ocean up to the land and coastal taken. When the 
 have different regions (a national register and regional ones of another year),
 `background-candidates --region-cells` writes the cells of each dataset's region and
 `--coverage DATASET FILE` passes them: a cell then gets a year only from the datasets that
-cover it, and where two datasets of that year cover it, a second hash picks one. By default it takes
+cover it, and where two datasets of that year cover it, a second hash picks one. A cell is taken only if no dataset covering it has a field there, in any year, so a background
+chip has no field in any register of its source. By default it takes
 all of them: there is no default share of background chips, as it is to be decided by an
 experiment. `--target-fraction` caps each dataset at that share of its chips. `--exclude` lists chip ids to
 leave out (`id`, and `year` to leave one out in that year only), such as chips of other
