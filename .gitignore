@@ -71,6 +71,8 @@ Thumbs.db
 
 # Project specific
 *.parquet
+# Small test fixtures, e.g. extracts of the published FTW grid
+!tests/data/**/*.parquet
 # Library default output_dir for api.dataset.create_dataset
 # (CLI runs write <stem>-dataset/ instead)
 /dataset/
