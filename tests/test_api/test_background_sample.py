@@ -223,7 +223,8 @@ class TestSelectBackground:
     @pytest.mark.parametrize(
         ("change", "match"),
         [
-            ({"year": 2020}, "One dataset per year"),
+            ({"dataset": "xx_2020"}, "more than once"),
+            ({"coverage_file": "none.parquet"}, "coverage file not found"),
             ({"chip_count": -1}, "at least 0"),
             ({"candidates_file": "none.parquet"}, "not found"),
         ],
@@ -233,8 +234,9 @@ class TestSelectBackground:
             "xx_2020", 2020, write_candidates(tmp_path / "a.parquet", {"a": "land"}), 10
         )
         fields = {**good.__dict__, "dataset": "xx_2021", "year": 2021, **change}
-        if "candidates_file" in change:
-            fields["candidates_file"] = tmp_path / change["candidates_file"]
+        for key in ("candidates_file", "coverage_file"):
+            if key in change:
+                fields[key] = tmp_path / change[key]
         with pytest.raises(BackgroundError, match=match):
             select_background([good, DatasetCandidates(**fields)], tmp_path / "out.parquet")
 
@@ -403,7 +405,8 @@ class TestFrozenSelection:
         [
             (lambda f: f.drop(columns="background_class"), "no background_class column"),
             (lambda f: pd.concat([f, f.iloc[:1]]), "more than once"),
-            (lambda f: f.assign(year=2019), "years without a candidates file"),
+            (lambda f: f.assign(year=2019), "datasets without a candidates file"),
+            (lambda f: f.assign(source_dataset="yy_2020"), "datasets without a candidates file"),
         ],
     )
     def test_rejects_bad_previous_files(self, tmp_path: Path, edit, match: str) -> None:
@@ -488,3 +491,118 @@ def test_years_sharing_one_candidates_file(tmp_path: Path) -> None:
     frame = selected(result.output_path)
     assert len(frame) == result.total == 300
     assert frame["id"].is_unique
+
+
+def write_ids(path: Path, chip_ids: list[str]) -> Path:
+    pd.DataFrame({"id": chip_ids}).to_parquet(path)
+    return path
+
+
+class TestPooledSource:
+    """Datasets with different regions: a national register and regional ones of a year."""
+
+    def test_a_cell_gets_a_year_only_from_datasets_covering_it(self, tmp_path: Path) -> None:
+        national = ids("00", 400)  # covered only by the national 2025 register
+        cat = ids("10", 400)  # covered by the national register and the 2024 regional one
+        cm = ids("20", 400)  # covered by the national register and another regional one
+        datasets = [
+            DatasetCandidates(
+                "es_2025",
+                2025,
+                write_candidates(
+                    tmp_path / "es.parquet", dict.fromkeys(national + cat + cm, "land")
+                ),
+                10_000,
+                write_ids(tmp_path / "es_cells.parquet", national + cat + cm),
+            ),
+            DatasetCandidates(
+                "es_cat_2024",
+                2024,
+                write_candidates(tmp_path / "cat.parquet", dict.fromkeys(cat, "land")),
+                10_000,
+                write_ids(tmp_path / "cat_cells.parquet", cat),
+            ),
+            DatasetCandidates(
+                "es_cm_2024",
+                2024,
+                write_candidates(tmp_path / "cm.parquet", dict.fromkeys(cm, "land")),
+                10_000,
+                write_ids(tmp_path / "cm_cells.parquet", cm),
+            ),
+        ]
+        frame = selected(select_background(datasets, tmp_path / "out.parquet").output_path)
+
+        assert frame["id"].is_unique
+        assert len(frame) == 1200
+        by_id = frame.set_index("id")
+        assert set(by_id.loc[national, "source_dataset"]) == {"es_2025"}
+        for region, name in ((cat, "es_cat_2024"), (cm, "es_cm_2024")):
+            got = by_id.loc[region]
+            assert set(got["source_dataset"]) == {"es_2025", name}
+            assert 150 < (got["source_dataset"] == name).sum() < 250  # years mixed
+            for chip_id, row in got.iterrows():
+                assert row["year"] == assigned_year(chip_id, [2024, 2025])
+
+    def test_a_cell_with_a_field_in_its_year_stays_out(self, tmp_path: Path) -> None:
+        cells = ids("00", 200)
+        datasets = [
+            DatasetCandidates(  # the 2025 register has a field in every cell but one elsewhere
+                "es_2025", 2025, write_candidates(tmp_path / "es.parquet", {"ftw-x": "land"}), 10
+            ),
+            DatasetCandidates(
+                "es_cat_2024",
+                2024,
+                write_candidates(tmp_path / "cat.parquet", dict.fromkeys(cells, "land")),
+                10,
+                write_ids(tmp_path / "cat_cells.parquet", cells),
+            ),
+        ]
+        frame = selected(select_background(datasets, tmp_path / "out.parquet").output_path)
+        expected = {c for c in cells if assigned_year(c, [2024, 2025]) == 2024}
+        assert set(frame["id"]) == expected | {"ftw-x"}
+
+    def test_overlapping_datasets_of_one_year_share_the_cell_once(self, tmp_path: Path) -> None:
+        cells = ids("00", 300)
+        datasets = [
+            DatasetCandidates(
+                name,
+                2025,
+                write_candidates(tmp_path / f"{name}.parquet", dict.fromkeys(cells, "land")),
+                10,
+            )
+            for name in ("ch_ag_2025", "ch_zh_2025")
+        ]
+        frame = selected(select_background(datasets, tmp_path / "out.parquet").output_path)
+        assert frame["id"].is_unique
+        assert len(frame) == 300
+        assert 100 < (frame["source_dataset"] == "ch_ag_2025").sum() < 200
+
+    def test_a_frozen_pooled_selection_keeps_its_chips(self, tmp_path: Path) -> None:
+        cells = ids("00", 100)
+        datasets = [
+            DatasetCandidates(
+                "es_2025",
+                2025,
+                write_candidates(tmp_path / "es.parquet", dict.fromkeys(cells, "land")),
+                10,
+            ),
+            DatasetCandidates(
+                "es_cat_2024",
+                2024,
+                write_candidates(tmp_path / "cat.parquet", dict.fromkeys(cells, "land")),
+                10,
+            ),
+        ]
+        first = select_background(datasets, tmp_path / "first.parquet")
+        again = select_background(datasets, tmp_path / "again.parquet", previous=first.output_path)
+        pd.testing.assert_frame_equal(selected(first.output_path), selected(again.output_path))
+        assert sum(d.carried for d in again.datasets) == 100
+
+    def test_rejects_an_unreadable_coverage_file(self, tmp_path: Path) -> None:
+        bad = tmp_path / "cells.parquet"
+        bad.write_text("not parquet")
+        d = DatasetCandidates(
+            "x", 2020, write_candidates(tmp_path / "a.parquet", {"a": "land"}), 1, bad
+        )
+        with pytest.raises(BackgroundError, match="could not read the coverage file"):
+            select_background([d], tmp_path / "out.parquet")

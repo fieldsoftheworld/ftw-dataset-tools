@@ -166,6 +166,29 @@ class TestWriteBackgroundGrid:
         frame.to_parquet(selection)
         with pytest.raises(BackgroundCellsError, match="several datasets"):
             write_background_grid(selection, 2023, tmp_path / "g.parquet")
+        with pytest.raises(BackgroundCellsError, match=r"run's name \(zz_2023\)"):
+            write_background_grid(selection, 2023, tmp_path / "g.parquet", dataset="zz_2023")
+
+    def test_the_run_name_picks_a_dataset_of_a_pooled_year(self, tmp_path: Path) -> None:
+        selection = write_selection(tmp_path, MANY)
+        frame = gpd.read_parquet(selection)
+        moved = sorted(frame["id"])[:2]
+        frame.loc[frame["id"].isin(moved), "source_dataset"] = "xx_cat_2023"
+        frame.to_parquet(selection)
+
+        cat = write_background_grid(
+            selection, 2023, tmp_path / "cat.parquet", dataset="xx_cat_2023_background"
+        )
+        rest = write_background_grid(selection, 2023, tmp_path / "rest.parquet", dataset="xx_2023")
+
+        assert (cat.source_dataset, chip_ids(cat.path)) == ("xx_cat_2023", moved)
+        assert rest.source_dataset == "xx_2023"
+        assert set(chip_ids(rest.path)) == set(frame["id"]) - set(moved)
+
+    def test_a_single_dataset_year_ignores_the_run_name(self, tmp_path: Path) -> None:
+        selection = write_selection(tmp_path)
+        grid = write_background_grid(selection, 2023, tmp_path / "g.parquet", dataset="other")
+        assert grid.source_dataset == "xx_2023"
 
 
 class TestDropCellsWithFields:

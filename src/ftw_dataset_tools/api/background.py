@@ -625,6 +625,7 @@ def find_background_candidates(
     exclude_units: Sequence[str] | RegionUnits | None = None,
     gaul_source: str = GAUL_SOURCE,
     grid_source: str = field_stats.DEFAULT_FTW_GRID_SOURCE,
+    region_cells_file: str | Path | None = None,
 ) -> CandidatesResult:
     """Write the grid cells of a region that hold no field, with their class and distance.
 
@@ -640,6 +641,10 @@ def find_background_candidates(
         band_km: Width of the sea band around the region; 0 keeps cells on land.
         km_size, min_chip_area, grid_source: As for the chips stage.
         gaul_source: GAUL level-2 layer (the Source Coop copy by default).
+        region_cells_file: Also write the ids of every grid cell in the region, with or
+            without a field (Parquet, column ``id``): the dataset's coverage, which
+            :func:`~ftw_dataset_tools.api.background_sample.select_background` needs
+            when the datasets of a source have different regions.
 
     Raises:
         BackgroundError: If the inputs are unusable (missing file, unknown unit, an
@@ -677,9 +682,27 @@ def find_background_candidates(
         field_km = _empty_cell_distances(con, fields, cells[kept], hits, region.crs)
         frame = _candidate_frame(grid, placed, hits, field_km)
         output_path = _write_candidates(con, frame, Path(output_file))
+        if region_cells_file is not None:
+            write_region_cells(con, grid["id"][kept], Path(region_cells_file))
     finally:
         con.close()
     return _result(output_path, grid, placed, hits, frame)
+
+
+def write_region_cells(con: duckdb.DuckDBPyConnection, ids: pd.Series, path: Path) -> Path:
+    """Write ``ids`` (the cells in a region) as a Parquet file with one ``id`` column."""
+    import pandas as pd
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con.register("_region_cells_df", pd.DataFrame({"id": ids.astype(str).to_numpy()}))
+    try:
+        con.execute(
+            f"COPY (SELECT id FROM _region_cells_df ORDER BY id) TO '{sql_path(path)}' "
+            "(FORMAT PARQUET)"
+        )
+    finally:
+        con.unregister("_region_cells_df")
+    return path
 
 
 def _as_units(units: Sequence[str] | RegionUnits) -> RegionUnits:

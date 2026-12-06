@@ -809,11 +809,15 @@ it), `unfiltered_coverage_pct` (the share they cover) and `distance_to_field_km`
 cell's centre to the bounding-box centre of the nearest polygon of any class), reported only: far
 land can be true background, so leave units the source doesn't cover out of the region instead. Lakes outside every GAUL unit come out as `ocean`.
 
-`select-background` takes one source's candidates across its years. Each cell gets one
-year by a hash of its id, so the years are mixed and a cell appears once; each year takes
-land cells, then coastal, then ocean up to the land and coastal taken. By default it takes
+`select-background` takes one source's candidates across its datasets. Each cell gets one
+year by a hash of its id, so the years are mixed and a cell appears once; each dataset takes
+land cells, then coastal, then ocean up to the land and coastal taken. When the datasets
+have different regions (a national register and regional ones of another year),
+`background-candidates --region-cells` writes the cells of each dataset's region and
+`--coverage DATASET FILE` passes them: a cell then gets a year only from the datasets that
+cover it, and where two datasets of that year cover it, a second hash picks one. By default it takes
 all of them: there is no default share of background chips, as it is to be decided by an
-experiment. `--target-fraction` caps each year at that share of its chips. `--exclude` lists chip ids to
+experiment. `--target-fraction` caps each dataset at that share of its chips. `--exclude` lists chip ids to
 leave out (`id`, and `year` to leave one out in that year only), such as chips of other
 datasets. The output has `id`, `source_dataset`, `year`, the candidate columns and
 `stale`.
@@ -836,7 +840,8 @@ To build the selected cells, run the source dataset's config with
 `stages.chips.background_cells` set to the selection, a separate `output_dir` and name,
 `min_coverage: 0` and `drop_border_chips: false` (the config refuses anything else, and
 presence-only or label-extent configs). The chips stage takes the selection's cells of the
-config's year as its grid, offshore ones included, and refuses a selection with stale
+config's year as its grid (of the dataset the config's name equals or starts with, when the
+year holds several), offshore ones included, and refuses a selection with stale
 chips. A cell that holds a field after all is dropped with a warning. Each chip gets
 `background`, `source_dataset` and `background_class`; masks, STAC and imagery run as for
 any chip, so the masks are all background. With `admin_names`, a chip that touches no GAUL

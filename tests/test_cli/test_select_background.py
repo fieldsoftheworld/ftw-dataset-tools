@@ -52,7 +52,7 @@ def test_selects_across_years(tmp_path: Path) -> None:
     assert set(frame["source_dataset"]) == {"xx_2020", "xx_2021"}
 
 
-def test_two_datasets_in_one_year_is_a_click_error(tmp_path: Path) -> None:
+def test_the_same_dataset_twice_is_a_click_error(tmp_path: Path) -> None:
     a = write_candidates(tmp_path / "a.parquet", {"x": "land"})
 
     result = CliRunner().invoke(
@@ -65,8 +65,8 @@ def test_two_datasets_in_one_year_is_a_click_error(tmp_path: Path) -> None:
             str(a),
             "10",
             "--candidates",
-            "xx_b",
-            "2020",
+            "xx_a",
+            "2021",
             str(a),
             "10",
             "-o",
@@ -75,7 +75,29 @@ def test_two_datasets_in_one_year_is_a_click_error(tmp_path: Path) -> None:
     )
 
     assert result.exit_code == 1
-    assert "One dataset per year" in result.output
+    assert "more than once" in result.output
+
+
+def test_coverage_limits_the_years_a_cell_can_get(tmp_path: Path) -> None:
+    national, regional = ids("00", 100), ids("10", 100)
+    es = write_candidates(tmp_path / "es.parquet", dict.fromkeys(national + regional, "land"))
+    cat = write_candidates(tmp_path / "cat.parquet", dict.fromkeys(regional, "land"))
+    cells = tmp_path / "cat_cells.csv"
+    cells.write_text("id\n" + "\n".join(regional) + "\n")
+    out = tmp_path / "out.parquet"
+    base = ["select-background", "--candidates", "es_2025", "2025", str(es), "100"]
+    base += ["--candidates", "es_cat_2024", "2024", str(cat), "100", "-o", str(out)]
+
+    result = CliRunner().invoke(cli, [*base, "--coverage", "es_cat_2024", str(cells)])
+
+    assert result.exit_code == 0, result.output
+    frame = gpd.read_parquet(out).set_index("id")
+    assert set(frame.loc[national, "source_dataset"]) == {"es_2025"}
+    assert set(frame.loc[regional, "source_dataset"]) == {"es_2025", "es_cat_2024"}
+
+    unknown = CliRunner().invoke(cli, [*base, "--coverage", "es_ib_2024", str(cells)])
+    assert unknown.exit_code == 2
+    assert "no --candidates for es_ib_2024" in unknown.output
 
 
 def test_previous_chip_needing_a_decision_is_listed(tmp_path: Path) -> None:

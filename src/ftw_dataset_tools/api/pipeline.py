@@ -815,6 +815,7 @@ def _chips_grid(ctx: PipelineContext) -> tuple[str | None, str]:
                 chips_cfg.background_cells,
                 ctx.effective_year,
                 ctx.output_dir / f"{ctx.field_dataset}_grid.parquet",
+                dataset=ctx.field_dataset,
             )
         except background_chips.BackgroundCellsError as err:
             raise StageInputError(str(err)) from err

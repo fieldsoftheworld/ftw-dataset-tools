@@ -18,7 +18,19 @@ from ftw_dataset_tools.api.background import BackgroundError
     metavar="DATASET YEAR FILE CHIPS",
     help=(
         "A dataset of the source: its name, year, candidates file and chip count. "
-        "Repeat for each year of the source."
+        "Repeat for each dataset of the source."
+    ),
+)
+@click.option(
+    "--coverage",
+    "coverage",
+    type=(str, click.Path(exists=True, dir_okay=False)),
+    multiple=True,
+    metavar="DATASET FILE",
+    help=(
+        "The cells of a dataset's region (background-candidates --region-cells), when "
+        "the datasets of the source have different regions: a cell then gets a year "
+        "only from the datasets that cover it. Datasets without one cover every cell."
     ),
 )
 @click.option(
@@ -68,6 +80,7 @@ from ftw_dataset_tools.api.background import BackgroundError
 )
 def select_background_cmd(
     candidates: tuple[tuple[str, int, str, int], ...],
+    coverage: tuple[tuple[str, str], ...],
     output_file: str,
     target_fraction: float | None,
     exclude_file: str | None,
@@ -76,7 +89,8 @@ def select_background_cmd(
 ) -> None:
     """Select the background chips of one source from its candidates.
 
-    Each cell gets one of the source's years by a hash of its id. Each year
+    Each cell gets one of the source's years by a hash of its id (with
+    --coverage, one of the years of the datasets covering it). Each dataset
     then takes land cells, then coastal, then ocean (no more ocean than land
     and coastal together): all of them, or up to --target-fraction of its
     chips. There is no default share; it is to be decided by an experiment.
@@ -96,8 +110,16 @@ def select_background_cmd(
             --candidates at_2023 2023 at_2023_background.parquet 14901 \\
             --exclude other_chips.parquet -o at_background.parquet
     """
+    covered = dict(coverage)
+    unknown = sorted(set(covered) - {name for name, *_ in candidates})
+    if unknown:
+        raise click.BadParameter(
+            f"no --candidates for {', '.join(unknown)}", param_hint="--coverage"
+        )
     datasets = [
-        background_sample.DatasetCandidates(name, year, Path(path), chips)
+        background_sample.DatasetCandidates(
+            name, year, Path(path), chips, Path(covered[name]) if name in covered else None
+        )
         for name, year, path, chips in candidates
     ]
     try:
