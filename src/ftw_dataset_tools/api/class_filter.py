@@ -75,6 +75,23 @@ def get_distinct_classes(fields_file: str | Path, column: str) -> set[str | None
     return {row[0] for row in rows}
 
 
+def include_condition(class_filter: ClassFilter, column: str | None = None) -> str:
+    """SQL condition that is true for the rows of the filter's ``include`` classes.
+
+    Matching is on the class value cast to VARCHAR. With an empty ``include`` no row
+    matches.
+
+    Args:
+        column: Class column; defaults to the filter's primary column.
+    """
+    quoted = _safe_column(column or class_filter.column)
+    if not class_filter.include:
+        return "FALSE"
+    # Escape single quotes for safe string literals.
+    literals = ", ".join("'" + value.replace("'", "''") + "'" for value in class_filter.include)
+    return f"CAST({quoted} AS VARCHAR) IN ({literals})"
+
+
 def write_filtered_fields(
     fields_file: str | Path,
     output_path: str | Path,
@@ -92,15 +109,8 @@ def write_filtered_fields(
             column; pass a resolved name (see :func:`resolve_column`) when the
             dataset uses a fallback name.
     """
-    quoted = _safe_column(column or class_filter.column)
-    if class_filter.include:
-        # Escape single quotes for safe string literals; matching is on VARCHAR.
-        literals = ", ".join("'" + value.replace("'", "''") + "'" for value in class_filter.include)
-        where = f"WHERE CAST({quoted} AS VARCHAR) IN ({literals})"
-    else:
-        where = "WHERE FALSE"
-
-    query = f"SELECT * FROM '{sql_path(fields_file)}' {where}"
+    where = include_condition(class_filter, column)
+    query = f"SELECT * FROM '{sql_path(fields_file)}' WHERE {where}"
     conn = duckdb.connect(":memory:")
     try:
         return write_geoparquet(output_path, conn=conn, query=query)
