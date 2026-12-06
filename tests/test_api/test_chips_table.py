@@ -15,7 +15,12 @@ import pandas as pd
 import pytest
 
 from ftw_dataset_tools.api import chips_table
-from ftw_dataset_tools.api.chips_table import ChipsTableError, build_chips_table, resolve_inputs
+from ftw_dataset_tools.api.chips_table import (
+    ChipsTableError,
+    build_chips_table,
+    read_drop_chips,
+    resolve_inputs,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -187,9 +192,13 @@ class World:
             groups,
         )
 
-    def build(self, previous: Path, local: tuple[str, ...] = (), drop=(), name="x") -> Path:
+    def build(
+        self, previous: Path, local: tuple[str, ...] = (), drop=(), name="x", drop_chips=None
+    ) -> Path:
         out = self.root / f"{name}.parquet"
-        build_chips_table(self.inputs(local), out, previous, drop=drop, workers=2)
+        build_chips_table(
+            self.inputs(local), out, previous, drop=drop, workers=2, drop_chips=drop_chips
+        )
         return out
 
 
@@ -368,6 +377,40 @@ def test_drop_allows_losing_frozen_chips(world: World, later: Path) -> None:
     assert (("aa_2021", SHARED)) not in table(out)
 
 
+def test_drop_chips_allows_losing_exactly_the_listed_chips(world: World, later: Path) -> None:
+    """A partial update drops a few chips: those go, every other one keeps its splits."""
+    world.local("aa_2021", STAGED_ROWS[1:])
+    out = world.build(later, local=("aa_2021",), drop={"bb_2022"}, drop_chips={"aa_2021": {SHARED}})
+    t = table(out)
+    assert ("aa_2021", SHARED) not in t
+    assert t[("aa_2021", "ftw-33TUN0002")][0] == "test", "the other chips keep split_legacy"
+
+
+def test_drop_chips_refuses_an_unlisted_gone_chip(world: World, later: Path) -> None:
+    world.local("aa_2021", STAGED_ROWS[2:])
+    with pytest.raises(ChipsTableError, match=r"aa_2021: 2 chips .* 1 of them unlisted"):
+        world.build(later, local=("aa_2021",), drop={"bb_2022"}, drop_chips={"aa_2021": {SHARED}})
+
+
+def test_read_drop_chips(tmp_path: Path) -> None:
+    path = tmp_path / "dropped.csv"
+    path.write_text(
+        "\ufeffdataset,id\nse_2017,ftw-33VUE0102\nse_2017, ftw-33VUE0104\nfi_2020,x\n",
+        encoding="utf-8",
+    )
+    assert read_drop_chips(path) == {
+        "se_2017": frozenset({"ftw-33VUE0102", "ftw-33VUE0104"}),
+        "fi_2020": frozenset({"x"}),
+    }
+
+
+def test_read_drop_chips_needs_both_columns(tmp_path: Path) -> None:
+    path = tmp_path / "dropped.csv"
+    path.write_text("id\nftw-33VUE0102\n")
+    with pytest.raises(ChipsTableError, match="needs dataset and id columns"):
+        read_drop_chips(path)
+
+
 # --------------------------------------------------------------------------- #
 # Renamed chips
 # --------------------------------------------------------------------------- #
@@ -496,7 +539,8 @@ def test_refuses_leaving_out_a_dataset(world: World) -> None:
 def test_refuses_losing_a_frozen_chip(world: World, later: Path) -> None:
     world.local("aa_2021", STAGED_ROWS[1:])
     with pytest.raises(
-        ChipsTableError, match="1 chips of the previous table are gone, with their frozen splits"
+        ChipsTableError,
+        match="1 chips of the previous table are gone, 1 of them unlisted with their frozen splits",
     ):
         world.build(later, local=("aa_2021",), drop={"bb_2022"})
 

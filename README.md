@@ -197,6 +197,22 @@ chips settings are not — change `min_coverage`, `drop_border_chips`, `border_g
 `grid_file` or the class filter and you must re-run the `chips` stage for the change to
 reach the output.
 
+**Building some chips.** `--chip-ids FILE` (one grid id per line, as in the chips file's
+`id` column) makes the per-chip stages, `masks`, `stac`, `select_images` and
+`download_images`, build only those chips; the other stages are unchanged. It is for adding
+chips to a published collection without rebuilding the rest:
+
+```bash
+ftwd run config.yaml --only chips                     # the new chips file, in full
+ftwd run config.yaml --from masks --through download_images --chip-ids new.txt
+```
+
+`collection.json`, its sub-catalogs and `items.parquet` then list the listed chips alone
+(the extent and imagery item assets also count other chips on disk), so run it in a copy
+of the published files and merge them into the published collection before publishing, and run `docs` on the
+merged collection: `--chip-ids` refuses the docs stage, and an id the chips file does not
+hold at `min_coverage`.
+
 **Border chips.** `drop_border_chips` removes chips on the edge of a labelled cluster,
 where part of the chip falls outside the labelled area and its unlabelled side would be
 rasterised as background. Label collections are often sampled as separate blocks, so this
@@ -717,8 +733,9 @@ admin names, `geometry` and `bbox`. Rows are sorted by group, dataset and id, so
 `--previous` (required, path or URL) is the published table the frozen splits are carried
 from, and must have `split_admin2_v1`. The build refuses to lose a frozen split (a dataset
 of the previous table left out, or chips that vanish from one) unless `--drop <id>` allows
-it for that dataset; to change a carried chip's block or `split_hash_v1`; a duplicate chip;
-a split value other than train, val or test; a `--local` predefined dataset whose chips file
+it for that dataset, or `--drop-chips <csv>` (columns `dataset` and `id`) lists each chip
+that vanished, which keeps every other chip of the dataset guarded; to change a carried
+chip's block or `split_hash_v1`; a duplicate chip; a split value other than train, val or test; a `--local` predefined dataset whose chips file
 has no `split`; a predefined dataset no chip of which has a split; and a presence-only chip
 in a frozen val or test admin2 unit.
 

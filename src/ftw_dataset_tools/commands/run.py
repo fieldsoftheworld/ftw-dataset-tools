@@ -64,6 +64,14 @@ def _on_mask_start(total_grids: int, filtered_grids: int, total_tasks: int) -> N
     help="Run from the first stage through this stage (inclusive).",
 )
 @click.option(
+    "--chip-ids",
+    "chip_ids_file",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="File of grid ids, one per line: masks, stac and the imagery stages build only "
+    "these chips. The collection files then describe those chips alone; can't run docs.",
+)
+@click.option(
     "--list-stages",
     is_flag=True,
     default=False,
@@ -80,6 +88,7 @@ def run_cmd(
     only: str | None,
     from_stage: str | None,
     through_stage: str | None,
+    chip_ids_file: str | None,
     list_stages: bool,
     dry_run: bool,
 ) -> None:
@@ -99,6 +108,7 @@ def run_cmd(
         ftwd run config.yaml --only masks
         ftwd run config.yaml --from select_images
         ftwd run config.yaml --dry-run
+        ftwd run config.yaml --from masks --through download_images --chip-ids new.txt
     """
     if list_stages:
         click.echo("Pipeline stages (in order):")
@@ -129,6 +139,11 @@ def run_cmd(
             "No stages selected to run. Check enabled flags or stage selectors."
         )
 
+    try:
+        chip_ids = pipeline.read_chip_ids(chip_ids_file) if chip_ids_file else None
+    except pipeline.StageInputError as err:
+        raise click.BadParameter(str(err), param_hint="--chip-ids") from err
+
     provenance = config.provenance_dict()
 
     if dry_run:
@@ -144,6 +159,8 @@ def run_cmd(
         click.echo(click.style("Stages that would run:", fg="cyan", bold=True))
         for stage in stages:
             click.echo(f"  - {stage}")
+        if chip_ids is not None:
+            click.echo(f"Chips: {len(chip_ids):,} (--chip-ids)")
         return
 
     click.echo(click.style("Running dataset pipeline from config", fg="cyan", bold=True))
@@ -157,6 +174,7 @@ def run_cmd(
             on_mask_progress=_on_mask_progress,
             on_mask_start=_on_mask_start,
             provenance=provenance,
+            chip_ids=chip_ids,
         )
         pipeline.run_pipeline(ctx, stages)
         sys.stdout.write("\n")

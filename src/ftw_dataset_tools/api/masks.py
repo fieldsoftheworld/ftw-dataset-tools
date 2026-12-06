@@ -38,7 +38,7 @@ from ftw_dataset_tools.api.logging_config import get_logger
 from ftw_dataset_tools.api.raster_stats import compute_band_stats, embed_band_stats
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Collection, Iterable
     from concurrent.futures import Future
 
     from affine import Affine
@@ -143,6 +143,7 @@ def build_chip_dirs(
     year: int | None = None,
     grid_id_col: str = "id",
     coverage_col: str | None = "field_coverage_pct",
+    chip_ids: Collection[str] | None = None,
 ) -> dict[str, Path]:
     """Create per-chip directories for grids at or above the coverage threshold.
 
@@ -156,6 +157,7 @@ def build_chip_dirs(
         year: Optional year folded into the item id
         grid_id_col: Column name for grid cell ID
         coverage_col: Column name for field coverage percentage; falsy disables filtering
+        chip_ids: Only these grid ids (``ftwd run --chip-ids``); None creates them all
 
     Returns:
         Dict mapping item_id to its created directory.
@@ -188,7 +190,10 @@ def build_chip_dirs(
     finally:
         conn.close()
 
-    return chip_dirs_for_ids((row[0] for row in rows), chips_base_dir, year)
+    ids = (row[0] for row in rows)
+    if chip_ids is not None:
+        ids = (grid_id for grid_id in ids if str(grid_id) in chip_ids)
+    return chip_dirs_for_ids(ids, chips_base_dir, year)
 
 
 def get_mask_output_path(
@@ -1900,6 +1905,7 @@ def create_masks(
     utm: bool = True,
     label_extent_file: str | Path | None = None,
     boundary_width: float | None = None,
+    chip_ids: Collection[str] | None = None,
 ) -> dict[MaskType, CreateMasksResult]:
     """
     Create raster masks from vector boundaries for each grid cell.
@@ -1946,6 +1952,8 @@ def create_masks(
                   processing. total_tasks is the number of rasterizations actually queued
                   (filtered_grids x rasterization groups, less anything skip_existing
                   filtered out), which is what on_progress counts up to.
+        chip_ids: Only these grid ids (``ftwd run --chip-ids``); None burns every cell
+                  that passes the coverage filter.
 
     Returns:
         A CreateMasksResult per requested mask type, keyed by that type.
@@ -2005,6 +2013,8 @@ def create_masks(
     grid_cells = _read_grid_cells(
         conn, chips_path, grid_id_col, grid_geom_col, coverage_col, min_coverage, with_geometry=utm
     )
+    if chip_ids is not None:
+        grid_cells = [row for row in grid_cells if str(row[0]) in chip_ids]
     total_cells = len(grid_cells)
 
     if chip_dirs is None:

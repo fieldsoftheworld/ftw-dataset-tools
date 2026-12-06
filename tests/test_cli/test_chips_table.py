@@ -75,6 +75,21 @@ def test_chips_table_refusal_is_a_click_error(world: World) -> None:
     assert result.exit_code == 0, result.output
 
 
+def test_chips_table_drop_chips_file(world: World) -> None:
+    world.write_catalog({"aa_2021": ("zz", "block3x3")})
+    bad = world.root / "bad.csv"
+    bad.write_text("id\nftw-33TUN0000\n")
+    result = CliRunner().invoke(cli, [*_args(world), "--drop-chips", str(bad)])
+    assert result.exit_code == 1
+    assert "needs dataset and id columns" in result.output
+    good = world.root / "good.csv"
+    good.write_text("dataset,id\naa_2021,ftw-33TUN0000\n")
+    result = CliRunner().invoke(
+        cli, [*_args(world), "--drop", "bb_2022", "--drop-chips", str(good)]
+    )
+    assert result.exit_code == 0, result.output
+
+
 def test_chips_table_new_local_needs_group(world: World) -> None:
     world.local("dd_2024", [("ftw-33TUN8080", "train")])
     result = CliRunner().invoke(cli, _args(world, "--local", str(world.staging / "dd_2024")))

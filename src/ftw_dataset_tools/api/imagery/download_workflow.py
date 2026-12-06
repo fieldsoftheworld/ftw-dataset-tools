@@ -35,7 +35,7 @@ from ftw_dataset_tools.api.stac_items import write_item
 
 if TYPE_CHECKING:
     import logging
-    from collections.abc import Iterable
+    from collections.abc import Collection, Iterable
     from pathlib import Path
 
     from ftw_dataset_tools.api.imagery.image_download import DownloadResult
@@ -125,6 +125,7 @@ def download_imagery_for_catalog(
     workers: int = DEFAULT_WORKERS,
     keep_remote_refs: bool = False,
     slots: Iterable[str] | None = None,
+    chip_item_ids: Collection[str] | None = None,
 ) -> DownloadWorkflowResult:
     """Download imagery for all S2 child items in a catalog.
 
@@ -152,6 +153,8 @@ def download_imagery_for_catalog(
             `clipped` asset, instead of replacing them with a local `image`
         slots: Only download these imagery slots (e.g. ``MOSAIC_SLOTS``); None
             downloads every selected slot
+        chip_item_ids: Only the imagery of these chip items (``ftwd run --chip-ids``);
+            None downloads every chip's
 
     Returns:
         DownloadWorkflowResult with success/skipped/failed counts and details
@@ -164,6 +167,8 @@ def download_imagery_for_catalog(
     # failures rather than silently dropped from the run.
     unreadable: list[dict] = []
     child_items = find_s2_child_items(catalog_dir, unreadable=unreadable, slots=slots)
+    if chip_item_ids is not None:
+        child_items = [pair for pair in child_items if _parent_id(pair[0]) in chip_item_ids]
     result.failed += len(unreadable)
     result.failed_details.extend(unreadable)
 
@@ -219,6 +224,12 @@ def download_imagery_for_catalog(
         result.previews_redrawn = redraw.redrawn
         result.previews_redraw_failed = redraw.failed
     return result
+
+
+def _parent_id(item: pystac.Item) -> str | None:
+    """The chip item id an imagery child item belongs to."""
+    parsed = parse_child_id(item.id)
+    return parsed[0] if parsed is not None else None
 
 
 @dataclass
