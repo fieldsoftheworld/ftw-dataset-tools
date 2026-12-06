@@ -617,6 +617,8 @@ ftwd create-ftw-grid ./mgrs_partitioned/ -o ./ftw_output/
 - `-o, --output` - Output path (required for folder input)
 - `--km-size` - Grid cell size in km (default: 2). Must divide 100 evenly (1, 2, 4, 5, 10, 20, 25, 50, 100)
 
+The geometry decides where each 1km cell goes. A cell goes to the GZD its centroid lies in, even if its `GZD` column and code name another (the Source Coop MGRS grid files 06K cells under 18K, 33W under 33C, and so on). A cell whose code names another 100km square or 1km cell gets its centroid's code. If the cell its centroid lies in is already there, it's one of the source's slivers along 100km square edges (up to 0.006 km²): it's dropped, and the strip it covered, which no other cell covers, is left out of the grid (3.5 km² over the whole Source Coop grid). Such a row larger than 0.01 km² stops the command, as do `kmSQ_ID`/`EASTING`/`NORTHING` columns that disagree with the code. Folder output is partitioned by those GZDs, so one input file can feed two partitions. The command also stops if a grid cell isn't a single polygon at most 1.1 × `--km-size` across.
+
 **Output columns:**
 - `gzd` - Grid Zone Designator
 - `mgrs_10km` - 10km MGRS code from source
@@ -719,6 +721,48 @@ a split value other than train, val or test; a `--local` predefined dataset whos
 has no `split`; a predefined dataset no chip of which has a split; and a presence-only chip
 in a frozen val or test admin2 unit.
 
+### chips-land-cover
+
+Write the Impact Observatory land cover of every (id, year) in a chips table, such as the
+root chips table above, for the catalog to join on:
+
+```bash
+ftwd chips-land-cover staging/chips/chips.parquet work/chips_land_cover.parquet --workers 32
+```
+
+Each distinct (id, year) is one row, sorted by both, with the same IO maps as
+`add-land-cover`: `landcover_year` is the map read (the chip's year, or the nearest year
+IO has, with `landcover_year_exact: false`; IO covers 2017-2023, so 2024 and 2025 read
+2023), `landcover_<class>_pct` is each IO class's share of the chip's valid pixels
+(`water`, `trees`, `flooded_vegetation`, `crops`, `built_area`, `bare_ground`, `snow_ice`,
+`clouds`, `rangeland`; they sum to 100), `landcover_nodata_pct` is the share of the chip's
+pixels without a class, and `landcover_dominant` is the IO name of the largest class. A
+chip whose tile has no IO map gets nulls. The year is the `--year-col` column, or the
+trailing `_YYYY` of `--dataset-col` where that column is absent or null. Years that resolve
+to the same map share one read.
+
+The values can differ slightly from a dataset's own `ftw:landcover_*` (from
+`add-land-cover`): a chip across a grid-zone or latitude-band edge reads every tile it
+touches (`add-land-cover` reads one, so the part in the other tile counts as nodata
+there), the tile is the id's zone with the band of the chip's centre (some ids carry a
+wrong band letter), chips across the antimeridian are read whole, and values outside IO's
+legend count as nodata. Where a second tile has no map for the year, its part of the chip
+counts as nodata (the run logs how many chips this affects).
+
+The run is resumable: finished rows wait in `<output>.parts/` until the end, and a rerun
+skips them (`--no-resume` starts over). The parts folder records the code and settings
+that wrote it, and a run with different ones refuses to resume it. Once a run finishes
+without failures the parts are deleted, so running it again recomputes everything. A chip
+that still fails to read after a few attempts is listed in `<output stem>_failures.parquet`
+and the command exits with an error; rerun it to retry those chips. When an IO map can't
+be opened, the rest of its read task fails at once, and when tasks on `--max-failed-tasks`
+(default 20) different maps in a row read nothing the run stops, keeping what it
+finished. One bad map alone never stops the run; its chips go to the failures file.
+
+On the full root chips table (3.09M rows, 2.49M chip reads) the run takes about 70
+minutes with `--workers 32` on a large instance, and loading and planning use about 5 GB
+of memory.
+
 ### chips-tiles
 
 Tile the root chips table into PMTiles, every chip location at every zoom (needs
@@ -741,6 +785,51 @@ admin2 split, a footprint below 0.5 km2, and an archive where tippecanoe dropped
 at any zoom. `--thumbnail` renders `--style` over the tiles at `--tiles-url` with a running
 [chiitiler](https://github.com/Kanahiro/chiitiler) (`--server`, default
 `http://localhost:13579`) into a WebP, and refuses a blank image.
+
+### background-candidates and select-background
+
+Background chips are grid cells with no field, so their masks are all background.
+`background-candidates` finds them for one dataset: the cells of its region, given as GAUL
+2024 units (an ISO3 code, `gaul1:<code>` or `gaul2:<code>`), plus a sea band of `--band-km`
+(default 2) around it, that no field kept by the class filter overlaps:
+
+```bash
+ftwd background-candidates dk-2023.parquet --region DNK \
+    --class-filter filters/denmark_filter.yaml -o dk_2023_background.parquet
+```
+
+Cells overlapping land outside the region are left out, and so are sea cells nearer other
+land than the region's (the halfway line in shared seas). `--exclude-region` leaves units
+out of the region, such as islands the dataset doesn't cover; regions crossing the
+antimeridian are refused. Polygons with no class count as background. Each cell gets
+`background_class` (`land` when at least 99% of it is on land, `coastal`, or `ocean`),
+`land_pct`, `distance_to_land_km`, `source_polygons` (polygons of any class overlapping
+it), `unfiltered_coverage_pct` (the share they cover) and `distance_to_field_km` (from the
+cell's centre to the bounding-box centre of the nearest polygon of any class), reported only: far
+land can be true background, so leave units the source doesn't cover out of the region instead. Lakes outside every GAUL unit come out as `ocean`.
+
+`select-background` takes one source's candidates across its years. Each cell gets one
+year by a hash of its id, so the years are mixed and a cell appears once; each year takes
+land cells, then coastal, then ocean up to the land and coastal taken. By default it takes
+all of them: there is no default share of background chips, as it is to be decided by an
+experiment. `--target-fraction` caps each year at that share of its chips. `--exclude` lists chip ids to
+leave out (`id`, and `year` to leave one out in that year only), such as chips of other
+datasets. The output has `id`, `source_dataset`, `year`, the candidate columns and
+`stale`.
+
+`--previous` freezes an earlier selection (its committed output): every chip in it is
+kept with its year, and new picks, for a year added to the source or to top up a target,
+come only from cells not in it. A previous chip that is no longer a candidate or is now
+excluded is kept with `stale` set and listed as needing a decision; `--drop-stale` leaves
+those out and prints their ids. Keep the `--exclude` file committed too: chips rejected in
+the visual review and dropped stale chips go into it, so no later run picks them again.
+
+```bash
+ftwd select-background \
+    --candidates at_2022 2022 at_2022_background.parquet 14628 \
+    --candidates at_2023 2023 at_2023_background.parquet 14901 \
+    -o at_background.parquet
+```
 
 ### redraw-previews
 

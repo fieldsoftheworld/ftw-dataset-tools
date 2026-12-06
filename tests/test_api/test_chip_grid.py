@@ -445,3 +445,17 @@ class TestDropStrayParts:
         assert drop_stray_parts(conn, "grid_table") == (1, 0)
         geom_type = conn.execute("SELECT ST_GeometryType(geometry) FROM grid_table").fetchone()[0]
         assert geom_type == "POLYGON"
+
+
+def test_reprojector_takes_a_single_point() -> None:
+    import warnings
+
+    import numpy as np
+
+    from ftw_dataset_tools.api.chip_grid import reprojector
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out = reprojector("EPSG:32633", "EPSG:4326")(np.array([[500_000.0, 5_400_000.0]]))
+    assert out.shape == (1, 2)
+    assert out[0, 0] == pytest.approx(15.0)
