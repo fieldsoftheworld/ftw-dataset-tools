@@ -25,7 +25,6 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import duckdb
-import pystac
 
 from ftw_dataset_tools.api import (
     admin_names,
@@ -63,10 +62,10 @@ from ftw_dataset_tools.api.geo import (
     sql_path,
 )
 from ftw_dataset_tools.api.imagery import download_imagery_for_catalog
-from ftw_dataset_tools.api.imagery.catalog_ops import has_existing_scenes
 from ftw_dataset_tools.api.imagery.preview_workflow import preview_imagery_for_catalog
 from ftw_dataset_tools.api.imagery.selection_workflow import (
     find_chip_items,
+    item_without_imagery,
     require_mosaic_years,
     select_imagery_modes_for_catalog,
 )
@@ -1084,21 +1083,17 @@ def _finish_removed_chips(ctx: PipelineContext, missing: list[str]) -> list[str]
     between leaves a chip that the chips file doesn't have at all but whose item,
     catalog link and items.parquet row are still there. ``missing`` are chips absent
     from the chips file (not merely below ``min_coverage``); of those, only one whose
-    item is still on disk without imagery is removed.
+    item is still on disk without imagery is removed. A listed chip that left the chips
+    file for another reason (a smaller scale percent) and never got imagery looks the
+    same and is removed too, which costs nothing it had.
     """
     paths = {
-        chip: path
-        for chip in missing
-        if (path := _chip_item_path(ctx, chip)).is_file() and not _item_has_imagery(path)
+        chip: path for chip in missing if item_without_imagery(path := _chip_item_path(ctx, chip))
     }
     if paths:
         logger.warning(f"Finishing the removal of {len(paths):,} dropped chip(s): {sorted(paths)}")
         chip_removal.remove_chips(ctx.output_dir, paths.values())
     return sorted(paths)
-
-
-def _item_has_imagery(item_path: Path) -> bool:
-    return has_existing_scenes(pystac.Item.from_file(str(item_path)))
 
 
 def _chip_item_path(ctx: PipelineContext, chip: str) -> Path:

@@ -71,6 +71,7 @@ __all__ = [
     "SkipCode",
     "drop_chips_without_imagery",
     "find_chip_items",
+    "item_without_imagery",
     "require_mosaic_years",
     "resolve_selection_conflicts",
     "run_chip_selection",
@@ -537,7 +538,7 @@ def drop_chips_without_imagery(
     """
     reasons = _uncovered_reasons(result)
     paths = {item.id: path for item, path in chip_items}
-    gone = [chip for chip in sorted(reasons) if chip in paths and _droppable(paths[chip])]
+    gone = [chip for chip in sorted(reasons) if chip in paths and item_without_imagery(paths[chip])]
     if not gone:
         return []
     for chip in gone:
@@ -573,7 +574,11 @@ def _no_imagery(detail: dict) -> bool:
     return detail.get("code") == SkipCode.NO_IMAGERY
 
 
-def _droppable(item_path: Path) -> bool:
+def item_without_imagery(item_path: Path) -> bool:
+    """Whether the chip's item is on disk and holds no complete selection in any mode.
+
+    The drop and the pipeline's finishing of a stopped drop both use this rule.
+    """
     return item_path.is_file() and not _holds_imagery(item_path)
 
 
