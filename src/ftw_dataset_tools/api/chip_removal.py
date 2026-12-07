@@ -56,6 +56,10 @@ def remove_chips(catalog_dir: Path | str, item_paths: Iterable[Path]) -> ChipRem
         return result
     collection_path = catalog_dir / "collection.json"
     collection = _read_json(collection_path) if collection_path.is_file() else None
+    # The tables first, the folders last: a run stopped in between leaves the chip's
+    # folder, so the next selection finds the chip again and finishes the removal.
+    if collection is not None:
+        _drop_rows(collection, catalog_dir, items, result)
     for _item_id, _grid, path in items:
         square = _unlink_from_subcatalog(path)
         if square is not None:
@@ -65,8 +69,19 @@ def remove_chips(catalog_dir: Path | str, item_paths: Iterable[Path]) -> ChipRem
         shutil.rmtree(path.parent, ignore_errors=True)
         if square is not None and not any(square.iterdir()):
             square.rmdir()
-    if collection is None:
-        return result
+    if collection is not None:
+        _write_json(collection, collection_path)
+    return result
+
+
+def _drop_rows(
+    collection: dict,
+    catalog_dir: Path,
+    items: list[tuple[str, str, Path]],
+    result: ChipRemovalResult,
+) -> None:
+    """Drop the chips' rows from the chips GeoParquet and items.parquet, and refresh
+    the collection's assets for them (written by the caller)."""
     assets = collection.get("assets") or {}
     chips_file = _asset_path(assets, "chips", catalog_dir)
     if chips_file is not None:
@@ -79,8 +94,6 @@ def remove_chips(catalog_dir: Path | str, item_paths: Iterable[Path]) -> ChipRem
             _refresh_asset(collection, "items", items_file)
         else:
             assets.pop("items")
-    _write_json(collection, collection_path)
-    return result
 
 
 def _read_item(path: Path) -> tuple[str, str, Path]:

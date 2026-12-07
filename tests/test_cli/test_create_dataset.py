@@ -511,7 +511,10 @@ class TestCreateDatasetImageSelectionErrors:
             ],
         )
 
-        result = _invoke(sample_fields_geoparquet)
+        with patch(
+            "ftw_dataset_tools.api.imagery.mosaic_selection.year_available", return_value=True
+        ):
+            result = _invoke(sample_fields_geoparquet, "--imagery-mode", "mosaics")
 
         assert result.exit_code == 0, result.output
         assert "Dropped chips without imagery: 1" in result.output

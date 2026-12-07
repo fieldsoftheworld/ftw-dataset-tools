@@ -8,9 +8,10 @@ from typing import TYPE_CHECKING
 import duckdb
 import geopandas as gpd
 import pystac
+import pytest
 from shapely.geometry import LineString, box
 
-from ftw_dataset_tools.api import pipeline
+from ftw_dataset_tools.api import chip_removal, pipeline
 from ftw_dataset_tools.api.chip_removal import remove_chips
 from ftw_dataset_tools.api.config import DatasetConfig
 
@@ -161,6 +162,29 @@ class TestRemoveChips:
 
         assert result.item_ids == []
         assert (ctx.output_dir / "collection.json").read_bytes() == collection
+
+    def test_a_removal_stopped_before_the_folders_is_finished_by_the_next(
+        self, sample_geoparquet_4326: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The rows go first: a chip whose folder is left is found and removed again."""
+        ctx = build_dataset(sample_geoparquet_4326, tmp_path / "out")
+        gone = item_path(ctx, "ftw-33TXN0103")
+
+        def killed(*_args: object, **_kwargs: object) -> None:
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patched:
+            patched.setattr(chip_removal.shutil, "rmtree", killed)
+            with pytest.raises(KeyboardInterrupt):
+                remove_chips(ctx.output_dir, [gone])
+        assert "ftw-33TXN0103" not in chips_ids(ctx)
+        assert gone.is_file()
+
+        result = remove_chips(ctx.output_dir, [gone])
+
+        assert (result.chips_rows, result.items_rows) == (0, 0)
+        assert not gone.parent.exists()
+        assert catalog_item_ids(ctx) == ["ftw-33TXM0102_2024", "ftw-33TXN0102_2024"]
 
     def test_without_a_collection_only_the_folder_goes(self, tmp_path: Path) -> None:
         chip_dir = tmp_path / "chips" / "33TXN" / "ftw-33TXN0102_2024"

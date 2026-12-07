@@ -535,4 +535,29 @@ class TestSelectImagesDropsChipsWithoutImagery:
         assert "Total with mosaics: 2/2" in result.output
         assert UNCOVERED not in chips_ids(ctx)
         assert not item_path(ctx, UNCOVERED).parent.exists()
-        assert [d["chip"] for d in json.loads(report.read_text())["dropped"]] == [UNCOVERED_ITEM]
+        saved = json.loads(report.read_text())
+        assert [d["chip"] for d in saved["dropped"]] == [UNCOVERED_ITEM]
+        assert saved["total_processed"] == 3
+        assert "rerun the docs stage" in result.output
+
+    def test_a_single_chip_is_never_dropped(
+        self, sample_geoparquet_4326: Path, tmp_path: Path
+    ) -> None:
+        from tests.test_api.test_chip_removal import build_dataset, chips_ids, item_path
+        from tests.test_api.test_imagery.test_drop_without_imagery import (
+            UNCOVERED,
+            UNCOVERED_ITEM,
+            mosaics,
+        )
+
+        ctx = build_dataset(sample_geoparquet_4326, tmp_path / "out")
+        path = item_path(ctx, UNCOVERED)
+        with mosaics({UNCOVERED_ITEM}):
+            result = CliRunner().invoke(
+                cli, ["select-images", str(path), "--imagery-mode", "mosaics", "--year", "2024"]
+            )
+
+        assert result.exit_code == 0, result.output
+        assert "Dropped" not in result.output
+        assert path.is_file()
+        assert UNCOVERED in chips_ids(ctx)

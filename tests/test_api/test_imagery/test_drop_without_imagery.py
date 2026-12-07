@@ -132,6 +132,16 @@ class TestPipeline:
         assert ctx.selection_result.dropped == []
         assert ctx.selection_result.by_mode["mosaics"].skipped == 2
 
+    def test_the_caller_can_keep_chips_without_imagery(self, ctx: pipeline.PipelineContext) -> None:
+        with mosaics({UNCOVERED_ITEM}):
+            result = selection_workflow.select_imagery_modes_for_catalog(
+                ctx.output_dir, "mosaics", year=2024, workers=1, drop_without_imagery=False
+            )
+
+        assert result.dropped == []
+        assert UNCOVERED in chips_ids(ctx)
+        assert item_path(ctx, UNCOVERED).is_file()
+
     def test_failing_on_a_missing_chip_drops_nothing(self, ctx: pipeline.PipelineContext) -> None:
         with mosaics({UNCOVERED_ITEM}), pytest.raises(NoCloudFreeScenesError):
             selection_workflow.select_imagery_modes_for_catalog(
@@ -170,10 +180,18 @@ class TestBothModes:
 
 
 class TestWhichChipsAreDropped:
-    def _result(self, *details: tuple[str, str]) -> MultiModeSelectionResult:
+    def _result(self, *details: tuple[str, str], mode: str = "mosaics") -> MultiModeSelectionResult:
         skipped = [{"chip": chip, "code": code, "reason": "r"} for chip, code in details]
-        mode = SelectionWorkflowResult(skipped=len(skipped), skipped_details=skipped)
-        return MultiModeSelectionResult(by_mode={"mosaics": mode})
+        result = SelectionWorkflowResult(skipped=len(skipped), skipped_details=skipped)
+        return MultiModeSelectionResult(by_mode={mode: result})
+
+    def test_scenes_alone_never_drop_a_chip(self, ctx: pipeline.PipelineContext) -> None:
+        """No scene can mean unreadable candidates or this run's cloud limits."""
+        path = item_path(ctx, UNCOVERED)
+        item = pystac.Item.from_file(str(path))
+        result = self._result((UNCOVERED_ITEM, SkipCode.NO_IMAGERY), mode="scenes")
+        assert drop_chips_without_imagery(ctx.output_dir, result, [(item, path)]) == []
+        assert path.is_file()
 
     def test_a_chip_skipped_for_its_input_is_left_alone(
         self, ctx: pipeline.PipelineContext

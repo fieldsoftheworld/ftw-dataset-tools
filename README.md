@@ -90,13 +90,18 @@ same collection the Earth Search backend queries. Set
 `--search-backend earth-search` on `ftwd select-images`) to query the Earth
 Search STAC API instead.
 
-A chip that selection finds no imagery for in any of the configured modes is dropped from
+A chip that no mosaic of its year covers in every quarter (no tile or set of tiles, or too
+much nodata in all of them), and that doesn't have imagery in another mode, is dropped from
 the dataset: its row in the chips file, its folder (masks and item), its sub-catalog link and
 its `items.parquet` row are removed. Each dropped chip is logged with the reason and the
 summary counts them. This holds for `ftwd run` (also with `--chip-ids`), `create-dataset`
-and `ftwd select-images`. Selection takes a mode's slots all or none (both seasons, or all
-four quarters), so every chip left has complete imagery in at least one mode. A chip whose
-selection failed is kept, for a rerun to retry.
+and `ftwd select-images` on a dataset (not on a single chip). Selection takes a mode's slots
+all or none (both seasons, or all four quarters), so such a chip has no imagery at all. A chip
+whose selection failed is kept, for a rerun to retry. Scene selection alone never drops a
+chip: whether it finds scenes depends on the run's cloud limits and on reads that can fail.
+After `ftwd select-images` drops chips, rerun the docs stage to update the README, AGENTS.md
+and tiles. A rerun from `chips` brings a dropped chip back and drops it again, so the other
+chips keep their splits; a rerun from `scale` or `splits` assigns splits without it.
 
 Set `stages.stac.checksums: true` to add a `file:checksum` to the assets the `stac` stage
 itself writes: the label masks on every chip item, and the parquet collection assets

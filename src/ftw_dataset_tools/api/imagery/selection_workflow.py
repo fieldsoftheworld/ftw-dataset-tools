@@ -455,6 +455,7 @@ def select_imagery_modes_for_catalog(
     year: int | None,
     force: bool = False,
     chip_items: list[tuple[pystac.Item, Path]] | None = None,
+    drop_without_imagery: bool = True,
     **options: Any,
 ) -> MultiModeSelectionResult:
     """Select imagery for every chip in each of ``imagery_modes``, scenes first.
@@ -474,6 +475,8 @@ def select_imagery_modes_for_catalog(
         force: Replace a conflicting or existing selection in the mode being run
         chip_items: (item, item_path) pairs to select for instead of every chip
                     found under ``catalog_dir``
+        drop_without_imagery: Remove the chips mosaics found no imagery for from the
+                    dataset (see :func:`drop_chips_without_imagery`)
         **options: Passed on to :func:`_select_mode`
 
     Raises:
@@ -505,7 +508,8 @@ def select_imagery_modes_for_catalog(
                 chip_items=chip_items,
                 **options,
             )
-        result.dropped = drop_chips_without_imagery(catalog_dir, result, chip_items)
+        if drop_without_imagery:
+            result.dropped = drop_chips_without_imagery(catalog_dir, result, chip_items)
     finally:
         # Selection runs after the stac stage wrote the collection: declare what
         # landed and the dates it spans, also when a mode failed after another had
@@ -520,19 +524,25 @@ def drop_chips_without_imagery(
     result: MultiModeSelectionResult,
     chip_items: list[tuple[pystac.Item, Path]],
 ) -> list[dict]:
-    """Remove the chips that selection found no imagery for in any mode; returns them.
+    """Remove the chips that mosaic selection found no imagery for; returns them.
 
-    A chip is dropped when a mode found no imagery for it (``NO_IMAGERY``), no mode
-    failed on it, and it holds no complete selection in any mode. Selection picks a
-    mode's slots all or none (both seasons, or all four quarters), so such a chip has
-    no imagery at all. A chip that failed is kept for a rerun to retry, and one
-    skipped for its input (no bbox or year) is left alone.
+    A chip is dropped when mosaic selection found no complete year for it
+    (``NO_IMAGERY``: no tile or set of tiles covers it in some quarter, or every one
+    has too much nodata), no mode failed on it, and it doesn't hold a complete
+    selection in any mode. Selection picks a mode's slots all or none, so such a chip
+    has no imagery at all. Only mosaics decide: a mosaic read error fails the chip,
+    while scene selection also reports a chip as having no imagery when its
+    candidates could not be read, or none passed the cloud limits of this run. A chip
+    that failed is kept for a rerun to retry, and one skipped for its input (no bbox
+    or year) is left alone.
     """
+    mosaics = result.by_mode.get("mosaics")
+    if mosaics is None:
+        return []
     failed = {d.get("chip") for r in result.by_mode.values() for d in r.failed_details}
     reasons = {
         d["chip"]: d.get("reason") or "no imagery"
-        for r in result.by_mode.values()
-        for d in r.skipped_details
+        for d in mosaics.skipped_details
         if d.get("code") == SkipCode.NO_IMAGERY and d["chip"] not in failed
     }
     paths = {item.id: path for item, path in chip_items}
