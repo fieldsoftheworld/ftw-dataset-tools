@@ -408,10 +408,10 @@ def select_images_cmd(
     By default, chips that already have imagery selections in the mode being run
     are skipped. Use --force to overwrite existing selections in that mode.
 
-    A chip that no mosaic of its year covers in every quarter, and that has no
-    imagery in another mode, is dropped from the dataset: its row in the chips file,
-    its folder (masks and item), its catalog link and its row in items.parquet are
-    removed. A single chip given as INPUT_PATH is never dropped.
+    A chip that no mosaic tile of its year covers in some quarter, and that has no
+    scenes and wasn't missed by scene selection, is dropped from the dataset: its row
+    in the chips file, its folder (masks and item), its catalog link and its row in
+    items.parquet are removed. A single chip given as INPUT_PATH is never dropped.
 
     \b
     INPUT_PATH: One of:

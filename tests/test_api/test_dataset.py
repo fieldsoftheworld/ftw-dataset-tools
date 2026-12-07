@@ -250,6 +250,32 @@ class TestCreateDatasetStageOrder:
         ]
         assert seen.index("stac") < seen.index("imagery") < seen.index("docs")
 
+    def test_the_counts_are_refreshed_after_the_imagery_hook(
+        self, monkeypatch, tmp_path: Path
+    ) -> None:
+        """Selection can drop chips; the summary must not count them."""
+        from ftw_dataset_tools.api import dataset as dataset_module
+        from ftw_dataset_tools.api import pipeline
+
+        fields = gpd.GeoDataFrame({"id": [1]}, geometry=[box(0, 0, 1, 1)], crs="EPSG:4326")
+        fields_path = tmp_path / "f.parquet"
+        fields.to_parquet(fields_path)
+
+        seen: list[str] = []
+        for name in pipeline.STAGE_ORDER:
+            monkeypatch.setitem(pipeline._STAGE_FUNCS, name, lambda _ctx: None)
+        monkeypatch.setattr(pipeline, "refresh_chip_counts", lambda _ctx: seen.append("refresh"))
+
+        dataset_module.create_dataset(
+            fields_file=fields_path,
+            output_dir=tmp_path / "out",
+            split_type="random-uniform",
+            year=2024,
+            on_imagery=lambda _collection_dir: seen.append("imagery"),
+        )
+
+        assert seen == ["imagery", "refresh"]
+
     def test_no_hook_means_no_imagery_step(self, monkeypatch, tmp_path: Path) -> None:
         from ftw_dataset_tools.api import dataset as dataset_module
         from ftw_dataset_tools.api import pipeline

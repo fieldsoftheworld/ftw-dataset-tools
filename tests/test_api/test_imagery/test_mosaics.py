@@ -348,6 +348,7 @@ class TestSelectMosaicsForChip:
         assert result.skipped_reason == (
             "No complete 2024 mosaics: Q2 nodata in chip window (32UNA_0_0 0.50%)"
         )
+        assert not result.uncovered
 
     def test_footprint_reaches_the_tile_and_nodata_checks(self) -> None:
         footprint = {
@@ -515,6 +516,7 @@ class TestSelectMosaicsForChip:
         assert result.skipped_reason == (
             "No complete 2024 mosaics: Q1 no mosaic tile, nor any set of tiles, covers the chip"
         )
+        assert result.uncovered
 
     def test_an_unavailable_year_is_skipped_not_replaced(self) -> None:
         tiles = MagicMock()
@@ -525,6 +527,7 @@ class TestSelectMosaicsForChip:
             result = select_mosaics_for_chip("chip_001", CHIP_BBOX, 2026)
         assert not result.success
         assert result.skipped_reason == "No mosaics for 2026"
+        assert not result.uncovered
         tiles.assert_not_called()
 
 

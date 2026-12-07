@@ -570,7 +570,8 @@ def create_dataset_cmd(
             click.echo(f"  Collection: {result.stac_result.collection_path}")
             click.echo(f"  Sub-catalogs: {len(result.stac_result.subcatalog_paths):,}")
             click.echo(f"  Items: {result.stac_result.total_items:,}")
-            click.echo(f"  Items parquet: {result.stac_result.items_parquet_path}")
+            if result.stac_result.items_parquet_path is not None:
+                click.echo(f"  Items parquet: {result.stac_result.items_parquet_path}")
 
         if result.docs_result is not None:
             click.echo("")

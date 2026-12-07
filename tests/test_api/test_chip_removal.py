@@ -38,8 +38,8 @@ def build_dataset(
         **config,
     }
     ctx = pipeline.build_context(DatasetConfig.from_dict(data))
-    ctx.output_dir.mkdir(parents=True)
-    ctx.chips_base_dir.mkdir()
+    ctx.output_dir.mkdir(parents=True, exist_ok=True)
+    ctx.chips_base_dir.mkdir(exist_ok=True)
     cells = [box(18.0 + 0.01 * i, 40.0, 18.01 + 0.01 * i, 40.01) for i in range(len(CHIPS))]
     gpd.GeoDataFrame(
         {"id": list(CHIPS), "field_coverage_pct": [20.0] * len(CHIPS)},
@@ -185,6 +185,42 @@ class TestRemoveChips:
         assert (result.chips_rows, result.items_rows) == (0, 0)
         assert not gone.parent.exists()
         assert catalog_item_ids(ctx) == ["ftw-33TXM0102_2024", "ftw-33TXN0102_2024"]
+
+    def test_a_removal_stopped_on_a_square_that_empties_is_finished_by_the_next(
+        self, sample_geoparquet_4326: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The collection drops a square's link before the square's catalog goes."""
+        ctx = build_dataset(sample_geoparquet_4326, tmp_path / "out", stac={"checksums": True})
+        gone = item_path(ctx, "ftw-33TXM0102")
+
+        def killed(*_args: object, **_kwargs: object) -> None:
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patched:
+            patched.setattr(chip_removal.shutil, "rmtree", killed)
+            with pytest.raises(KeyboardInterrupt):
+                remove_chips(ctx.output_dir, [gone])
+        collection = _collection(ctx)
+        assert not (ctx.chips_base_dir / "33TXM" / "catalog.json").exists()
+        assert not any("33TXM" in link["href"] for link in collection["links"])
+        assert collection["assets"]["chips"]["table:row_count"] == 2
+        assert collection["assets"]["chips"]["file:size"] == ctx.chips_path.stat().st_size
+
+        remove_chips(ctx.output_dir, [gone])
+
+        assert not (ctx.chips_base_dir / "33TXM").exists()
+        assert catalog_item_ids(ctx) == ["ftw-33TXN0102_2024", "ftw-33TXN0103_2024"]
+
+    def test_a_link_to_a_missing_sub_catalog_is_dropped(
+        self, sample_geoparquet_4326: Path, tmp_path: Path
+    ) -> None:
+        ctx = build_dataset(sample_geoparquet_4326, tmp_path / "out")
+        (ctx.chips_base_dir / "33TXM" / "catalog.json").unlink()
+
+        remove_chips(ctx.output_dir, [item_path(ctx, "ftw-33TXN0103")])
+
+        assert not any("33TXM" in link["href"] for link in _collection(ctx)["links"])
+        assert catalog_item_ids(ctx) == ["ftw-33TXN0102_2024"]
 
     def test_without_a_collection_only_the_folder_goes(self, tmp_path: Path) -> None:
         chip_dir = tmp_path / "chips" / "33TXN" / "ftw-33TXN0102_2024"

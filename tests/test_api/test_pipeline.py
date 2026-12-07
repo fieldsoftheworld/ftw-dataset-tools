@@ -3103,15 +3103,25 @@ class TestChipIds:
         pipeline.stage_masks(ctx)
         assert ctx.masks_results["semantic_2class"].total_created == 2
 
-    def test_an_id_not_in_the_chips_file_is_refused(
+    def test_a_list_naming_no_chip_of_the_file_is_refused(
         self, sample_geoparquet_4326: Path, tmp_path: Path
     ) -> None:
-        ctx = self._ctx(sample_geoparquet_4326, tmp_path, frozenset({"ftw-33TXN0102", "nope"}))
-        with pytest.raises(StageInputError, match=r"1 chip\(s\) that .* does not hold.*nope"):
+        ctx = self._ctx(sample_geoparquet_4326, tmp_path, frozenset({"nope", "nope2"}))
+        with pytest.raises(StageInputError, match=r"2 chip\(s\) that .* does not hold.*nope"):
             pipeline.stage_masks(ctx)
         assert not any(ctx.chips_base_dir.iterdir())
         with pytest.raises(StageInputError, match="nope"):
             pipeline.stage_stac(ctx)
+
+    def test_an_id_not_in_the_chips_file_is_skipped(
+        self, sample_geoparquet_4326: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Selection drops chips no mosaic covers; a rerun with the same list goes on."""
+        ctx = self._ctx(sample_geoparquet_4326, tmp_path, frozenset({"ftw-33TXN0102", "nope"}))
+        pipeline.stage_masks(ctx)
+        assert ctx.chip_ids == {"ftw-33TXN0102"}
+        assert ctx.masks_results["semantic_2class"].total_created == 1
+        assert any("1 chip(s) that" in m and "Skipping them" in m for m in caplog.messages)
 
     def test_the_docs_stage_is_refused(self, sample_geoparquet_4326: Path, tmp_path: Path) -> None:
         ctx = self._ctx(sample_geoparquet_4326, tmp_path, frozenset({"ftw-33TXN0102"}))
@@ -3129,7 +3139,7 @@ class TestChipIds:
 
         def fake_select(*_args: object, **kwargs: object) -> object:
             seen.update(kwargs)
-            return SimpleNamespace()
+            return SimpleNamespace(dropped=[])
 
         monkeypatch.setattr(pipeline, "select_imagery_modes_for_catalog", fake_select)
         pipeline.stage_select_images(ctx)

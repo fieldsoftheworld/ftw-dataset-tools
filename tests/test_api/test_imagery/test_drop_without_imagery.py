@@ -5,13 +5,17 @@ from __future__ import annotations
 import logging
 from contextlib import contextmanager
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
+import duckdb
 import pystac
 import pytest
 
 from ftw_dataset_tools.api import pipeline
+from ftw_dataset_tools.api.chips_io import write_chips
+from ftw_dataset_tools.api.geo import ensure_spatial_loaded
 from ftw_dataset_tools.api.imagery import selection_workflow
 from ftw_dataset_tools.api.imagery.catalog_ops import has_mode_selection
 from ftw_dataset_tools.api.imagery.mosaic_selection import MosaicSelectionResult
@@ -23,6 +27,7 @@ from ftw_dataset_tools.api.imagery.selection_workflow import (
     drop_chips_without_imagery,
 )
 from ftw_dataset_tools.api.imagery.summary import selection_summary_lines
+from ftw_dataset_tools.api.splits import CreateSplitsResult
 from tests.test_api.test_chip_removal import (
     build_dataset,
     catalog_item_ids,
@@ -39,20 +44,35 @@ if TYPE_CHECKING:
     from ftw_dataset_tools.api.imagery.scene_selection import SceneSelectionResult
 
 NO_TILE = "No complete 2024 mosaics: Q1 no mosaic tile, nor any set of tiles, covers the chip"
+TOO_MUCH_NODATA = "No complete 2024 mosaics: Q2 nodata in chip window (52RGP_0_0 0.50%)"
 UNCOVERED = "ftw-33TXN0103"
 UNCOVERED_ITEM = f"{UNCOVERED}_2024"
 
 
 @contextmanager
-def mosaics(uncovered: set[str], *, broken: frozenset[str] = frozenset()) -> Iterator[None]:
-    """Mosaic selection that covers every chip but ``uncovered`` and raises on ``broken``."""
+def mosaics(
+    uncovered: set[str],
+    *,
+    broken: frozenset[str] = frozenset(),
+    nodata: frozenset[str] = frozenset(),
+) -> Iterator[None]:
+    """Mosaic selection that covers every chip but ``uncovered``, finds too much nodata
+    over ``nodata`` and raises on ``broken``."""
 
     def select(chip_id: str, bbox: tuple, year: int, **_kwargs: object) -> MosaicSelectionResult:
         if chip_id in broken:
             raise OSError("read timed out")
         if chip_id in uncovered:
             return MosaicSelectionResult(
-                chip_id=chip_id, bbox=bbox, requested_year=year, skipped_reason=NO_TILE
+                chip_id=chip_id,
+                bbox=bbox,
+                requested_year=year,
+                skipped_reason=NO_TILE,
+                uncovered=True,
+            )
+        if chip_id in nodata:
+            return MosaicSelectionResult(
+                chip_id=chip_id, bbox=bbox, requested_year=year, skipped_reason=TOO_MUCH_NODATA
             )
         return replace(_selection(year=year, requested=year), chip_id=chip_id, bbox=bbox)
 
@@ -88,6 +108,45 @@ class TestPipeline:
         assert f"Dropped {UNCOVERED_ITEM}: no imagery ({NO_TILE})" in caplog.messages
         assert "Dropped 1 chip(s) without imagery from the dataset" in caplog.messages
         assert "  Dropped chips without imagery: 1" in selection_summary_lines(ctx.selection_result)
+        # The summaries of ftwd run and create-dataset count what is left.
+        assert ctx.stac_result.total_items == 2
+        assert set(ctx.stac_result.subcatalog_paths) == {"33TXM", "33TXN"}
+
+    def test_the_split_counts_follow_a_drop(self, ctx: pipeline.PipelineContext) -> None:
+        with duckdb.connect() as con:
+            ensure_spatial_loaded(con)
+            write_chips(
+                ctx.chips_path,
+                con,
+                f"SELECT *, CASE WHEN id = '{UNCOVERED}' THEN 'test' ELSE 'train' END AS split "
+                f"FROM read_parquet('{ctx.chips_path}')",
+            )
+        ctx.splits_result = CreateSplitsResult(
+            ctx.chips_path, "random-uniform", (80, 10, 10), 3, 2, 0, 1
+        )
+        with mosaics({UNCOVERED_ITEM}):
+            pipeline.stage_select_images(ctx)
+
+        result = ctx.splits_result
+        assert (result.total_chips, result.train_count, result.test_count) == (2, 2, 0)
+
+    def test_a_square_left_empty_leaves_the_counts(self, ctx: pipeline.PipelineContext) -> None:
+        with mosaics({"ftw-33TXM0102_2024"}):
+            pipeline.stage_select_images(ctx)
+
+        assert ctx.stac_result.total_items == 2
+        assert set(ctx.stac_result.subcatalog_paths) == {"33TXN"}
+
+    def test_a_chip_whose_quarter_has_too_much_nodata_is_kept(
+        self, ctx: pipeline.PipelineContext
+    ) -> None:
+        """nodata_max is this run's choice; only missing coverage drops a chip."""
+        with mosaics(set(), nodata=frozenset({UNCOVERED_ITEM})):
+            pipeline.stage_select_images(ctx)
+
+        assert UNCOVERED in chips_ids(ctx)
+        assert item_path(ctx, UNCOVERED).is_file()
+        assert ctx.selection_result.dropped == []
 
     def test_chips_with_imagery_drop_nothing(self, ctx: pipeline.PipelineContext) -> None:
         with mosaics(set()):
@@ -121,6 +180,45 @@ class TestPipeline:
         assert not item_path(ctx, UNCOVERED).parent.exists()
         assert item_path(ctx, "ftw-33TXN0102").read_bytes() == other
 
+    def test_chip_ids_go_on_to_download_without_the_dropped_chip(
+        self, ctx: pipeline.PipelineContext, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        seen: dict = {}
+
+        def download(**kwargs: object) -> object:
+            seen.update(kwargs)
+            return SimpleNamespace(failed=0)
+
+        monkeypatch.setattr(pipeline, "download_imagery_for_catalog", download)
+        ctx.chip_ids = frozenset({UNCOVERED, "ftw-33TXN0102"})
+        with mosaics({UNCOVERED_ITEM}):
+            pipeline.stage_select_images(ctx)
+        pipeline.stage_download_images(ctx)
+
+        assert ctx.chip_ids == {"ftw-33TXN0102"}
+        assert seen["chip_item_ids"] == {"ftw-33TXN0102_2024"}
+
+    def test_a_chip_ids_rerun_skips_the_dropped_chip(
+        self, ctx: pipeline.PipelineContext, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """add_chips.py reruns ``--from masks --chip-ids added.txt`` with the same list."""
+        monkeypatch.setattr(
+            pipeline, "download_imagery_for_catalog", lambda **_k: SimpleNamespace(failed=0)
+        )
+        listed = frozenset({UNCOVERED, "ftw-33TXN0102"})
+        ctx.chip_ids = listed
+        with mosaics({UNCOVERED_ITEM}):
+            pipeline.stage_select_images(ctx)
+
+        ctx.chip_ids = listed
+        with mosaics({UNCOVERED_ITEM}):
+            pipeline.run_pipeline(ctx, ["masks", "stac", "select_images", "download_images"])
+
+        assert ctx.chip_ids == {"ftw-33TXN0102"}
+        assert chips_ids(ctx) == ["ftw-33TXM0102", "ftw-33TXN0102"]
+        assert not item_path(ctx, UNCOVERED).parent.exists()
+        assert catalog_item_ids(ctx) == ["ftw-33TXN0102_2024"]
+
     def test_a_rerun_keeps_what_the_first_run_dropped_out(
         self, ctx: pipeline.PipelineContext
     ) -> None:
@@ -152,36 +250,59 @@ class TestPipeline:
 
 
 class TestBothModes:
-    def test_a_chip_with_scenes_but_no_mosaics_is_kept(
+    def _select(
         self,
         ctx: pipeline.PipelineContext,
-        mock_selection_result: SceneSelectionResult,
-        mock_selection_result_planting_only: SceneSelectionResult,
-    ) -> None:
+        uncovered: set[str],
+        scene_hits: set[str],
+        scenes_ok: SceneSelectionResult,
+        scenes_missing: SceneSelectionResult,
+    ) -> MultiModeSelectionResult:
         def scenes(chip_id: str, **_kwargs: object) -> SceneSelectionResult:
-            if chip_id == "ftw-33TXN0102_2024":
-                return mock_selection_result
-            return mock_selection_result_planting_only
+            return scenes_ok if chip_id in scene_hits else scenes_missing
 
-        uncovered = {UNCOVERED_ITEM, "ftw-33TXN0102_2024"}
         with (
             mosaics(uncovered),
             patch.object(selection_workflow, "select_scenes_for_chip", side_effect=scenes),
             patch.object(selection_workflow, "ensure_crop_calendar_exists"),
             patch.object(selection_workflow, "_build_scene_index", return_value=None),
         ):
-            result = selection_workflow.select_imagery_modes_for_catalog(
+            return selection_workflow.select_imagery_modes_for_catalog(
                 ctx.output_dir, ("scenes", "mosaics"), year=2024, workers=1
             )
 
-        # ftw-33TXM0102 has mosaics, ftw-33TXN0102 scenes, ftw-33TXN0103 neither.
-        assert chips_ids(ctx) == ["ftw-33TXM0102", "ftw-33TXN0102"]
-        assert [d["chip"] for d in result.dropped] == [UNCOVERED_ITEM]
+    def test_a_chip_with_scenes_but_no_mosaics_is_kept(
+        self,
+        ctx: pipeline.PipelineContext,
+        mock_selection_result: SceneSelectionResult,
+        mock_selection_result_planting_only: SceneSelectionResult,
+    ) -> None:
+        other = "ftw-33TXN0102_2024"
+        result = self._select(
+            ctx, {other}, {other}, mock_selection_result, mock_selection_result_planting_only
+        )
+        assert len(chips_ids(ctx)) == 3
+        assert result.dropped == []
+
+    def test_a_scene_miss_keeps_a_chip_no_mosaic_covers(
+        self,
+        ctx: pipeline.PipelineContext,
+        mock_selection_result: SceneSelectionResult,
+        mock_selection_result_planting_only: SceneSelectionResult,
+    ) -> None:
+        """No scene can mean unreadable candidates or this run's cloud limits."""
+        result = self._select(
+            ctx, {UNCOVERED_ITEM}, set(), mock_selection_result, mock_selection_result_planting_only
+        )
+        assert UNCOVERED in chips_ids(ctx)
+        assert result.dropped == []
 
 
 class TestWhichChipsAreDropped:
     def _result(self, *details: tuple[str, str], mode: str = "mosaics") -> MultiModeSelectionResult:
-        skipped = [{"chip": chip, "code": code, "reason": "r"} for chip, code in details]
+        skipped = [
+            {"chip": chip, "code": code, "reason": "r", "uncovered": True} for chip, code in details
+        ]
         result = SelectionWorkflowResult(skipped=len(skipped), skipped_details=skipped)
         return MultiModeSelectionResult(by_mode={mode: result})
 
@@ -220,3 +341,13 @@ class TestWhichChipsAreDropped:
         dropped = drop_chips_without_imagery(ctx.output_dir, result, [(item, path)])
         assert dropped == [{"chip": UNCOVERED_ITEM, "reason": "r"}]
         assert not path.exists()
+
+    def test_no_imagery_with_tiles_keeps_the_chip(self, ctx: pipeline.PipelineContext) -> None:
+        """Too much nodata for this run's nodata_max: the tiles are there."""
+        path = item_path(ctx, UNCOVERED)
+        item = pystac.Item.from_file(str(path))
+        detail = {"chip": UNCOVERED_ITEM, "code": SkipCode.NO_IMAGERY, "reason": "nodata"}
+        mode = SelectionWorkflowResult(skipped=1, skipped_details=[detail])
+        result = MultiModeSelectionResult(by_mode={"mosaics": mode})
+        assert drop_chips_without_imagery(ctx.output_dir, result, [(item, path)]) == []
+        assert path.is_file()

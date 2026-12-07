@@ -70,6 +70,10 @@ class MosaicSelectionResult:
     quarters: dict[str, SelectedMosaic] = field(default_factory=dict)
     skipped_reason: str | None = None
     candidates_checked: int = 0
+    # No tile, nor any set of tiles, covers the chip in some quarter: the mosaics have
+    # no data for it whatever the settings, unlike a quarter whose tiles have too much
+    # nodata for this run's nodata_max.
+    uncovered: bool = False
 
     @property
     def success(self) -> bool:
@@ -127,6 +131,7 @@ def _select_year(
         if not tiles:
             tiles = covering_tile_sets(bbox, year, number, footprint, crs)
         if not tiles:
+            result.uncovered = True
             return None, f"Q{number} no mosaic tile, nor any set of tiles, covers the chip"
         tile, nodata, reason = _least_nodata_tile(tiles, bbox, nodata_max, result, footprint)
         if tile is None:

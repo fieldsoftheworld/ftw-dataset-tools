@@ -31,6 +31,7 @@ from ftw_dataset_tools.api.imagery.catalog_ops import (
 )
 from ftw_dataset_tools.api.imagery.crop_calendar import ensure_crop_calendar_exists
 from ftw_dataset_tools.api.imagery.mosaic_selection import (
+    MosaicSelectionResult,
     MosaicYearError,
     check_mosaic_year,
     select_mosaics_for_chip,
@@ -58,7 +59,6 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
     from pathlib import Path
 
-    from ftw_dataset_tools.api.imagery.mosaic_selection import MosaicSelectionResult
     from ftw_dataset_tools.api.imagery.scene_selection import SceneSelectionResult
 
 logger = get_logger(__name__)
@@ -524,26 +524,30 @@ def drop_chips_without_imagery(
     result: MultiModeSelectionResult,
     chip_items: list[tuple[pystac.Item, Path]],
 ) -> list[dict]:
-    """Remove the chips that mosaic selection found no imagery for; returns them.
+    """Remove the chips that no mosaic covers from the dataset; returns them.
 
-    A chip is dropped when mosaic selection found no complete year for it
-    (``NO_IMAGERY``: no tile or set of tiles covers it in some quarter, or every one
-    has too much nodata), no mode failed on it, and it doesn't hold a complete
-    selection in any mode. Selection picks a mode's slots all or none, so such a chip
-    has no imagery at all. Only mosaics decide: a mosaic read error fails the chip,
-    while scene selection also reports a chip as having no imagery when its
-    candidates could not be read, or none passed the cloud limits of this run. A chip
-    that failed is kept for a rerun to retry, and one skipped for its input (no bbox
-    or year) is left alone.
+    A chip is dropped only when mosaic selection found that no tile, nor any set of
+    tiles, covers it in some quarter of its year (``uncovered``): the mosaics have no
+    data for it whatever the run's settings. It must also hold no complete selection
+    in any mode, and no mode may have failed on it or, for scenes, found nothing:
+    whether scenes are found depends on the cloud limits and on reads that can fail.
+    Selection picks a mode's slots all or none, so such a chip has no imagery at all.
+    Kept are chips whose quarters have tiles with too much nodata for ``nodata_max``,
+    chips that failed (a rerun retries them) and chips skipped for their input.
     """
     mosaics = result.by_mode.get("mosaics")
     if mosaics is None:
         return []
-    failed = {d.get("chip") for r in result.by_mode.values() for d in r.failed_details}
+    scenes = result.by_mode.get("scenes")
+    keep = {d.get("chip") for r in result.by_mode.values() for d in r.failed_details}
+    if scenes is not None:
+        keep |= {
+            d.get("chip") for d in scenes.skipped_details if d.get("code") == SkipCode.NO_IMAGERY
+        }
     reasons = {
         d["chip"]: d.get("reason") or "no imagery"
         for d in mosaics.skipped_details
-        if d.get("code") == SkipCode.NO_IMAGERY and d["chip"] not in failed
+        if d.get("code") == SkipCode.NO_IMAGERY and d.get("uncovered") and d["chip"] not in keep
     }
     paths = {item.id: path for item, path in chip_items}
     gone = [
@@ -691,12 +695,13 @@ def _record_chip(
         raise NoCloudFreeScenesError(job.item.id, selection.skipped_reason)
 
     result.skipped += 1
-    result.skipped_details.append(
-        {
-            "chip": job.item.id,
-            "code": SkipCode.NO_IMAGERY,
-            "reason": selection.skipped_reason or "Unknown reason",
-            "candidates_checked": selection.candidates_checked,
-        }
-    )
+    detail = {
+        "chip": job.item.id,
+        "code": SkipCode.NO_IMAGERY,
+        "reason": selection.skipped_reason or "Unknown reason",
+        "candidates_checked": selection.candidates_checked,
+    }
+    if isinstance(selection, MosaicSelectionResult) and selection.uncovered:
+        detail["uncovered"] = True
+    result.skipped_details.append(detail)
     progress.mark_skipped(selection.skipped_reason or "No cloud-free scenes")

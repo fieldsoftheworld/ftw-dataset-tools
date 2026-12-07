@@ -17,6 +17,7 @@ convention, so any stage can be re-run on its own as long as its inputs exist:
 
 from __future__ import annotations
 
+import json
 import shutil
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -1037,7 +1038,13 @@ def _build_chip_dirs(ctx: PipelineContext) -> dict[str, Path]:
 
 
 def _require_known_chip_ids(ctx: PipelineContext) -> None:
-    """Refuse ``--chip-ids`` naming a chip the chips file does not hold."""
+    """Skip the ``--chip-ids`` that the chips file does not hold, or refuse them all.
+
+    Image selection drops a chip no mosaic covers from the chips file, so a rerun with
+    the same list names it again: it is skipped with a warning, and the list is
+    narrowed to the known chips for the later stages. A list naming none of them is
+    refused.
+    """
     if ctx.chip_ids is None:
         return
     with duckdb.connect(":memory:") as conn:
@@ -1049,14 +1056,17 @@ def _require_known_chip_ids(ctx: PipelineContext) -> None:
             ).fetchall()
         }
     unknown = sorted(ctx.chip_ids - known)
-    if unknown:
-        shown = ", ".join(unknown[:5]) + (
-            f" and {len(unknown) - 5:,} more" if len(unknown) > 5 else ""
-        )
-        raise StageInputError(
-            f"--chip-ids names {len(unknown):,} chip(s) that {ctx.chips_path.name} does not hold "
-            f"at stages.chips.min_coverage: {shown}"
-        )
+    if not unknown:
+        return
+    shown = ", ".join(unknown[:5]) + (f" and {len(unknown) - 5:,} more" if len(unknown) > 5 else "")
+    message = (
+        f"--chip-ids names {len(unknown):,} chip(s) that {ctx.chips_path.name} does not hold "
+        f"at stages.chips.min_coverage: {shown}"
+    )
+    if len(unknown) == len(ctx.chip_ids):
+        raise StageInputError(message)
+    logger.warning(f"{message}. Skipping them (selection drops chips no mosaic covers)")
+    ctx.chip_ids = ctx.chip_ids & known
 
 
 def _chip_item_ids(ctx: PipelineContext) -> frozenset[str] | None:
@@ -1294,6 +1304,57 @@ def stage_select_images(ctx: PipelineContext) -> None:
         workers=select_cfg.effective_workers,
         search_backend=select_cfg.search_backend,
         chip_items=_restricted_chip_items(ctx),
+    )
+    _forget_dropped_chip_ids(ctx)
+    refresh_chip_counts(ctx)
+
+
+def refresh_chip_counts(ctx: PipelineContext) -> None:
+    """Bring the stac and splits results up to date after selection dropped chips.
+
+    Shared by ``ftwd run`` and ``create-dataset``, whose summaries print them. Read
+    from the files as they are now: the items the remaining sub-catalogs link, and
+    the splits the chips file holds.
+    """
+    if ctx.stac_result is not None:
+        subcatalogs = {sq: p for sq, p in ctx.stac_result.subcatalog_paths.items() if p.is_file()}
+        mirror = ctx.stac_result.items_parquet_path
+        ctx.stac_result = replace(
+            ctx.stac_result,
+            subcatalog_paths=subcatalogs,
+            total_items=sum(_item_link_count(path) for path in subcatalogs.values()),
+            items_parquet_path=mirror if mirror is not None and mirror.exists() else None,
+        )
+    if ctx.splits_result is not None and ctx.chips_path.exists():
+        with duckdb.connect(":memory:") as conn:
+            counts = dict(
+                conn.execute(
+                    f"SELECT split, count(*) FROM read_parquet('{sql_path(ctx.chips_path)}') "
+                    "GROUP BY split"
+                ).fetchall()
+            )
+        ctx.splits_result = replace(
+            ctx.splits_result,
+            total_chips=sum(counts.values()),
+            train_count=counts.get("train", 0),
+            val_count=counts.get("val", 0),
+            test_count=counts.get("test", 0),
+        )
+
+
+def _item_link_count(catalog_path: Path) -> int:
+    links = json.loads(catalog_path.read_text(encoding="utf-8")).get("links", [])
+    return sum(1 for link in links if link.get("rel") == "item")
+
+
+def _forget_dropped_chip_ids(ctx: PipelineContext) -> None:
+    """Take the chips selection dropped out of ``--chip-ids``, for the download stage."""
+    dropped = {entry["chip"] for entry in ctx.selection_result.dropped}
+    if ctx.chip_ids is None or not dropped:
+        return
+    year = ctx.effective_year
+    ctx.chip_ids = frozenset(
+        chip for chip in ctx.chip_ids if masks.get_item_id(chip, year) not in dropped
     )
 
 

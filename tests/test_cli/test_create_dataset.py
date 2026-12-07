@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -10,7 +9,6 @@ from unittest.mock import patch
 
 import click
 import geopandas as gpd
-import pystac
 import pytest
 from click.testing import CliRunner, Result
 from shapely.geometry import box
@@ -488,26 +486,32 @@ class TestCreateDatasetImageSelectionErrors:
         assert result.exit_code == 0, result.output
         assert "Imagery selection: 1 ok, 0 skipped, 2 failed" in result.output
 
-    def test_drops_a_chip_selection_found_no_imagery_for(
-        self, stub_pipeline: SelectionStub, sample_fields_geoparquet: Path, tmp_path: Path
+    def test_drops_a_chip_no_mosaic_covers(
+        self,
+        stub_pipeline: SelectionStub,
+        sample_fields_geoparquet: Path,
+        sample_geoparquet_4326: Path,
+        tmp_path: Path,
     ) -> None:
-        chip_dir = tmp_path / "out" / "chips" / "33TXN" / "ftw-33TXN0102_2023"
-        chip_dir.mkdir(parents=True)
-        (chip_dir / f"{chip_dir.name}.json").write_text(
-            json.dumps(
-                pystac.Item(
-                    id=chip_dir.name,
-                    geometry=None,
-                    bbox=None,
-                    datetime=datetime(2023, 1, 1, tzinfo=UTC),
-                    properties={"ftw:calendar_year": 2023},
-                ).to_dict(include_self_link=False)
-            )
+        from tests.test_api.test_chip_removal import (
+            build_dataset,
+            catalog_item_ids,
+            chips_ids,
+            item_path,
+            items_ids,
         )
+
+        ctx = build_dataset(sample_geoparquet_4326, tmp_path / "out")
+        gone = "ftw-33TXN0103"
         stub_pipeline.result = SelectionWorkflowResult(
             skipped=1,
             skipped_details=[
-                {"chip": chip_dir.name, "code": SkipCode.NO_IMAGERY, "reason": "no tile"}
+                {
+                    "chip": f"{gone}_2024",
+                    "code": SkipCode.NO_IMAGERY,
+                    "reason": "no tile",
+                    "uncovered": True,
+                }
             ],
         )
 
@@ -518,7 +522,10 @@ class TestCreateDatasetImageSelectionErrors:
 
         assert result.exit_code == 0, result.output
         assert "Dropped chips without imagery: 1" in result.output
-        assert not chip_dir.exists()
+        assert not item_path(ctx, gone).parent.exists()
+        assert gone not in chips_ids(ctx)
+        assert f"{gone}_2024" not in items_ids(ctx)
+        assert catalog_item_ids(ctx) == ["ftw-33TXM0102_2024", "ftw-33TXN0102_2024"]
 
     def test_reports_empty_catalog(
         self, stub_pipeline: SelectionStub, sample_fields_geoparquet: Path

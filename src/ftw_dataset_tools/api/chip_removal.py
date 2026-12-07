@@ -56,22 +56,53 @@ def remove_chips(catalog_dir: Path | str, item_paths: Iterable[Path]) -> ChipRem
         return result
     collection_path = catalog_dir / "collection.json"
     collection = _read_json(collection_path) if collection_path.is_file() else None
-    # The tables first, the folders last: a run stopped in between leaves the chip's
-    # folder, so the next selection finds the chip again and finishes the removal.
+    # Each file is written before the next one is touched, and a chip's folder goes
+    # last: a run stopped part way leaves the folder, so the next selection finds the
+    # chip again and finishes the removal from wherever this one stopped.
     if collection is not None:
         _drop_rows(collection, catalog_dir, items, result)
-    for _item_id, _grid, path in items:
-        square = _unlink_from_subcatalog(path)
-        if square is not None:
-            result.squares_removed.append(square.name)
-            if collection is not None:
-                _drop_links(collection, collection_path, square / "catalog.json")
-        shutil.rmtree(path.parent, ignore_errors=True)
-        if square is not None and not any(square.iterdir()):
-            square.rmdir()
-    if collection is not None:
+        _drop_dangling_children(collection, collection_path)
         _write_json(collection, collection_path)
+    for _item_id, _grid, path in items:
+        if _remove_from_square(path, collection, collection_path):
+            result.squares_removed.append(path.parent.parent.name)
+        shutil.rmtree(path.parent, ignore_errors=True)
+        square = path.parent.parent
+        if square.is_dir() and not any(square.iterdir()):
+            square.rmdir()
     return result
+
+
+def _remove_from_square(item_path: Path, collection: dict | None, collection_path: Path) -> bool:
+    """Drop the item's link from its square's catalog; returns whether the square emptied.
+
+    An emptied square's link in the collection is dropped, and the collection written,
+    before its catalog is deleted, so the collection never links a missing catalog.
+    """
+    catalog_path = item_path.parent.parent / "catalog.json"
+    if not catalog_path.is_file():
+        return False
+    catalog = _read_json(catalog_path)
+    _drop_links(catalog, catalog_path, item_path)
+    if any(link.get("rel") == "item" for link in catalog.get("links", [])):
+        _write_json(catalog, catalog_path)
+        return False
+    if collection is not None:
+        _drop_links(collection, collection_path, catalog_path)
+        _write_json(collection, collection_path)
+    catalog_path.unlink()
+    return True
+
+
+def _drop_dangling_children(collection: dict, collection_path: Path) -> None:
+    """Drop the collection's links to sub-catalogs that no longer exist."""
+    collection["links"] = [
+        link
+        for link in collection.get("links", [])
+        if link.get("rel") != "child"
+        or (target := _resolve_href(collection_path, link.get("href", ""))) is None
+        or target.is_file()
+    ]
 
 
 def _drop_rows(
@@ -108,21 +139,6 @@ def _read_item(path: Path) -> tuple[str, str, Path]:
     suffix = f"_{year}"
     grid = item_id.removesuffix(suffix) if year is not None else item_id
     return item_id, grid, path
-
-
-def _unlink_from_subcatalog(item_path: Path) -> Path | None:
-    """Drop the item's link from its square's catalog; returns the square if left empty."""
-    square = item_path.parent.parent
-    catalog_path = square / "catalog.json"
-    if not catalog_path.is_file():
-        return None
-    catalog = _read_json(catalog_path)
-    _drop_links(catalog, catalog_path, item_path)
-    if any(link.get("rel") == "item" for link in catalog.get("links", [])):
-        _write_json(catalog, catalog_path)
-        return None
-    catalog_path.unlink()
-    return square
 
 
 def _drop_links(doc: dict, doc_path: Path, target: Path) -> None:
