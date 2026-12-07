@@ -1065,7 +1065,10 @@ def _require_known_chip_ids(ctx: PipelineContext) -> None:
     )
     if len(unknown) == len(ctx.chip_ids):
         raise StageInputError(message)
-    logger.warning(f"{message}. Skipping them (selection drops chips no mosaic covers)")
+    logger.warning(
+        f"{message}. Skipping them: image selection dropped them for missing mosaics, "
+        "or they are not chips of this file"
+    )
     ctx.chip_ids = ctx.chip_ids & known
 
 
@@ -1317,29 +1320,38 @@ def refresh_chip_counts(ctx: PipelineContext) -> None:
     the splits the chips file holds.
     """
     if ctx.stac_result is not None:
-        subcatalogs = {sq: p for sq, p in ctx.stac_result.subcatalog_paths.items() if p.is_file()}
-        mirror = ctx.stac_result.items_parquet_path
-        ctx.stac_result = replace(
-            ctx.stac_result,
-            subcatalog_paths=subcatalogs,
-            total_items=sum(_item_link_count(path) for path in subcatalogs.values()),
-            items_parquet_path=mirror if mirror is not None and mirror.exists() else None,
-        )
+        ctx.stac_result = _refreshed_stac_result(ctx.stac_result)
     if ctx.splits_result is not None and ctx.chips_path.exists():
-        with duckdb.connect(":memory:") as conn:
-            counts = dict(
-                conn.execute(
-                    f"SELECT split, count(*) FROM read_parquet('{sql_path(ctx.chips_path)}') "
-                    "GROUP BY split"
-                ).fetchall()
-            )
-        ctx.splits_result = replace(
-            ctx.splits_result,
-            total_chips=sum(counts.values()),
-            train_count=counts.get("train", 0),
-            val_count=counts.get("val", 0),
-            test_count=counts.get("test", 0),
+        ctx.splits_result = _refreshed_splits_result(ctx.splits_result, ctx.chips_path)
+
+
+def _refreshed_stac_result(result: stac.STACGenerationResult) -> stac.STACGenerationResult:
+    subcatalogs = {sq: path for sq, path in result.subcatalog_paths.items() if path.is_file()}
+    mirror = result.items_parquet_path
+    return replace(
+        result,
+        subcatalog_paths=subcatalogs,
+        total_items=sum(_item_link_count(path) for path in subcatalogs.values()),
+        items_parquet_path=mirror if mirror is not None and mirror.exists() else None,
+    )
+
+
+def _refreshed_splits_result(
+    result: splits.CreateSplitsResult, chips_path: Path
+) -> splits.CreateSplitsResult:
+    with duckdb.connect(":memory:") as conn:
+        counts = dict(
+            conn.execute(
+                f"SELECT split, count(*) FROM read_parquet('{sql_path(chips_path)}') GROUP BY split"
+            ).fetchall()
         )
+    return replace(
+        result,
+        total_chips=sum(counts.values()),
+        train_count=counts.get("train", 0),
+        val_count=counts.get("val", 0),
+        test_count=counts.get("test", 0),
+    )
 
 
 def _item_link_count(catalog_path: Path) -> int:

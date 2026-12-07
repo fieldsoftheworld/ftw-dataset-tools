@@ -535,26 +535,9 @@ def drop_chips_without_imagery(
     Kept are chips whose quarters have tiles with too much nodata for ``nodata_max``,
     chips that failed (a rerun retries them) and chips skipped for their input.
     """
-    mosaics = result.by_mode.get("mosaics")
-    if mosaics is None:
-        return []
-    scenes = result.by_mode.get("scenes")
-    keep = {d.get("chip") for r in result.by_mode.values() for d in r.failed_details}
-    if scenes is not None:
-        keep |= {
-            d.get("chip") for d in scenes.skipped_details if d.get("code") == SkipCode.NO_IMAGERY
-        }
-    reasons = {
-        d["chip"]: d.get("reason") or "no imagery"
-        for d in mosaics.skipped_details
-        if d.get("code") == SkipCode.NO_IMAGERY and d.get("uncovered") and d["chip"] not in keep
-    }
+    reasons = _uncovered_reasons(result)
     paths = {item.id: path for item, path in chip_items}
-    gone = [
-        chip
-        for chip in sorted(reasons)
-        if chip in paths and paths[chip].is_file() and not _holds_imagery(paths[chip])
-    ]
+    gone = [chip for chip in sorted(reasons) if chip in paths and _droppable(paths[chip])]
     if not gone:
         return []
     for chip in gone:
@@ -562,6 +545,36 @@ def drop_chips_without_imagery(
     remove_chips(catalog_dir, [paths[chip] for chip in gone])
     logger.warning(f"Dropped {len(gone)} chip(s) without imagery from the dataset")
     return [{"chip": chip, "reason": reasons[chip]} for chip in gone]
+
+
+def _uncovered_reasons(result: MultiModeSelectionResult) -> dict[str, str]:
+    """``{chip: reason}`` of the chips no mosaic covers that no mode failed or missed."""
+    mosaics = result.by_mode.get("mosaics")
+    if mosaics is None:
+        return {}
+    keep = _kept_chips(result)
+    return {
+        d["chip"]: d.get("reason") or "no imagery"
+        for d in mosaics.skipped_details
+        if _no_imagery(d) and d.get("uncovered") and d["chip"] not in keep
+    }
+
+
+def _kept_chips(result: MultiModeSelectionResult) -> set[str]:
+    """Chips a mode failed on, or that scene selection found no imagery for."""
+    keep = {d.get("chip") for r in result.by_mode.values() for d in r.failed_details}
+    scenes = result.by_mode.get("scenes")
+    if scenes is not None:
+        keep |= {d.get("chip") for d in scenes.skipped_details if _no_imagery(d)}
+    return keep
+
+
+def _no_imagery(detail: dict) -> bool:
+    return detail.get("code") == SkipCode.NO_IMAGERY
+
+
+def _droppable(item_path: Path) -> bool:
+    return item_path.is_file() and not _holds_imagery(item_path)
 
 
 def _holds_imagery(item_path: Path) -> bool:

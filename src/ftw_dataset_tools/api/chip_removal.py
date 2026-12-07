@@ -24,11 +24,14 @@ from ftw_dataset_tools.api.chips_io import write_chips
 from ftw_dataset_tools.api.field_stats import CHIP_ID_COLUMN
 from ftw_dataset_tools.api.fs import create_temp_file, finalize_temp_file
 from ftw_dataset_tools.api.geo import ensure_spatial_loaded, sql_path
+from ftw_dataset_tools.api.logging_config import get_logger
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
 __all__ = ["ChipRemovalResult", "remove_chips"]
+
+logger = get_logger(__name__)
 
 
 @dataclass
@@ -49,28 +52,43 @@ def remove_chips(catalog_dir: Path | str, item_paths: Iterable[Path]) -> ChipRem
     and its rows dropped from the chips GeoParquet and ``items.parquet``. The files are
     found through ``catalog_dir/collection.json``; any that are absent are skipped.
     """
-    catalog_dir = Path(catalog_dir)
     items = [_read_item(Path(path)) for path in item_paths]
     result = ChipRemovalResult(item_ids=[item_id for item_id, _grid, _path in items])
     if not items:
         return result
-    collection_path = catalog_dir / "collection.json"
+    collection_path = Path(catalog_dir) / "collection.json"
     collection = _read_json(collection_path) if collection_path.is_file() else None
     # Each file is written before the next one is touched, and a chip's folder goes
     # last: a run stopped part way leaves the folder, so the next selection finds the
     # chip again and finishes the removal from wherever this one stopped.
     if collection is not None:
-        _drop_rows(collection, catalog_dir, items, result)
-        _drop_dangling_children(collection, collection_path)
-        _write_json(collection, collection_path)
+        _update_collection(collection, collection_path, items, result)
     for _item_id, _grid, path in items:
         if _remove_from_square(path, collection, collection_path):
             result.squares_removed.append(path.parent.parent.name)
-        shutil.rmtree(path.parent, ignore_errors=True)
-        square = path.parent.parent
-        if square.is_dir() and not any(square.iterdir()):
-            square.rmdir()
+        _delete_folder(path.parent)
     return result
+
+
+def _delete_folder(chip_dir: Path) -> None:
+    """Delete a chip's folder, and its square's folder once that is empty."""
+    try:
+        shutil.rmtree(chip_dir)
+    except FileNotFoundError:
+        pass
+    except OSError as err:
+        logger.warning(f"Could not delete {chip_dir}: {err}")
+    square = chip_dir.parent
+    if square.is_dir() and not any(square.iterdir()):
+        square.rmdir()
+
+
+def _update_collection(
+    collection: dict, collection_path: Path, items: list, result: ChipRemovalResult
+) -> None:
+    _drop_rows(collection, collection_path.parent, items, result)
+    _drop_dangling_children(collection, collection_path)
+    _write_json(collection, collection_path)
 
 
 def _remove_from_square(item_path: Path, collection: dict | None, collection_path: Path) -> bool:
@@ -118,13 +136,20 @@ def _drop_rows(
     if chips_file is not None:
         result.chips_rows = _drop_chips_rows(chips_file, {grid for _id, grid, _p in items})
         _refresh_asset(collection, "chips", chips_file)
+    if "items" in assets:
+        _drop_items_asset_rows(collection, catalog_dir, result)
+
+
+def _drop_items_asset_rows(collection: dict, catalog_dir: Path, result: ChipRemovalResult) -> None:
+    assets = collection["assets"]
     items_file = _asset_path(assets, "items", catalog_dir)
     if items_file is not None:
         result.items_rows = _drop_items_rows(items_file, set(result.item_ids))
-        if items_file.exists():
-            _refresh_asset(collection, "items", items_file)
-        else:
-            assets.pop("items")
+    if items_file is not None and items_file.exists():
+        _refresh_asset(collection, "items", items_file)
+    elif not _is_remote(assets["items"].get("href", "")):
+        # The mirror lost its last item, here or in a run stopped before this write.
+        assets.pop("items")
 
 
 def _read_item(path: Path) -> tuple[str, str, Path]:
@@ -157,9 +182,13 @@ def _resolve_href(doc_path: Path, href: str) -> Path | None:
     return (doc_path.parent / href).resolve()
 
 
+def _is_remote(href: str) -> bool:
+    return "://" in href
+
+
 def _asset_path(assets: dict, key: str, catalog_dir: Path) -> Path | None:
     href = (assets.get(key) or {}).get("href")
-    if not href or "://" in href:
+    if not href or _is_remote(href):
         return None
     path = catalog_dir / href
     return path if path.is_file() else None

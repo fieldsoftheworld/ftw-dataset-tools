@@ -222,6 +222,17 @@ class TestRemoveChips:
         assert not any("33TXM" in link["href"] for link in _collection(ctx)["links"])
         assert catalog_item_ids(ctx) == ["ftw-33TXN0102_2024"]
 
+    def test_a_mirror_already_deleted_loses_its_asset(
+        self, sample_geoparquet_4326: Path, tmp_path: Path
+    ) -> None:
+        """A run stopped after deleting an emptied items.parquet leaves its asset."""
+        ctx = build_dataset(sample_geoparquet_4326, tmp_path / "out")
+        (ctx.output_dir / "items.parquet").unlink()
+
+        remove_chips(ctx.output_dir, [item_path(ctx, "ftw-33TXN0103")])
+
+        assert "items" not in _collection(ctx)["assets"]
+
     def test_without_a_collection_only_the_folder_goes(self, tmp_path: Path) -> None:
         chip_dir = tmp_path / "chips" / "33TXN" / "ftw-33TXN0102_2024"
         chip_dir.mkdir(parents=True)
