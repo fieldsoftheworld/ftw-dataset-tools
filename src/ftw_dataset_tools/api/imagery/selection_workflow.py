@@ -18,11 +18,13 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import pystac
 
+from ftw_dataset_tools.api.chip_removal import remove_chips
 from ftw_dataset_tools.api.imagery import parquet_search
 from ftw_dataset_tools.api.imagery.catalog_ops import (
     SelectionConflictError,
     chip_item_files,
     clear_chip_selections,
+    has_existing_scenes,
     has_mode_selection,
     mosaic_requested_year,
     selection_conflict,
@@ -67,6 +69,7 @@ __all__ = [
     "NoCloudFreeScenesError",
     "SelectionWorkflowResult",
     "SkipCode",
+    "drop_chips_without_imagery",
     "find_chip_items",
     "require_mosaic_years",
     "resolve_selection_conflicts",
@@ -394,6 +397,8 @@ class MultiModeSelectionResult:
 
     by_mode: dict[str, SelectionWorkflowResult] = field(default_factory=dict)
     unreadable: list[dict] = field(default_factory=list)
+    # ``{"chip": item id, "reason": ...}`` of each chip dropped for having no imagery.
+    dropped: list[dict] = field(default_factory=list)
 
     @property
     def successful(self) -> int:
@@ -500,6 +505,7 @@ def select_imagery_modes_for_catalog(
                 chip_items=chip_items,
                 **options,
             )
+        result.dropped = drop_chips_without_imagery(catalog_dir, result, chip_items)
     finally:
         # Selection runs after the stac stage wrote the collection: declare what
         # landed and the dates it spans, also when a mode failed after another had
@@ -507,6 +513,46 @@ def select_imagery_modes_for_catalog(
         refresh_item_assets(catalog_dir)
         refresh_temporal_extent(catalog_dir)
     return result
+
+
+def drop_chips_without_imagery(
+    catalog_dir: Path,
+    result: MultiModeSelectionResult,
+    chip_items: list[tuple[pystac.Item, Path]],
+) -> list[dict]:
+    """Remove the chips that selection found no imagery for in any mode; returns them.
+
+    A chip is dropped when a mode found no imagery for it (``NO_IMAGERY``), no mode
+    failed on it, and it holds no complete selection in any mode. Selection picks a
+    mode's slots all or none (both seasons, or all four quarters), so such a chip has
+    no imagery at all. A chip that failed is kept for a rerun to retry, and one
+    skipped for its input (no bbox or year) is left alone.
+    """
+    failed = {d.get("chip") for r in result.by_mode.values() for d in r.failed_details}
+    reasons = {
+        d["chip"]: d.get("reason") or "no imagery"
+        for r in result.by_mode.values()
+        for d in r.skipped_details
+        if d.get("code") == SkipCode.NO_IMAGERY and d["chip"] not in failed
+    }
+    paths = {item.id: path for item, path in chip_items}
+    gone = [
+        chip
+        for chip in sorted(reasons)
+        if chip in paths and paths[chip].is_file() and not _holds_imagery(paths[chip])
+    ]
+    if not gone:
+        return []
+    for chip in gone:
+        logger.warning(f"Dropped {chip}: no imagery ({reasons[chip]})")
+    remove_chips(catalog_dir, [paths[chip] for chip in gone])
+    logger.warning(f"Dropped {len(gone)} chip(s) without imagery from the dataset")
+    return [{"chip": chip, "reason": reasons[chip]} for chip in gone]
+
+
+def _holds_imagery(item_path: Path) -> bool:
+    """Whether the chip's item, as written now, holds a complete selection in any mode."""
+    return has_existing_scenes(pystac.Item.from_file(str(item_path)))
 
 
 def _skip_reason(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -9,6 +10,7 @@ from unittest.mock import patch
 
 import click
 import geopandas as gpd
+import pystac
 import pytest
 from click.testing import CliRunner, Result
 from shapely.geometry import box
@@ -17,7 +19,7 @@ from ftw_dataset_tools.api.dataset import CreateDatasetResult
 from ftw_dataset_tools.api.imagery import selection_workflow
 from ftw_dataset_tools.api.imagery.download_workflow import DownloadWorkflowResult
 from ftw_dataset_tools.api.imagery.parallel import DEFAULT_WORKERS
-from ftw_dataset_tools.api.imagery.selection_workflow import SelectionWorkflowResult
+from ftw_dataset_tools.api.imagery.selection_workflow import SelectionWorkflowResult, SkipCode
 from ftw_dataset_tools.api.stac import STACGenerationResult
 from ftw_dataset_tools.cli import cli
 from ftw_dataset_tools.commands import create_dataset as create_dataset_module
@@ -485,6 +487,35 @@ class TestCreateDatasetImageSelectionErrors:
 
         assert result.exit_code == 0, result.output
         assert "Imagery selection: 1 ok, 0 skipped, 2 failed" in result.output
+
+    def test_drops_a_chip_selection_found_no_imagery_for(
+        self, stub_pipeline: SelectionStub, sample_fields_geoparquet: Path, tmp_path: Path
+    ) -> None:
+        chip_dir = tmp_path / "out" / "chips" / "33TXN" / "ftw-33TXN0102_2023"
+        chip_dir.mkdir(parents=True)
+        (chip_dir / f"{chip_dir.name}.json").write_text(
+            json.dumps(
+                pystac.Item(
+                    id=chip_dir.name,
+                    geometry=None,
+                    bbox=None,
+                    datetime=datetime(2023, 1, 1, tzinfo=UTC),
+                    properties={"ftw:calendar_year": 2023},
+                ).to_dict(include_self_link=False)
+            )
+        )
+        stub_pipeline.result = SelectionWorkflowResult(
+            skipped=1,
+            skipped_details=[
+                {"chip": chip_dir.name, "code": SkipCode.NO_IMAGERY, "reason": "no tile"}
+            ],
+        )
+
+        result = _invoke(sample_fields_geoparquet)
+
+        assert result.exit_code == 0, result.output
+        assert "Dropped chips without imagery: 1" in result.output
+        assert not chip_dir.exists()
 
     def test_reports_empty_catalog(
         self, stub_pipeline: SelectionStub, sample_fields_geoparquet: Path

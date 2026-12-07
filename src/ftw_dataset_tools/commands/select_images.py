@@ -268,6 +268,7 @@ def _write_report(
         "successful": result.successful,
         "skipped": result.skipped_details,
         "failed": result.failed_details,
+        "dropped": result.dropped,
         "parameters": parameters,
     }
     report_path.write_text(json.dumps(report, indent=2))
@@ -407,6 +408,10 @@ def select_images_cmd(
     By default, chips that already have imagery selections in the mode being run
     are skipped. Use --force to overwrite existing selections in that mode.
 
+    A chip that gets no imagery in any mode is dropped from the dataset: its row in
+    the chips file, its folder (masks and item), its catalog link and its row in
+    items.parquet are removed.
+
     \b
     INPUT_PATH: One of:
                 - Dataset directory (containing collection.json directly)
@@ -478,6 +483,8 @@ def select_images_cmd(
             f"{err} Pass --force to replace it, or use a new workspace."
         ) from err
 
+    dropped = {entry["chip"] for entry in result.dropped}
+    chip_items = [item for item in chip_items if item.id not in dropped]
     _echo_mode_summaries(chip_items, result)
 
     if output_report:

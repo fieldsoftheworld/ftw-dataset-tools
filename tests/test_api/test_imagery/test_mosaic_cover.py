@@ -442,11 +442,16 @@ class TestRerunPicksUpSkippedChips:
         available = patch(
             "ftw_dataset_tools.api.imagery.mosaic_selection.year_available", return_value=True
         )
-        # The first build, as before this change: no set of tiles is ever tried.
+        # The first build, as before multi-tile quarters: no set of tiles is ever tried,
+        # and the chip without imagery was kept rather than dropped.
         with (
             available,
             patch(
                 "ftw_dataset_tools.api.imagery.mosaic_selection.covering_tile_sets",
+                return_value=[],
+            ),
+            patch(
+                "ftw_dataset_tools.api.imagery.selection_workflow.drop_chips_without_imagery",
                 return_value=[],
             ),
         ):

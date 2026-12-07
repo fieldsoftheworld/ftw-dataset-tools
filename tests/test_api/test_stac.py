@@ -657,7 +657,7 @@ class TestCropCalendarExtent:
 
         def select(**_kwargs: object) -> object:
             self._narrow_to_imagery(tmp_path)
-            return None
+            return selection_workflow.SelectionWorkflowResult()
 
         with patch.object(selection_workflow, "_select_mode", side_effect=select):
             selection_workflow.select_imagery_modes_for_catalog(tmp_path, "scenes", year=2024)

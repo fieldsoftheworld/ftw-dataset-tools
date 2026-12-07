@@ -90,6 +90,14 @@ same collection the Earth Search backend queries. Set
 `--search-backend earth-search` on `ftwd select-images`) to query the Earth
 Search STAC API instead.
 
+A chip that selection finds no imagery for in any of the configured modes is dropped from
+the dataset: its row in the chips file, its folder (masks and item), its sub-catalog link and
+its `items.parquet` row are removed. Each dropped chip is logged with the reason and the
+summary counts them. This holds for `ftwd run` (also with `--chip-ids`), `create-dataset`
+and `ftwd select-images`. Selection takes a mode's slots all or none (both seasons, or all
+four quarters), so every chip left has complete imagery in at least one mode. A chip whose
+selection failed is kept, for a rerun to retry.
+
 Set `stages.stac.checksums: true` to add a `file:checksum` to the assets the `stac` stage
 itself writes: the label masks on every chip item, and the parquet collection assets
 (`fields`, `boundary_lines`, `chips`, `items`). Imagery and thumbnail assets do not get a

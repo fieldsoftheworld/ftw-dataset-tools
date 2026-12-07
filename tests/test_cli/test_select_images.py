@@ -500,3 +500,39 @@ class TestSearchBackendOption:
     def test_explicit_workers_beat_backend_default(self, tmp_path: Path, monkeypatch) -> None:
         _, parallel_kwargs = self._run(tmp_path, monkeypatch, ["--workers", "8"])
         assert parallel_kwargs["workers"] == 8
+
+
+class TestSelectImagesDropsChipsWithoutImagery:
+    def test_a_chip_no_mosaic_covers_is_dropped_and_reported(
+        self, sample_geoparquet_4326: Path, tmp_path: Path
+    ) -> None:
+        from tests.test_api.test_chip_removal import build_dataset, chips_ids, item_path
+        from tests.test_api.test_imagery.test_drop_without_imagery import (
+            UNCOVERED,
+            UNCOVERED_ITEM,
+            mosaics,
+        )
+
+        ctx = build_dataset(sample_geoparquet_4326, tmp_path / "out")
+        report = tmp_path / "report.json"
+        with mosaics({UNCOVERED_ITEM}):
+            result = CliRunner().invoke(
+                cli,
+                [
+                    "select-images",
+                    str(ctx.output_dir),
+                    "--imagery-mode",
+                    "mosaics",
+                    "--year",
+                    "2024",
+                    "--output-report",
+                    str(report),
+                ],
+            )
+
+        assert result.exit_code == 0, result.output
+        assert "Dropped chips without imagery: 1" in result.output
+        assert "Total with mosaics: 2/2" in result.output
+        assert UNCOVERED not in chips_ids(ctx)
+        assert not item_path(ctx, UNCOVERED).parent.exists()
+        assert [d["chip"] for d in json.loads(report.read_text())["dropped"]] == [UNCOVERED_ITEM]
