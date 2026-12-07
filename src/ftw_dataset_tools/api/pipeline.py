@@ -31,6 +31,7 @@ from ftw_dataset_tools.api import (
     background_chips,
     boundaries,
     chip_fields,
+    chip_removal,
     chips_io,
     class_filter,
     crop_stats,
@@ -1042,8 +1043,9 @@ def _require_known_chip_ids(ctx: PipelineContext) -> None:
 
     Image selection drops a chip no mosaic covers from the chips file, so a rerun with
     the same list names it again: it is skipped with a warning, and the list is
-    narrowed to the known chips for the later stages. A list naming none of them is
-    refused.
+    narrowed to the known chips for the later stages. A dropped chip whose removal
+    was stopped part way is removed first. A list naming none of the chips, and no
+    chip left to remove, is refused.
     """
     if ctx.chip_ids is None:
         return
@@ -1058,18 +1060,38 @@ def _require_known_chip_ids(ctx: PipelineContext) -> None:
     unknown = sorted(ctx.chip_ids - known)
     if not unknown:
         return
+    finished = _finish_removed_chips(ctx, unknown)
     shown = ", ".join(unknown[:5]) + (f" and {len(unknown) - 5:,} more" if len(unknown) > 5 else "")
     message = (
         f"--chip-ids names {len(unknown):,} chip(s) that {ctx.chips_path.name} does not hold "
         f"at stages.chips.min_coverage: {shown}"
     )
-    if len(unknown) == len(ctx.chip_ids):
+    if len(unknown) == len(ctx.chip_ids) and not finished:
         raise StageInputError(message)
     logger.warning(
         f"{message}. Skipping them: image selection dropped them for missing mosaics, "
         "or they are not chips of this file"
     )
     ctx.chip_ids = ctx.chip_ids & known
+
+
+def _finish_removed_chips(ctx: PipelineContext, unknown: list[str]) -> list[str]:
+    """Finish removing the ``unknown`` chips that still have a folder; returns them.
+
+    A drop removes the chips row first and the folder last, so a run stopped in
+    between leaves a chip that the chips file no longer holds but whose item, catalog
+    link and items.parquet row are still there.
+    """
+    paths = {chip: path for chip in unknown if (path := _chip_item_path(ctx, chip)).is_file()}
+    if paths:
+        logger.warning(f"Finishing the removal of {len(paths):,} dropped chip(s): {sorted(paths)}")
+        chip_removal.remove_chips(ctx.output_dir, paths.values())
+    return sorted(paths)
+
+
+def _chip_item_path(ctx: PipelineContext, chip: str) -> Path:
+    item_id = masks.get_item_id(chip, ctx.effective_year)
+    return ctx.chips_base_dir / masks.get_mgrs_square(chip) / item_id / f"{item_id}.json"
 
 
 def _chip_item_ids(ctx: PipelineContext) -> frozenset[str] | None:

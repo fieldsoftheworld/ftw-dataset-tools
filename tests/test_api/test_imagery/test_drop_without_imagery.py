@@ -13,7 +13,7 @@ import duckdb
 import pystac
 import pytest
 
-from ftw_dataset_tools.api import pipeline
+from ftw_dataset_tools.api import chip_removal, pipeline
 from ftw_dataset_tools.api.chips_io import write_chips
 from ftw_dataset_tools.api.geo import ensure_spatial_loaded
 from ftw_dataset_tools.api.imagery import selection_workflow
@@ -219,6 +219,60 @@ class TestPipeline:
         assert not item_path(ctx, UNCOVERED).parent.exists()
         assert catalog_item_ids(ctx) == ["ftw-33TXN0102_2024"]
 
+    def _stop_after_the_rows(
+        self, ctx: pipeline.PipelineContext, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A drop stopped once the rows are gone, before the links and the folder."""
+
+        def stopped(collection: dict, path: Path, items: list, result: object) -> None:
+            chip_removal._drop_rows(collection, path.parent, items, result)
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patched:
+            patched.setattr(chip_removal, "_update_collection", stopped)
+            with mosaics({UNCOVERED_ITEM}), pytest.raises(KeyboardInterrupt):
+                pipeline.stage_select_images(ctx)
+        assert UNCOVERED not in chips_ids(ctx)
+        assert item_path(ctx, UNCOVERED).is_file()
+
+    @pytest.mark.parametrize(
+        "stages",
+        [
+            ["select_images", "download_images"],
+            ["masks", "stac", "select_images", "download_images"],
+        ],
+    )
+    def test_a_chip_ids_rerun_finishes_a_stopped_drop(
+        self, ctx: pipeline.PipelineContext, monkeypatch: pytest.MonkeyPatch, stages: list[str]
+    ) -> None:
+        monkeypatch.setattr(
+            pipeline, "download_imagery_for_catalog", lambda **_k: SimpleNamespace(failed=0)
+        )
+        listed = frozenset({UNCOVERED, "ftw-33TXN0102"})
+        ctx.chip_ids = listed
+        self._stop_after_the_rows(ctx, monkeypatch)
+
+        ctx.chip_ids = listed
+        with mosaics({UNCOVERED_ITEM}):
+            pipeline.run_pipeline(ctx, stages)
+
+        assert not item_path(ctx, UNCOVERED).parent.exists()
+        assert UNCOVERED_ITEM not in items_ids(ctx)
+        assert UNCOVERED_ITEM not in catalog_item_ids(ctx)
+        assert ctx.chip_ids == {"ftw-33TXN0102"}
+
+    def test_a_chip_ids_rerun_of_only_the_stopped_chip_finishes_it(
+        self, ctx: pipeline.PipelineContext, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ctx.chip_ids = frozenset({UNCOVERED})
+        self._stop_after_the_rows(ctx, monkeypatch)
+
+        ctx.chip_ids = frozenset({UNCOVERED})
+        pipeline.stage_masks(ctx)
+
+        assert not item_path(ctx, UNCOVERED).parent.exists()
+        assert ctx.chip_ids == frozenset()
+
     def test_a_rerun_keeps_what_the_first_run_dropped_out(
         self, ctx: pipeline.PipelineContext
     ) -> None:
@@ -247,6 +301,21 @@ class TestPipeline:
             )
 
         assert UNCOVERED in chips_ids(ctx)
+
+
+class TestRealMosaicSelection:
+    def test_a_chip_no_tile_covers_is_dropped(self, ctx: pipeline.PipelineContext) -> None:
+        """select_mosaics_for_chip itself marks the chip uncovered."""
+        selection = "ftw_dataset_tools.api.imagery.mosaic_selection"
+        with (
+            patch(f"{selection}.year_available", return_value=True),
+            patch(f"{selection}.containing_tiles", return_value=[]),
+            patch(f"{selection}.covering_tile_sets", return_value=[]),
+        ):
+            pipeline.stage_select_images(ctx)
+
+        assert chips_ids(ctx) == []
+        assert [d["reason"] for d in ctx.selection_result.dropped] == [NO_TILE] * 3
 
 
 class TestBothModes:
