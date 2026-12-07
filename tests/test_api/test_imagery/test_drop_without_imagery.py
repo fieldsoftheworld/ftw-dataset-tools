@@ -273,6 +273,38 @@ class TestPipeline:
         assert not item_path(ctx, UNCOVERED).parent.exists()
         assert ctx.chip_ids == frozenset()
 
+    def test_a_chip_below_min_coverage_is_skipped_not_removed(
+        self, ctx: pipeline.PipelineContext
+    ) -> None:
+        """Only a chip the chips file doesn't have at all can be a stopped drop."""
+        ctx.config.stages.chips.min_coverage = 20.0001  # every chip has 20%
+        ctx.chip_ids = frozenset({UNCOVERED, "ftw-33TXN0102"})
+
+        with pytest.raises(pipeline.StageInputError, match="does not hold"):
+            pipeline.stage_masks(ctx)
+
+        assert len(chips_ids(ctx)) == 3
+        assert item_path(ctx, UNCOVERED).is_file()
+
+    def test_a_missing_chip_with_imagery_is_not_removed(
+        self, ctx: pipeline.PipelineContext
+    ) -> None:
+        with mosaics(set()):
+            pipeline.stage_select_images(ctx)
+        with duckdb.connect() as con:
+            ensure_spatial_loaded(con)
+            write_chips(
+                ctx.chips_path,
+                con,
+                f"SELECT * FROM read_parquet('{ctx.chips_path}') WHERE id != '{UNCOVERED}'",
+            )
+        ctx.chip_ids = frozenset({UNCOVERED, "ftw-33TXN0102"})
+
+        pipeline.stage_masks(ctx)
+
+        assert item_path(ctx, UNCOVERED).is_file()
+        assert ctx.chip_ids == {"ftw-33TXN0102"}
+
     def test_a_rerun_keeps_what_the_first_run_dropped_out(
         self, ctx: pipeline.PipelineContext
     ) -> None:

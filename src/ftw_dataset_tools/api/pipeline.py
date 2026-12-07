@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import duckdb
+import pystac
 
 from ftw_dataset_tools.api import (
     admin_names,
@@ -62,6 +63,7 @@ from ftw_dataset_tools.api.geo import (
     sql_path,
 )
 from ftw_dataset_tools.api.imagery import download_imagery_for_catalog
+from ftw_dataset_tools.api.imagery.catalog_ops import has_existing_scenes
 from ftw_dataset_tools.api.imagery.preview_workflow import preview_imagery_for_catalog
 from ftw_dataset_tools.api.imagery.selection_workflow import (
     find_chip_items,
@@ -1050,17 +1052,17 @@ def _require_known_chip_ids(ctx: PipelineContext) -> None:
     if ctx.chip_ids is None:
         return
     with duckdb.connect(":memory:") as conn:
-        known = {
-            str(row[0])
-            for row in conn.execute(
-                f"SELECT id FROM read_parquet('{sql_path(ctx.chips_path)}') WHERE field_coverage_pct >= ?",
-                [ctx.config.stages.chips.min_coverage],
-            ).fetchall()
-        }
+        rows = conn.execute(
+            f"SELECT CAST(id AS VARCHAR), field_coverage_pct >= ? "
+            f"FROM read_parquet('{sql_path(ctx.chips_path)}')",
+            [ctx.config.stages.chips.min_coverage],
+        ).fetchall()
+    known = {chip for chip, covered in rows if covered}
     unknown = sorted(ctx.chip_ids - known)
     if not unknown:
         return
-    finished = _finish_removed_chips(ctx, unknown)
+    in_file = {chip for chip, _covered in rows}
+    finished = _finish_removed_chips(ctx, [chip for chip in unknown if chip not in in_file])
     shown = ", ".join(unknown[:5]) + (f" and {len(unknown) - 5:,} more" if len(unknown) > 5 else "")
     message = (
         f"--chip-ids names {len(unknown):,} chip(s) that {ctx.chips_path.name} does not hold "
@@ -1075,18 +1077,28 @@ def _require_known_chip_ids(ctx: PipelineContext) -> None:
     ctx.chip_ids = ctx.chip_ids & known
 
 
-def _finish_removed_chips(ctx: PipelineContext, unknown: list[str]) -> list[str]:
-    """Finish removing the ``unknown`` chips that still have a folder; returns them.
+def _finish_removed_chips(ctx: PipelineContext, missing: list[str]) -> list[str]:
+    """Finish removing the dropped chips a stopped run left behind; returns them.
 
     A drop removes the chips row first and the folder last, so a run stopped in
-    between leaves a chip that the chips file no longer holds but whose item, catalog
-    link and items.parquet row are still there.
+    between leaves a chip that the chips file doesn't have at all but whose item,
+    catalog link and items.parquet row are still there. ``missing`` are chips absent
+    from the chips file (not merely below ``min_coverage``); of those, only one whose
+    item is still on disk without imagery is removed.
     """
-    paths = {chip: path for chip in unknown if (path := _chip_item_path(ctx, chip)).is_file()}
+    paths = {
+        chip: path
+        for chip in missing
+        if (path := _chip_item_path(ctx, chip)).is_file() and not _item_has_imagery(path)
+    }
     if paths:
         logger.warning(f"Finishing the removal of {len(paths):,} dropped chip(s): {sorted(paths)}")
         chip_removal.remove_chips(ctx.output_dir, paths.values())
     return sorted(paths)
+
+
+def _item_has_imagery(item_path: Path) -> bool:
+    return has_existing_scenes(pystac.Item.from_file(str(item_path)))
 
 
 def _chip_item_path(ctx: PipelineContext, chip: str) -> Path:
