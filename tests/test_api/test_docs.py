@@ -670,8 +670,15 @@ class TestImageryStats:
             for quarter in ("q1", "q2", "q3", "q4"):
                 ids.append(f"{chip}_{quarter}_s2")
                 seasons.append(quarter)
+        # Mosaic children have no datetime; rustac writes the column as a UTC timestamp.
         pq.write_table(
-            pa.table({"id": ids, "ftw:season": seasons, "datetime": ["2024-06-01T00:00:00Z"] * 10}),
+            pa.table(
+                {
+                    "id": ids,
+                    "ftw:season": seasons,
+                    "datetime": pa.array([None] * 10, pa.timestamp("us", tz="UTC")),
+                }
+            ),
             tmp_path / "items.parquet",
         )
         chip_dir = tmp_path / "chips" / "33UXP" / "ftw-33UXP0003_2024"
@@ -684,7 +691,50 @@ class TestImageryStats:
 
         assert stats is not None
         assert stats["chips_with_mosaics"] == 2
-        assert stats["q4"]["min"] == "2024-06-01T00:00:00Z"
+
+    def test_mirror_scene_dates_read_as_utc_strings(self, tmp_path: Path) -> None:
+        """Timestamps from the mirror come out as the item JSON writes them, in any time zone."""
+        import os
+        import time
+        from datetime import UTC, datetime
+
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        from ftw_dataset_tools.api.docs import imagery_stats
+
+        when = [
+            None,
+            datetime(2024, 4, 2, 10, 20, 30, tzinfo=UTC),
+            datetime(2024, 8, 11, 23, 30, 0, tzinfo=UTC),
+            datetime(2024, 5, 1, tzinfo=UTC),
+        ]
+        pq.write_table(
+            pa.table(
+                {
+                    "id": ["ftw-a_2024", "ftw-a_2024_planting_s2", "ftw-a_2024_harvest_s2", "junk"],
+                    "ftw:season": [None, "planting", "harvest", "planting"],
+                    "datetime": pa.array(when, pa.timestamp("us", tz="UTC")),
+                }
+            ),
+            tmp_path / "items.parquet",
+        )
+        old_tz = os.environ.get("TZ")
+        os.environ["TZ"] = "America/Los_Angeles"
+        time.tzset()
+        try:
+            stats = imagery_stats(tmp_path)
+        finally:
+            if old_tz is None:
+                os.environ.pop("TZ")
+            else:
+                os.environ["TZ"] = old_tz
+            time.tzset()
+
+        assert stats is not None
+        assert stats["chips_with_scenes"] == 1, "a row whose id names no chip is left out"
+        assert stats["planting"]["min"] == "2024-04-02T10:20:30Z"
+        assert stats["harvest"]["max"] == "2024-08-11T23:30:00Z"
 
     def test_returns_none_without_child_items(self, tmp_path: Path) -> None:
         from ftw_dataset_tools.api.docs import imagery_stats
