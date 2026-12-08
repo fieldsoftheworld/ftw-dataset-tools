@@ -18,17 +18,20 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import pystac
 
+from ftw_dataset_tools.api.chip_removal import remove_chips
 from ftw_dataset_tools.api.imagery import parquet_search
 from ftw_dataset_tools.api.imagery.catalog_ops import (
     SelectionConflictError,
     chip_item_files,
     clear_chip_selections,
+    has_existing_scenes,
     has_mode_selection,
     mosaic_requested_year,
     selection_conflict,
 )
 from ftw_dataset_tools.api.imagery.crop_calendar import ensure_crop_calendar_exists
 from ftw_dataset_tools.api.imagery.mosaic_selection import (
+    MosaicSelectionResult,
     MosaicYearError,
     check_mosaic_year,
     select_mosaics_for_chip,
@@ -56,7 +59,6 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Sequence
     from pathlib import Path
 
-    from ftw_dataset_tools.api.imagery.mosaic_selection import MosaicSelectionResult
     from ftw_dataset_tools.api.imagery.scene_selection import SceneSelectionResult
 
 logger = get_logger(__name__)
@@ -67,7 +69,9 @@ __all__ = [
     "NoCloudFreeScenesError",
     "SelectionWorkflowResult",
     "SkipCode",
+    "drop_chips_without_imagery",
     "find_chip_items",
+    "item_without_imagery",
     "require_mosaic_years",
     "resolve_selection_conflicts",
     "run_chip_selection",
@@ -394,6 +398,8 @@ class MultiModeSelectionResult:
 
     by_mode: dict[str, SelectionWorkflowResult] = field(default_factory=dict)
     unreadable: list[dict] = field(default_factory=list)
+    # ``{"chip": item id, "reason": ...}`` of each chip dropped for having no imagery.
+    dropped: list[dict] = field(default_factory=list)
 
     @property
     def successful(self) -> int:
@@ -450,6 +456,7 @@ def select_imagery_modes_for_catalog(
     year: int | None,
     force: bool = False,
     chip_items: list[tuple[pystac.Item, Path]] | None = None,
+    drop_without_imagery: bool = True,
     **options: Any,
 ) -> MultiModeSelectionResult:
     """Select imagery for every chip in each of ``imagery_modes``, scenes first.
@@ -469,6 +476,8 @@ def select_imagery_modes_for_catalog(
         force: Replace a conflicting or existing selection in the mode being run
         chip_items: (item, item_path) pairs to select for instead of every chip
                     found under ``catalog_dir``
+        drop_without_imagery: Remove the chips mosaics found no imagery for from the
+                    dataset (see :func:`drop_chips_without_imagery`)
         **options: Passed on to :func:`_select_mode`
 
     Raises:
@@ -500,6 +509,8 @@ def select_imagery_modes_for_catalog(
                 chip_items=chip_items,
                 **options,
             )
+        if drop_without_imagery:
+            result.dropped = drop_chips_without_imagery(catalog_dir, result, chip_items)
     finally:
         # Selection runs after the stac stage wrote the collection: declare what
         # landed and the dates it spans, also when a mode failed after another had
@@ -507,6 +518,73 @@ def select_imagery_modes_for_catalog(
         refresh_item_assets(catalog_dir)
         refresh_temporal_extent(catalog_dir)
     return result
+
+
+def drop_chips_without_imagery(
+    catalog_dir: Path,
+    result: MultiModeSelectionResult,
+    chip_items: list[tuple[pystac.Item, Path]],
+) -> list[dict]:
+    """Remove the chips that no mosaic covers from the dataset; returns them.
+
+    A chip is dropped only when mosaic selection found that no tile, nor any set of
+    tiles, covers it in some quarter of its year (``uncovered``): the mosaics have no
+    data for it whatever the run's settings. It must also hold no complete selection
+    in any mode, and no mode may have failed on it or, for scenes, found nothing:
+    whether scenes are found depends on the cloud limits and on reads that can fail.
+    Selection picks a mode's slots all or none, so such a chip has no imagery at all.
+    Kept are chips whose quarters have tiles with too much nodata for ``nodata_max``,
+    chips that failed (a rerun retries them) and chips skipped for their input.
+    """
+    reasons = _uncovered_reasons(result)
+    paths = {item.id: path for item, path in chip_items}
+    gone = [chip for chip in sorted(reasons) if chip in paths and item_without_imagery(paths[chip])]
+    if not gone:
+        return []
+    for chip in gone:
+        logger.warning(f"Dropped {chip}: no imagery ({reasons[chip]})")
+    remove_chips(catalog_dir, [paths[chip] for chip in gone])
+    logger.warning(f"Dropped {len(gone)} chip(s) without imagery from the dataset")
+    return [{"chip": chip, "reason": reasons[chip]} for chip in gone]
+
+
+def _uncovered_reasons(result: MultiModeSelectionResult) -> dict[str, str]:
+    """``{chip: reason}`` of the chips no mosaic covers that no mode failed or missed."""
+    mosaics = result.by_mode.get("mosaics")
+    if mosaics is None:
+        return {}
+    keep = _kept_chips(result)
+    return {
+        d["chip"]: d.get("reason") or "no imagery"
+        for d in mosaics.skipped_details
+        if _no_imagery(d) and d.get("uncovered") and d["chip"] not in keep
+    }
+
+
+def _kept_chips(result: MultiModeSelectionResult) -> set[str]:
+    """Chips a mode failed on, or that scene selection found no imagery for."""
+    keep = {d.get("chip") for r in result.by_mode.values() for d in r.failed_details}
+    scenes = result.by_mode.get("scenes")
+    if scenes is not None:
+        keep |= {d.get("chip") for d in scenes.skipped_details if _no_imagery(d)}
+    return keep
+
+
+def _no_imagery(detail: dict) -> bool:
+    return detail.get("code") == SkipCode.NO_IMAGERY
+
+
+def item_without_imagery(item_path: Path) -> bool:
+    """Whether the chip's item is on disk and holds no complete selection in any mode.
+
+    The drop and the pipeline's finishing of a stopped drop both use this rule.
+    """
+    return item_path.is_file() and not _holds_imagery(item_path)
+
+
+def _holds_imagery(item_path: Path) -> bool:
+    """Whether the chip's item, as written now, holds a complete selection in any mode."""
+    return has_existing_scenes(pystac.Item.from_file(str(item_path)))
 
 
 def _skip_reason(
@@ -635,12 +713,13 @@ def _record_chip(
         raise NoCloudFreeScenesError(job.item.id, selection.skipped_reason)
 
     result.skipped += 1
-    result.skipped_details.append(
-        {
-            "chip": job.item.id,
-            "code": SkipCode.NO_IMAGERY,
-            "reason": selection.skipped_reason or "Unknown reason",
-            "candidates_checked": selection.candidates_checked,
-        }
-    )
+    detail = {
+        "chip": job.item.id,
+        "code": SkipCode.NO_IMAGERY,
+        "reason": selection.skipped_reason or "Unknown reason",
+        "candidates_checked": selection.candidates_checked,
+    }
+    if isinstance(selection, MosaicSelectionResult) and selection.uncovered:
+        detail["uncovered"] = True
+    result.skipped_details.append(detail)
     progress.mark_skipped(selection.skipped_reason or "No cloud-free scenes")

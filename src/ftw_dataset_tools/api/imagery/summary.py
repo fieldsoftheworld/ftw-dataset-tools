@@ -43,15 +43,19 @@ def preview_redraw_lines(result: Any) -> list[str]:
 def selection_summary_lines(result: MultiModeSelectionResult) -> list[str]:
     """The selection summary: one line, or one per imagery mode when several ran.
 
-    Chips that could not be read are counted once, not once per mode.
+    Chips that could not be read are counted once, not once per mode, and chips
+    dropped for having no imagery get a line of their own.
     """
     if len(result.by_mode) == 1:
-        return [imagery_summary_line("Imagery selection", result)]
-    lines = [
-        imagery_summary_line(f"Imagery selection ({mode})", mode_result)
-        for mode, mode_result in result.by_mode.items()
-    ]
-    if result.unreadable:
-        first = result.unreadable[0].get("error", "unknown error")
-        lines.append(f"  Unreadable chips: {len(result.unreadable)} (first error: {first})")
+        lines = [imagery_summary_line("Imagery selection", result)]
+    else:
+        lines = [
+            imagery_summary_line(f"Imagery selection ({mode})", mode_result)
+            for mode, mode_result in result.by_mode.items()
+        ]
+        if result.unreadable:
+            first = result.unreadable[0].get("error", "unknown error")
+            lines.append(f"  Unreadable chips: {len(result.unreadable)} (first error: {first})")
+    if result.dropped:
+        lines.append(f"  Dropped chips without imagery: {len(result.dropped)}")
     return lines

@@ -177,7 +177,13 @@ def create_dataset(
     )
     hooks = None
     if on_imagery is not None:
-        hooks = {pipeline.IMAGERY_STAGES[0]: lambda run_ctx: on_imagery(run_ctx.output_dir)}
+
+        def imagery(run_ctx: pipeline.PipelineContext) -> None:
+            on_imagery(run_ctx.output_dir)
+            # Selection can drop chips that no mosaic covers.
+            pipeline.refresh_chip_counts(run_ctx)
+
+        hooks = {pipeline.IMAGERY_STAGES[0]: imagery}
     pipeline.run_pipeline(ctx, stages, before_stage=hooks)
 
     return CreateDatasetResult(

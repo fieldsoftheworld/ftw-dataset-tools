@@ -90,6 +90,20 @@ same collection the Earth Search backend queries. Set
 `--search-backend earth-search` on `ftwd select-images`) to query the Earth
 Search STAC API instead.
 
+A chip that no mosaic tile, nor any set of tiles, of its year covers in some quarter is
+dropped from the dataset: its row in the chips file, its folder (masks and item), its
+sub-catalog link and its `items.parquet` row are removed. Each dropped chip is logged with the
+reason and the summary counts them. This holds for `ftwd run` (also with `--chip-ids`, which
+then skips the dropped chip in the later stages and on a rerun with the same list),
+`create-dataset` and `ftwd select-images` on a dataset (not on a single chip). Selection takes
+a mode's slots all or none (both seasons, or all four quarters), so such a chip has no imagery
+at all. A chip is kept when its tiles exist but have more nodata than `nodata_max`, when its
+selection failed (a rerun retries it), and in a run with both modes when it has scenes or scene
+selection found none: that depends on the run's cloud limits and on reads that can fail.
+After `ftwd select-images` drops chips, rerun the docs stage to update the README, AGENTS.md
+and tiles. A rerun from `chips` brings a dropped chip back and drops it again, so the other
+chips keep their splits; a rerun from `scale` or `splits` assigns splits without it.
+
 Set `stages.stac.checksums: true` to add a `file:checksum` to the assets the `stac` stage
 itself writes: the label masks on every chip item, and the parquet collection assets
 (`fields`, `boundary_lines`, `chips`, `items`). Imagery and thumbnail assets do not get a
@@ -210,8 +224,9 @@ ftwd run config.yaml --from masks --through download_images --chip-ids new.txt
 `collection.json`, its sub-catalogs and `items.parquet` then list the listed chips alone
 (the extent and imagery item assets also count other chips on disk), so run it in a copy
 of the published files and merge them into the published collection before publishing, and run `docs` on the
-merged collection: `--chip-ids` refuses the docs stage, and an id the chips file does not
-hold at `min_coverage`.
+merged collection: `--chip-ids` refuses the docs stage. An id the chips file does not hold
+at `min_coverage` is skipped with a warning (image selection drops chips that no mosaic
+covers), and a list naming none of its chips is refused.
 
 **Border chips.** `drop_border_chips` removes chips on the edge of a labelled cluster,
 where part of the chip falls outside the labelled area and its unlabelled side would be

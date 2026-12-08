@@ -268,6 +268,7 @@ def _write_report(
         "successful": result.successful,
         "skipped": result.skipped_details,
         "failed": result.failed_details,
+        "dropped": result.dropped,
         "parameters": parameters,
     }
     report_path.write_text(json.dumps(report, indent=2))
@@ -407,6 +408,11 @@ def select_images_cmd(
     By default, chips that already have imagery selections in the mode being run
     are skipped. Use --force to overwrite existing selections in that mode.
 
+    A chip that no mosaic tile of its year covers in some quarter, and that has no
+    scenes and wasn't missed by scene selection, is dropped from the dataset: its row
+    in the chips file, its folder (masks and item), its catalog link and its row in
+    items.parquet are removed. A single chip given as INPUT_PATH is never dropped.
+
     \b
     INPUT_PATH: One of:
                 - Dataset directory (containing collection.json directly)
@@ -470,6 +476,8 @@ def select_images_cmd(
             workers=workers,
             search_backend=search_backend,
             chip_items=chip_entries,
+            # A single chip is selected to test it; it stays in the dataset either way.
+            drop_without_imagery=Path(input_path).suffix != ".json",
         )
     except (NoCloudFreeScenesError, MosaicYearError) as e:
         raise click.ClickException(str(e)) from e
@@ -478,7 +486,15 @@ def select_images_cmd(
             f"{err} Pass --force to replace it, or use a new workspace."
         ) from err
 
+    processed = len(chip_items)
+    dropped = {entry["chip"] for entry in result.dropped}
+    chip_items = [item for item in chip_items if item.id not in dropped]
     _echo_mode_summaries(chip_items, result)
+    if dropped:
+        click.echo(
+            "\nThe README, AGENTS.md and tiles still list the dropped chips: rerun the "
+            "docs stage (ftwd run <config> --only docs) to update them."
+        )
 
     if output_report:
         parameters = {
@@ -489,7 +505,7 @@ def select_images_cmd(
             "num_buffer_expansions": num_buffer_expansions,
             "buffer_expansion_size": buffer_expansion_size,
         }
-        _write_report(Path(output_report), len(chip_items), result, parameters)
+        _write_report(Path(output_report), processed, result, parameters)
 
     if result.successful:
         click.echo(click.style("\nDone!", fg="green"))

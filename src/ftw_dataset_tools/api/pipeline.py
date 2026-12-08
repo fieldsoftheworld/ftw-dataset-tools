@@ -17,6 +17,7 @@ convention, so any stage can be re-run on its own as long as its inputs exist:
 
 from __future__ import annotations
 
+import json
 import shutil
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -30,6 +31,7 @@ from ftw_dataset_tools.api import (
     background_chips,
     boundaries,
     chip_fields,
+    chip_removal,
     chips_io,
     class_filter,
     crop_stats,
@@ -63,6 +65,7 @@ from ftw_dataset_tools.api.imagery import download_imagery_for_catalog
 from ftw_dataset_tools.api.imagery.preview_workflow import preview_imagery_for_catalog
 from ftw_dataset_tools.api.imagery.selection_workflow import (
     find_chip_items,
+    item_without_imagery,
     require_mosaic_years,
     select_imagery_modes_for_catalog,
 )
@@ -1037,26 +1040,65 @@ def _build_chip_dirs(ctx: PipelineContext) -> dict[str, Path]:
 
 
 def _require_known_chip_ids(ctx: PipelineContext) -> None:
-    """Refuse ``--chip-ids`` naming a chip the chips file does not hold."""
+    """Skip the ``--chip-ids`` that the chips file does not hold, or refuse them all.
+
+    Image selection drops a chip no mosaic covers from the chips file, so a rerun with
+    the same list names it again: it is skipped with a warning, and the list is
+    narrowed to the known chips for the later stages. A dropped chip whose removal
+    was stopped part way is removed first. A list naming none of the chips, and no
+    chip left to remove, is refused.
+    """
     if ctx.chip_ids is None:
         return
     with duckdb.connect(":memory:") as conn:
-        known = {
-            str(row[0])
-            for row in conn.execute(
-                f"SELECT id FROM read_parquet('{sql_path(ctx.chips_path)}') WHERE field_coverage_pct >= ?",
-                [ctx.config.stages.chips.min_coverage],
-            ).fetchall()
-        }
+        rows = conn.execute(
+            f"SELECT CAST(id AS VARCHAR), field_coverage_pct >= ? "
+            f"FROM read_parquet('{sql_path(ctx.chips_path)}')",
+            [ctx.config.stages.chips.min_coverage],
+        ).fetchall()
+    known = {chip for chip, covered in rows if covered}
     unknown = sorted(ctx.chip_ids - known)
-    if unknown:
-        shown = ", ".join(unknown[:5]) + (
-            f" and {len(unknown) - 5:,} more" if len(unknown) > 5 else ""
-        )
-        raise StageInputError(
-            f"--chip-ids names {len(unknown):,} chip(s) that {ctx.chips_path.name} does not hold "
-            f"at stages.chips.min_coverage: {shown}"
-        )
+    if not unknown:
+        return
+    in_file = {chip for chip, _covered in rows}
+    finished = _finish_removed_chips(ctx, [chip for chip in unknown if chip not in in_file])
+    shown = ", ".join(unknown[:5]) + (f" and {len(unknown) - 5:,} more" if len(unknown) > 5 else "")
+    message = (
+        f"--chip-ids names {len(unknown):,} chip(s) that {ctx.chips_path.name} does not hold "
+        f"at stages.chips.min_coverage: {shown}"
+    )
+    if len(unknown) == len(ctx.chip_ids) and not finished:
+        raise StageInputError(message)
+    logger.warning(
+        f"{message}. Skipping them: image selection dropped them for missing mosaics, "
+        "or they are not chips of this file"
+    )
+    ctx.chip_ids = ctx.chip_ids & known
+
+
+def _finish_removed_chips(ctx: PipelineContext, missing: list[str]) -> list[str]:
+    """Finish removing the dropped chips a stopped run left behind; returns them.
+
+    A drop removes the chips row first and the folder last, so a run stopped in
+    between leaves a chip that the chips file doesn't have at all but whose item,
+    catalog link and items.parquet row are still there. ``missing`` are chips absent
+    from the chips file (not merely below ``min_coverage``); of those, only one whose
+    item is still on disk without imagery is removed. A listed chip that left the chips
+    file for another reason (a smaller scale percent) and never got imagery looks the
+    same and is removed too, which costs nothing it had.
+    """
+    paths = {
+        chip: path for chip in missing if item_without_imagery(path := _chip_item_path(ctx, chip))
+    }
+    if paths:
+        logger.warning(f"Finishing the removal of {len(paths):,} dropped chip(s): {sorted(paths)}")
+        chip_removal.remove_chips(ctx.output_dir, paths.values())
+    return sorted(paths)
+
+
+def _chip_item_path(ctx: PipelineContext, chip: str) -> Path:
+    item_id = masks.get_item_id(chip, ctx.effective_year)
+    return ctx.chips_base_dir / masks.get_mgrs_square(chip) / item_id / f"{item_id}.json"
 
 
 def _chip_item_ids(ctx: PipelineContext) -> frozenset[str] | None:
@@ -1294,6 +1336,66 @@ def stage_select_images(ctx: PipelineContext) -> None:
         workers=select_cfg.effective_workers,
         search_backend=select_cfg.search_backend,
         chip_items=_restricted_chip_items(ctx),
+    )
+    _forget_dropped_chip_ids(ctx)
+    refresh_chip_counts(ctx)
+
+
+def refresh_chip_counts(ctx: PipelineContext) -> None:
+    """Bring the stac and splits results up to date after selection dropped chips.
+
+    Shared by ``ftwd run`` and ``create-dataset``, whose summaries print them. Read
+    from the files as they are now: the items the remaining sub-catalogs link, and
+    the splits the chips file holds.
+    """
+    if ctx.stac_result is not None:
+        ctx.stac_result = _refreshed_stac_result(ctx.stac_result)
+    if ctx.splits_result is not None and ctx.chips_path.exists():
+        ctx.splits_result = _refreshed_splits_result(ctx.splits_result, ctx.chips_path)
+
+
+def _refreshed_stac_result(result: stac.STACGenerationResult) -> stac.STACGenerationResult:
+    subcatalogs = {sq: path for sq, path in result.subcatalog_paths.items() if path.is_file()}
+    mirror = result.items_parquet_path
+    return replace(
+        result,
+        subcatalog_paths=subcatalogs,
+        total_items=sum(_item_link_count(path) for path in subcatalogs.values()),
+        items_parquet_path=mirror if mirror is not None and mirror.exists() else None,
+    )
+
+
+def _refreshed_splits_result(
+    result: splits.CreateSplitsResult, chips_path: Path
+) -> splits.CreateSplitsResult:
+    with duckdb.connect(":memory:") as conn:
+        counts = dict(
+            conn.execute(
+                f"SELECT split, count(*) FROM read_parquet('{sql_path(chips_path)}') GROUP BY split"
+            ).fetchall()
+        )
+    return replace(
+        result,
+        total_chips=sum(counts.values()),
+        train_count=counts.get("train", 0),
+        val_count=counts.get("val", 0),
+        test_count=counts.get("test", 0),
+    )
+
+
+def _item_link_count(catalog_path: Path) -> int:
+    links = json.loads(catalog_path.read_text(encoding="utf-8")).get("links", [])
+    return sum(1 for link in links if link.get("rel") == "item")
+
+
+def _forget_dropped_chip_ids(ctx: PipelineContext) -> None:
+    """Take the chips selection dropped out of ``--chip-ids``, for the download stage."""
+    dropped = {entry["chip"] for entry in ctx.selection_result.dropped}
+    if ctx.chip_ids is None or not dropped:
+        return
+    year = ctx.effective_year
+    ctx.chip_ids = frozenset(
+        chip for chip in ctx.chip_ids if masks.get_item_id(chip, year) not in dropped
     )
 
 
