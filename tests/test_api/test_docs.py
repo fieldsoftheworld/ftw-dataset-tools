@@ -652,6 +652,40 @@ class TestImageryStats:
         assert stats["planting"]["cloud_cover_max"] == 2.0
         assert stats["harvest"]["max"] == "2024-08-11T10:00:00Z"
 
+    def test_reads_every_chip_from_a_mirror_without_a_parent_column(self, tmp_path: Path) -> None:
+        """The stac-geoparquet mirror has no parent column: the chip comes from the child id.
+
+        A partial update (benchmark catalog add_chips) stages only the added chips, so the
+        item JSON on disk holds a few of them; the count must still be every chip's.
+        """
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        from ftw_dataset_tools.api.docs import imagery_stats
+
+        ids, seasons = [], []
+        for chip in ("ftw-33UXP0001_2024", "ftw-33UXP0003_2024"):
+            ids.append(chip)
+            seasons.append(None)
+            for quarter in ("q1", "q2", "q3", "q4"):
+                ids.append(f"{chip}_{quarter}_s2")
+                seasons.append(quarter)
+        pq.write_table(
+            pa.table({"id": ids, "ftw:season": seasons, "datetime": ["2024-06-01T00:00:00Z"] * 10}),
+            tmp_path / "items.parquet",
+        )
+        chip_dir = tmp_path / "chips" / "33UXP" / "ftw-33UXP0003_2024"
+        chip_dir.mkdir(parents=True)
+        (chip_dir / "ftw-33UXP0003_2024_q1_s2.json").write_text(
+            json.dumps({"id": "ftw-33UXP0003_2024_q1_s2", "properties": {"ftw:season": "q1"}})
+        )
+
+        stats = imagery_stats(tmp_path)
+
+        assert stats is not None
+        assert stats["chips_with_mosaics"] == 2
+        assert stats["q4"]["min"] == "2024-06-01T00:00:00Z"
+
     def test_returns_none_without_child_items(self, tmp_path: Path) -> None:
         from ftw_dataset_tools.api.docs import imagery_stats
 
