@@ -67,3 +67,29 @@ def test_chips_tiles_thumbnail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert result.exit_code == 0, result.output
     assert calls["tiles_url"] == "https://x/chips.pmtiles"
     assert calls["server"] == "http://localhost:13579"
+
+
+def test_chips_tiles_passes_the_previous_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = {}
+
+    def fake(table, _out, previous=None):
+        seen.update(table=table, previous=previous)
+        return 3
+
+    monkeypatch.setattr("ftw_dataset_tools.api.chips_tiles.build_tiles", fake)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "chips-tiles",
+            "--table",
+            "t.parquet",
+            "--out",
+            str(tmp_path / "c.pmtiles"),
+            "--previous",
+            "https://x/chips.parquet",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert seen == {"table": "t.parquet", "previous": "https://x/chips.parquet"}
