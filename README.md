@@ -813,9 +813,13 @@ one feature per location: `chips` (zoom 7-12, one polygon per location with `id`
 `admin0_name`) and `overview_train`, `overview_val` and `overview_test` (zoom 0-6, the chip
 centres of each `split_admin2_v1` clustered on their own where they crowd, each summing
 `chips`, `conflicts` and `datasets`). The build refuses a table without the columns it
-needs, a chip id with more than one hash or admin2 split or footprint, a chip without an
-admin2 split, a footprint below 0.5 km2, and an archive where tippecanoe dropped features
-at any zoom. `--thumbnail` renders `--style` over the tiles at `--tiles-url` with a running
+needs, a chip id with more than one hash or admin2 split, a chip without an admin2 split,
+a footprint below 0.5 km2, and an archive where tippecanoe dropped features at any zoom. A
+chip id whose rows have footprints that differ by float rounding or ring order (an older
+and a newer grid of the same cell, in different datasets) gets one: the published table's
+when `--previous` names it and has the id, else the one most rows share. Footprints whose
+centroids are more than 5 m apart, or that differ by more than 1% of the chip, are refused,
+and so is a row without a footprint. `--thumbnail` renders `--style` over the tiles at `--tiles-url` with a running
 [chiitiler](https://github.com/Kanahiro/chiitiler) (`--server`, default
 `http://localhost:13579`) into a WebP, and refuses a blank image.
 

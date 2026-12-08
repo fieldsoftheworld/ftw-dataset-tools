@@ -144,6 +144,109 @@ def test_refuses_a_bad_location(tmp_path: Path, rows: list, size: float) -> None
         chips_tiles.write_locations(str(bad), tmp_path / "x.parquet")
 
 
+def _footprint_x(locations: Path, chip: str) -> float:
+    con = duckdb.connect()
+    con.execute("LOAD spatial")
+    x = con.execute(
+        f"SELECT ST_XMin(geometry) FROM read_parquet('{locations}') WHERE id = '{chip}'"
+    ).fetchone()[0]
+    con.close()
+    return x
+
+
+# 1e-6 degrees is about 0.1 m: two versions of one footprint (rounding, an older grid)
+CLOSE = [
+    ("aa_2021", "c1", "train", "val", 0.0),
+    ("aa_2022", "c1", "train", "val", 0.000001),
+    ("aa_2023", "c1", "train", "val", 0.000001),
+]
+
+
+def test_footprints_within_tolerance_give_one_location(tmp_path: Path) -> None:
+    table = tmp_path / "close.parquet"
+    write_table(table, CLOSE)
+    out = tmp_path / "loc.parquet"
+    assert chips_tiles.write_locations(str(table), out) == 1
+    assert _footprint_x(out, "c1") == pytest.approx(0.000001), "the footprint most rows share"
+
+
+def test_the_published_footprint_wins(tmp_path: Path) -> None:
+    table = tmp_path / "close.parquet"
+    write_table(table, CLOSE)
+    previous = tmp_path / "previous.parquet"
+    write_table(previous, CLOSE[:1])
+    out = tmp_path / "loc.parquet"
+    assert chips_tiles.write_locations(str(table), out, str(previous)) == 1
+    assert _footprint_x(out, "c1") == 0.0, "the published table's footprint"
+
+
+def test_refuses_footprints_beyond_tolerance(tmp_path: Path) -> None:
+    table = tmp_path / "far.parquet"
+    write_table(
+        table, [("aa_2021", "c1", "train", "val", 0.0), ("aa_2022", "c1", "train", "val", 0.0001)]
+    )
+    with pytest.raises(ChipsTilesError, match=r"chip c1 has footprints 11\.\d m apart"):
+        chips_tiles.write_locations(str(table), tmp_path / "x.parquet")
+
+
+def test_a_previous_table_without_the_id_falls_back_to_the_majority(tmp_path: Path) -> None:
+    table = tmp_path / "close.parquet"
+    write_table(table, CLOSE)
+    previous = tmp_path / "previous.parquet"
+    write_table(previous, [("aa_2021", "other", "train", "val", 3.0)])
+    out = tmp_path / "loc.parquet"
+    assert chips_tiles.write_locations(str(table), out, str(previous)) == 1
+    assert _footprint_x(out, "c1") == pytest.approx(0.000001)
+
+
+def test_a_tie_goes_to_the_first_dataset_by_name(tmp_path: Path) -> None:
+    table = tmp_path / "tie.parquet"
+    write_table(
+        table, [("bb_2021", "c1", "train", "val", 0.000001), ("aa_2021", "c1", "train", "val", 0.0)]
+    )
+    out = tmp_path / "loc.parquet"
+    chips_tiles.write_locations(str(table), out)
+    assert _footprint_x(out, "c1") == 0.0, "aa_2021's footprint"
+
+
+def test_refuses_footprints_differing_in_area_alone(tmp_path: Path) -> None:
+    """Same centroid, 1.5% larger: within 5 m, beyond the area tolerance."""
+    con = duckdb.connect()
+    con.execute("INSTALL spatial; LOAD spatial")
+    table = tmp_path / "area.parquet"
+    con.execute(f"""
+        COPY (SELECT dataset, 'c1' AS id, 'c1_b' AS block, 'Austria' AS admin0_name,
+                     'train' AS split_legacy, 'val' AS split_hash_v1, 'val' AS split_admin2_v1,
+                     false AS presence_only, ST_Buffer(ST_Point(0.005, 0.005), r, 4) AS geometry
+              FROM (VALUES ('aa_2021', 0.005), ('aa_2022', 0.0050373)) t(dataset, r))
+        TO '{table}' (FORMAT parquet)""")
+    con.close()
+    with pytest.raises(ChipsTilesError, match=r"0\.0 m apart, differing by 1\.\d%"):
+        chips_tiles.write_locations(str(table), tmp_path / "x.parquet")
+
+
+def test_refuses_a_row_without_a_footprint(tmp_path: Path, table: Path) -> None:
+    nulls = tmp_path / "nulls.parquet"
+    con = duckdb.connect()
+    con.execute("INSTALL spatial; LOAD spatial")
+    con.execute(
+        f"COPY (SELECT * REPLACE (CASE WHEN dataset = 'aa_2022' THEN NULL ELSE geometry END "
+        f"AS geometry) FROM read_parquet('{table}')) TO '{nulls}' (FORMAT parquet)"
+    )
+    con.close()
+    with pytest.raises(ChipsTilesError, match="has no footprint"):
+        chips_tiles.write_locations(str(nulls), tmp_path / "x.parquet")
+
+
+def test_refuses_a_published_footprint_beyond_tolerance(tmp_path: Path) -> None:
+    table = tmp_path / "t.parquet"
+    write_table(table, CLOSE[:1])
+    previous = tmp_path / "previous.parquet"
+    write_table(previous, [("aa_2021", "c1", "train", "val", 0.001)])
+    with pytest.raises(ChipsTilesError, match="chip c1 has footprints"):
+        chips_tiles.write_locations(str(table), tmp_path / "x.parquet", str(previous))
+
+
 def test_refuses_a_table_without_required_columns(tmp_path: Path, table: Path) -> None:
     old = tmp_path / "old.parquet"
     con = duckdb.connect()

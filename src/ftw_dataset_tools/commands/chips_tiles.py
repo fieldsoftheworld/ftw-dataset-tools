@@ -27,6 +27,12 @@ from ftw_dataset_tools.api.chips_tiles import DEFAULT_SERVER
 )
 @click.option("--tiles-url", help="The published chips.pmtiles the thumbnail renders.")
 @click.option("--server", default=DEFAULT_SERVER, show_default=True, help="chiitiler's URL.")
+@click.option(
+    "--previous",
+    default=None,
+    help="The published chips table (path or URL): its footprint wins when a chip id's rows "
+    "differ within tolerance.",
+)
 def chips_tiles(
     table: str | None,
     out: Path | None,
@@ -34,6 +40,7 @@ def chips_tiles(
     style: Path | None,
     tiles_url: str | None,
     server: str,
+    previous: str | None,
 ) -> None:
     """Tile the root chips table into PMTiles: every chip location, at every zoom.
 
@@ -54,7 +61,7 @@ def chips_tiles(
     if table is None or out is None:
         raise click.UsageError("give --table and --out (or --thumbnail)")
     try:
-        count = build_tiles(table, out)
+        count = build_tiles(table, out, previous)
     except ChipsTilesError as err:
         raise click.ClickException(str(err)) from err
     click.echo(f"Wrote {out}: {count:,} chip locations")

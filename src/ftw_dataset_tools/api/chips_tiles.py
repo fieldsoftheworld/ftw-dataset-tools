@@ -56,6 +56,7 @@ SPLITS = ("train", "val", "test")
 OVERVIEW_LAYERS = tuple(f"overview_{split}" for split in SPLITS)
 OVERVIEW_SUMS = ("chips", "conflicts", "datasets")
 REQUIRED_COLUMNS = (
+    "dataset",
     "id",
     "block",
     "split_legacy",
@@ -66,6 +67,13 @@ REQUIRED_COLUMNS = (
     "geometry",
 )
 CHIPS_ZOOMS = (7, 12)
+# One chip id can have footprints that differ by float rounding or ring start (an older and
+# a newer grid of the same cell, in different datasets): the tiles take one when they agree
+# within these, and refuse otherwise.
+FOOTPRINT_TOLERANCE_M = 5.0
+FOOTPRINT_TOLERANCE_AREA = 0.01
+# Degrees to metres along a meridian; across one it is less, so this overstates distances.
+_M_PER_DEGREE = 111_320
 # tippecanoe turns sub-pixel polygons into dust, which can lose them. At zoom 7 a chip of
 # this area is about 10 tile units across, far above that; real chips are 4 km2 or more.
 MIN_CHIP_KM2 = 0.5
@@ -109,10 +117,12 @@ def _check_table(con: duckdb.DuckDBPyConnection, table: str) -> None:
     bad = con.execute(f"""
         SELECT id FROM {source} GROUP BY id
         HAVING count(DISTINCT split_hash_v1) > 1 OR count(DISTINCT split_admin2_v1) > 1
-            OR count(DISTINCT ST_AsWKB(geometry)) > 1
         LIMIT 1""").fetchone()
     if bad:
-        raise ChipsTilesError(f"chip {bad[0]} has more than one hash or admin2 split or footprint")
+        raise ChipsTilesError(f"chip {bad[0]} has more than one hash or admin2 split")
+    missing = con.execute(f"SELECT id FROM {source} WHERE geometry IS NULL LIMIT 1").fetchone()
+    if missing:
+        raise ChipsTilesError(f"chip {missing[0]} has no footprint")
     splits = ", ".join(_sql(s) for s in SPLITS)
     unsplit = con.execute(f"""
         SELECT id FROM {source}
@@ -124,29 +134,78 @@ def _check_table(con: duckdb.DuckDBPyConnection, table: str) -> None:
     _check_footprints(con, source)
 
 
-def write_locations(table: str, out: Path) -> int:
+def _footprints(con: duckdb.DuckDBPyConnection, table: str, previous: str | None) -> None:
+    """Table ``footprint(id, geometry)``: one footprint per chip id.
+
+    A chip id whose rows (and, with ``previous``, its row in the published table) have
+    more than one footprint keeps one: the published one when ``previous`` has the id,
+    else the one most rows share (then the first dataset's by name). The footprints must
+    agree within FOOTPRINT_TOLERANCE_M (centroids) and FOOTPRINT_TOLERANCE_AREA (share of
+    the chip they differ by); a larger difference is refused.
+    """
+    published = (
+        f"SELECT id, min(geometry) AS g, 0 AS rank FROM read_parquet({_sql(previous)}) "
+        f"WHERE geometry IS NOT NULL AND id IN (SELECT id FROM read_parquet({_sql(table)})) "
+        f"GROUP BY id"
+        if previous
+        else "SELECT NULL::VARCHAR AS id, NULL::GEOMETRY AS g, 0 AS rank WHERE false"
+    )
+    con.execute(f"""
+        CREATE TEMP TABLE versions AS
+        WITH rows AS (
+            SELECT id, ST_AsWKB(geometry) AS w, any_value(geometry) AS g, count(*) AS n,
+                   min(dataset) AS first
+            FROM read_parquet({_sql(table)}) WHERE geometry IS NOT NULL GROUP BY id, w),
+        pub AS ({published})
+        SELECT id, g,
+               row_number() OVER (PARTITION BY id ORDER BY rank, n DESC, first, ST_AsWKB(g)) AS pick
+        FROM (SELECT id, g, 1 AS rank, n, first FROM rows
+              UNION ALL SELECT id, g, rank, 0 AS n, '' AS first FROM pub)""")
+    far = con.execute(f"""
+        SELECT a.id,
+               ST_Distance(ST_Centroid(a.g), ST_Centroid(b.g)) * {_M_PER_DEGREE} AS m,
+               (ST_Area(ST_Union(a.g, b.g)) - ST_Area(ST_Intersection(a.g, b.g))) / ST_Area(a.g) AS share
+        FROM versions a JOIN versions b ON a.id = b.id AND a.pick < b.pick
+        WHERE ST_Distance(ST_Centroid(a.g), ST_Centroid(b.g)) * {_M_PER_DEGREE}
+                > {FOOTPRINT_TOLERANCE_M}
+           OR (ST_Area(ST_Union(a.g, b.g)) - ST_Area(ST_Intersection(a.g, b.g))) / ST_Area(a.g) > {FOOTPRINT_TOLERANCE_AREA}
+        LIMIT 1""").fetchone()
+    if far:
+        raise ChipsTilesError(
+            f"chip {far[0]} has footprints {far[1]:.1f} m apart, differing by {far[2]:.1%} "
+            f"of the chip (tolerance {FOOTPRINT_TOLERANCE_M:g} m, {FOOTPRINT_TOLERANCE_AREA:.0%})"
+        )
+    con.execute(
+        "CREATE TEMP TABLE footprint AS SELECT id, g AS geometry FROM versions WHERE pick = 1"
+    )
+
+
+def write_locations(table: str, out: Path, previous: str | None = None) -> int:
     """One row per chip id from ``table`` as GeoParquet at ``out``; the number of rows.
 
     Refuses a table without REQUIRED_COLUMNS, one where a chip id has more than one hash
-    or admin2 split or geometry (which the one-feature-per-location tiles would hide), a
-    chip without an admin2 split, or a footprint below MIN_CHIP_KM2.
+    or admin2 split (which the one-feature-per-location tiles would hide), a chip without
+    an admin2 split, or a footprint below MIN_CHIP_KM2. A chip id's footprints are reduced
+    to one (``_footprints``; ``previous`` is the published table, whose footprint wins).
     """
     import geoparquet_io as gpio
 
     con = admin_names.connect()
     try:
         _check_table(con, table)
+        _footprints(con, table, previous)
         tmp = out.with_suffix(".tmp.parquet")
         con.execute(f"""
-            COPY (SELECT id, any_value(block) AS block,
+            COPY (SELECT t.id, any_value(block) AS block,
                          any_value(split_hash_v1) AS split_hash_v1,
                          any_value(split_admin2_v1) AS split_admin2_v1,
                          count(*)::INTEGER AS datasets,
                          bool_or(presence_only) AS presence_only,
                          count(DISTINCT split_legacy) > 1 AS legacy_conflict,
                          any_value(admin0_name) AS admin0_name,
-                         any_value(geometry) AS geometry
-                  FROM read_parquet({_sql(table)}) GROUP BY id ORDER BY id)
+                         any_value(f.geometry) AS geometry
+                  FROM read_parquet({_sql(table)}) t JOIN footprint f USING (id)
+                  GROUP BY t.id ORDER BY t.id)
             TO {_sql(str(tmp))} (FORMAT parquet)""")
         gpio.read(str(tmp)).write(str(out))
         tmp.unlink()
@@ -240,14 +299,18 @@ def _build_overviews(locations: Path, tmp: Path, count: int) -> list[str]:
     return overviews
 
 
-def build_tiles(table: str, out: Path | str) -> int:
-    """Tile ``table``'s chip locations into ``out``; the number of locations."""
+def build_tiles(table: str, out: Path | str, previous: str | None = None) -> int:
+    """Tile ``table``'s chip locations into ``out``; the number of locations.
+
+    ``previous`` (the published table) decides a chip's footprint when its rows differ
+    within tolerance (see ``write_locations``).
+    """
     out = Path(out).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp_dir:
         tmp = Path(tmp_dir)
         locations = tmp / "locations.parquet"
-        count = write_locations(table, locations)
+        count = write_locations(table, locations, previous)
         chips = tmp / "chips.pmtiles"
         # from zoom 7 the densest tile is a quarter of the size limit; a drop is refused
         spec = TileSpec("chips", ATTRIBUTES, *CHIPS_ZOOMS, False, True)
