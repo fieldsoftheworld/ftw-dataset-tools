@@ -818,7 +818,8 @@ a footprint below 0.5 km2, and an archive where tippecanoe dropped features at a
 chip id whose rows have footprints that differ by float rounding or ring order (an older
 and a newer grid of the same cell, in different datasets) gets one: the published table's
 when `--previous` names it and has the id, else the one most rows share. Footprints whose
-centroids are more than 5 m apart, or that differ by more than 1% of the chip, are refused. `--thumbnail` renders `--style` over the tiles at `--tiles-url` with a running
+centroids are more than 5 m apart, or that differ by more than 1% of the chip, are refused,
+and so is a row without a footprint. `--thumbnail` renders `--style` over the tiles at `--tiles-url` with a running
 [chiitiler](https://github.com/Kanahiro/chiitiler) (`--server`, default
 `http://localhost:13579`) into a WebP, and refuses a blank image.
 

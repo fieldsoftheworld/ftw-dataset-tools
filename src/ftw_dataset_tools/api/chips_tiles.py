@@ -56,6 +56,7 @@ SPLITS = ("train", "val", "test")
 OVERVIEW_LAYERS = tuple(f"overview_{split}" for split in SPLITS)
 OVERVIEW_SUMS = ("chips", "conflicts", "datasets")
 REQUIRED_COLUMNS = (
+    "dataset",
     "id",
     "block",
     "split_legacy",
@@ -119,6 +120,9 @@ def _check_table(con: duckdb.DuckDBPyConnection, table: str) -> None:
         LIMIT 1""").fetchone()
     if bad:
         raise ChipsTilesError(f"chip {bad[0]} has more than one hash or admin2 split")
+    missing = con.execute(f"SELECT id FROM {source} WHERE geometry IS NULL LIMIT 1").fetchone()
+    if missing:
+        raise ChipsTilesError(f"chip {missing[0]} has no footprint")
     splits = ", ".join(_sql(s) for s in SPLITS)
     unsplit = con.execute(f"""
         SELECT id FROM {source}
@@ -140,8 +144,9 @@ def _footprints(con: duckdb.DuckDBPyConnection, table: str, previous: str | None
     the chip they differ by); a larger difference is refused.
     """
     published = (
-        f"SELECT id, any_value(geometry) AS g, 0 AS rank FROM read_parquet({_sql(previous)}) "
-        f"WHERE id IN (SELECT id FROM read_parquet({_sql(table)})) GROUP BY id"
+        f"SELECT id, min(geometry) AS g, 0 AS rank FROM read_parquet({_sql(previous)}) "
+        f"WHERE geometry IS NOT NULL AND id IN (SELECT id FROM read_parquet({_sql(table)})) "
+        f"GROUP BY id"
         if previous
         else "SELECT NULL::VARCHAR AS id, NULL::GEOMETRY AS g, 0 AS rank WHERE false"
     )
@@ -150,9 +155,10 @@ def _footprints(con: duckdb.DuckDBPyConnection, table: str, previous: str | None
         WITH rows AS (
             SELECT id, ST_AsWKB(geometry) AS w, any_value(geometry) AS g, count(*) AS n,
                    min(dataset) AS first
-            FROM read_parquet({_sql(table)}) GROUP BY id, w),
+            FROM read_parquet({_sql(table)}) WHERE geometry IS NOT NULL GROUP BY id, w),
         pub AS ({published})
-        SELECT id, g, row_number() OVER (PARTITION BY id ORDER BY rank, n DESC, first) AS pick
+        SELECT id, g,
+               row_number() OVER (PARTITION BY id ORDER BY rank, n DESC, first, ST_AsWKB(g)) AS pick
         FROM (SELECT id, g, 1 AS rank, n, first FROM rows
               UNION ALL SELECT id, g, rank, 0 AS n, '' AS first FROM pub)""")
     far = con.execute(f"""
