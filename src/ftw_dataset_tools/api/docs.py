@@ -11,6 +11,7 @@ query runs and returns what the document says it returns.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -19,6 +20,7 @@ import duckdb
 from ftw_dataset_tools.api import field_ids, field_width, hidden_fields
 from ftw_dataset_tools.api.geo import ensure_spatial_loaded, sql_path
 from ftw_dataset_tools.api.imagery.catalog_ops import chip_item_files, iter_chip_dirs
+from ftw_dataset_tools.api.imagery.slots import parse_child_id
 from ftw_dataset_tools.api.logging_config import get_logger
 from ftw_dataset_tools.api.styles import split_counts, top_codes, total_weight
 
@@ -33,10 +35,10 @@ RESULT_ROWS = 3
 SEASONS = ("planting", "harvest")
 MOSAIC_QUARTERS = ("q1", "q2", "q3", "q4")
 
-# Columns that would mark a row in items.parquet as a season child item rather
-# than a chip. ftwd's stac stage mirrors chips only; the benchmark catalog rebuilds the
-# mirror with the child items too, but marks them by link, not by one of these columns,
-# so the child items are normally read from the item JSON files instead.
+# Columns that would name a season child item's chip in items.parquet. ftwd's stac stage
+# mirrors chips only; the benchmark catalog rebuilds the mirror with the child items too,
+# but marks them by link, not by one of these columns, so their chip is then read from
+# the child's own id (``<chip>_<slot>_s2``).
 PARENT_COLUMNS = ("parent", "ftw:parent_id", "ftw:parent_chip", "parent_id")
 
 _MISSING_COLUMN = "not found in FROM clause"
@@ -426,26 +428,54 @@ def _record(parent: Any, season: Any, when: Any, cloud: Any) -> dict:
     return {
         "parent": str(parent),
         "season": str(season),
-        "datetime": str(when) if when else None,
+        "datetime": _iso_utc(when),
         "cloud_cover": float(cloud) if cloud is not None else None,
     }
 
 
+def _iso_utc(when: Any) -> str | None:
+    """A datetime as the item JSON writes it (``2024-04-02T10:20:30Z``); strings as they are.
+
+    items.parquet stores ``datetime`` as a timestamp, which DuckDB hands back in the
+    session's time zone; the item JSON has the UTC string.
+    """
+    if not when:
+        return None
+    if isinstance(when, datetime):
+        aware = when if when.tzinfo else when.replace(tzinfo=UTC)
+        return aware.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return str(when)
+
+
 def _child_records_from_parquet(con: duckdb.DuckDBPyConnection, items_parquet: Path) -> list[dict]:
-    """Season child items mirrored into items.parquet, when the mirror carries them."""
+    """Season child items mirrored into items.parquet, when the mirror carries them.
+
+    Each record's chip is the mirror's parent column, or else the chip id in the child's
+    own id (``<chip>_<slot>_s2``): the stac-geoparquet mirror has no parent column, and
+    reading the item JSON instead counts only the chips that are on disk.
+    """
     if not items_parquet.exists():
         return []
     columns = _columns(con, items_parquet)
-    parent = next((c for c in PARENT_COLUMNS if c in columns), None)
-    if parent is None or "ftw:season" not in columns:
+    if "ftw:season" not in columns:
         return []
-    when = "datetime" if "datetime" in columns else "CAST(NULL AS VARCHAR)"
+    parent = next((c for c in PARENT_COLUMNS if c in columns), None)
+    when = "datetime" if "datetime" in columns else "NULL"
     cloud = '"eo:cloud_cover"' if "eo:cloud_cover" in columns else "CAST(NULL AS DOUBLE)"
+    chip = f'"{parent}"' if parent else "id"
     rows = con.execute(
-        f'SELECT "{parent}", "ftw:season", CAST({when} AS VARCHAR), {cloud} '
+        f'SELECT {chip}, "ftw:season", {when}, {cloud} '
         f"FROM read_parquet('{sql_path(items_parquet)}') WHERE \"ftw:season\" IS NOT NULL"
     ).fetchall()
-    return [_record(*row) for row in rows]
+    if parent is None:
+        rows = [(_chip_of(row[0]), *row[1:]) for row in rows]
+    return [_record(*row) for row in rows if row[0] is not None]
+
+
+def _chip_of(child_id: str) -> str | None:
+    """The chip a child item id (``<chip>_<slot>_s2``) belongs to, or None."""
+    parsed = parse_child_id(child_id)
+    return parsed[0] if parsed is not None else None
 
 
 def _child_records_from_json(output_dir: Path) -> list[dict]:
