@@ -51,6 +51,8 @@ CHIPS_TILES = TileSpec(
         "hcat_dominant_code",
         "hcat_dominant_name_en",
         "hcat_dominant_pct",
+        # Background chips only (stages.chips.background_cells): land, coastal or ocean.
+        "background_class",
     ),
     4,
     12,

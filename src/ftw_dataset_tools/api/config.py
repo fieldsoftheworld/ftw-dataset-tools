@@ -898,6 +898,7 @@ class DatasetConfig:
             ("presence_only", self.stages.masks.presence_only, "background needs full labels"),
             ("label_extent", self.stages.masks.label_extent is not None, "as for presence_only"),
             ("field_embeddings", chips.field_embeddings, "no background chip holds a field"),
+            ("field_vectors", self.stages.masks.field_vectors, "set it to false: no outlines"),
             ("stages.scale", self.stages.scale.percent < 100, "it would drop selected cells"),
         ]
         for key, bad, why in problems:

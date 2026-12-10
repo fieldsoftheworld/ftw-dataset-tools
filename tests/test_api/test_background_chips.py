@@ -92,7 +92,12 @@ def background_config(tmp_path: Path, selection: Path, **stages: dict) -> Datase
         "year": 2023,
         "stages": {
             "chips": {"background_cells": str(selection), **chips},
-            "masks": {"mask_types": ALL_MASKS, "workers": 1, **stages.pop("masks", {})},
+            "masks": {
+                "mask_types": ALL_MASKS,
+                "workers": 1,
+                "field_vectors": False,
+                **stages.pop("masks", {}),
+            },
             "stac": {"crop_calendar": False},
             **stages,
         },
@@ -225,7 +230,10 @@ class TestBackgroundConfig:
         return {
             "fields_file": "f.parquet",
             "year": 2023,
-            "stages": {"chips": {"background_cells": "sel.parquet", "min_coverage": 0, **chips}},
+            "stages": {
+                "chips": {"background_cells": "sel.parquet", "min_coverage": 0, **chips},
+                "masks": {"field_vectors": False},
+            },
         }
 
     def test_accepts_the_background_settings(self) -> None:
@@ -246,13 +254,14 @@ class TestBackgroundConfig:
             ({}, {"presence_only": True}, "presence_only"),
             ({}, {"label_extent": "extent.parquet"}, "label_extent"),
             ({"field_embeddings": True}, {}, "field_embeddings"),
+            ({}, {"field_vectors": True}, "field_vectors"),
         ],
     )
     def test_refuses_settings_that_drop_or_blur_background(
         self, chips: dict, masks: dict, match: str
     ) -> None:
         data = self._data(**chips)
-        data["stages"]["masks"] = masks
+        data["stages"]["masks"].update(masks)
         with pytest.raises(ConfigError, match=match):
             DatasetConfig.from_dict(data)
 
@@ -276,6 +285,7 @@ class TestBackgroundConfig:
         path.write_text(
             "fields_file: f.parquet\nyear: 2023\nstages:\n  chips:\n"
             "    background_cells: ../work/sel.parquet\n    min_coverage: 0\n"
+            "  masks:\n    field_vectors: false\n"
         )
         config = load_config(path)
         assert config.stages.chips.background_cells == str(tmp_path / "work/sel.parquet")
@@ -372,6 +382,38 @@ class TestBackgroundPipeline:
         collection = json.loads((ctx.output_dir / "collection.json").read_text())
         assert collection["ftw:background"] is True
         assert collection["ftw:min_coverage_pct"] == 0
+
+    def test_the_collection_lists_no_register_files(self, tmp_path: Path) -> None:
+        ctx = self._run(tmp_path)
+        collection = json.loads((ctx.output_dir / "collection.json").read_text())
+        # The fields files hold the whole register; its field collection publishes them.
+        assert set(collection["assets"]) == {"chips", "items"}
+        assert "field_boundaries" not in collection["item_assets"]
+        # The extent is the chips', which reach the offshore cell far from the fields.
+        xmin, ymin, xmax, ymax = collection["extent"]["spatial"]["bbox"][0]
+        assert (xmin, ymin) == pytest.approx((9.52, 50.0))
+        assert (xmax, ymax) == pytest.approx((9.91, 50.31))
+        for path in ctx.output_dir.glob("chips/*/*/*_2023.json"):
+            assert "field_boundaries" not in json.loads(path.read_text())["assets"]
+        assert not list(ctx.output_dir.glob("chips/*/*/*_fields.parquet"))
+
+    def test_docs_describe_the_background_chips(self, tmp_path: Path) -> None:
+        ctx = self._run(tmp_path, docs={"pmtiles": False})
+        # The docs read the chips alone: they run without the fields file.
+        ctx.output_fields_path.unlink()
+        pipeline.run_pipeline(ctx, ["docs"])
+        readme = (ctx.output_dir / "README.md").read_text()
+        agents = (ctx.output_dir / "AGENTS.md").read_text()
+        assert "2 background chips of the source dataset `xx_2023`" in readme
+        assert "| land (at least 99% on land) | 1 |" in readme
+        assert "| ocean (no land) | 1 |" in readme
+        assert "all of them 0: `instance_mask`" in readme
+        assert "field polygon" not in readme.lower()
+        assert "## Crops" not in readme
+        assert "### Chips by where they lie" in agents
+        assert "-- result: land | 1" in agents
+        assert "Field polygons intersecting" not in agents
+        assert "`ftw:background_class`: for a background chip, where it lies" in agents
 
     def test_other_years_are_not_built(self, tmp_path: Path) -> None:
         selection = write_selection(tmp_path, {**CELLS, **MANY}, years=(2022, 2023))

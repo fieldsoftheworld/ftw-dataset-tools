@@ -93,6 +93,31 @@ def test_one_location_per_chip(locations: Path) -> None:
     assert set(chips_tiles.ATTRIBUTES) <= columns, "every tiled attribute is a column"
 
 
+def _background_by_id(locations: Path) -> dict[str, bool]:
+    con = duckdb.connect()
+    rows = con.execute(f"SELECT id, background FROM read_parquet('{locations}')").fetchall()
+    con.close()
+    return dict(rows)
+
+
+def test_background_is_false_for_a_table_without_the_column(locations: Path) -> None:
+    assert _background_by_id(locations) == {"c1": False, "c2": False, "c3": False}
+
+
+def test_background_marks_background_locations(tmp_path: Path, table: Path) -> None:
+    marked = tmp_path / "marked.parquet"
+    con = duckdb.connect()
+    con.execute("INSTALL spatial; LOAD spatial")
+    con.execute(
+        f"COPY (SELECT *, id = 'c3' AS background FROM read_parquet('{table}')) "
+        f"TO '{marked}' (FORMAT parquet)"
+    )
+    con.close()
+    out = tmp_path / "locations.parquet"
+    chips_tiles.write_locations(str(marked), out)
+    assert _background_by_id(out) == {"c1": False, "c2": False, "c3": True}
+
+
 def test_overview_points_sum_every_count(tmp_path: Path, locations: Path) -> None:
     expected = {
         "train": {"chips": 1, "conflicts": 0, "datasets": 1},  # c3

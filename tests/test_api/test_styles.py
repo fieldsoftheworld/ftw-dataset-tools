@@ -232,6 +232,50 @@ class TestWriteStyles:
         assert [r.style_id for r in results] == ["split", "field-coverage"]
 
 
+def _background_chips(tmp_path: Path) -> Path:
+    gdf = gpd.GeoDataFrame(
+        {
+            "id": [f"ftw-33UXP000{i}" for i in range(3)],
+            "field_coverage_pct": [0.0, 0.0, 0.0],
+            "background": [True, True, True],
+            "background_class": ["land", "land", "ocean"],
+        },
+        geometry=[box(i, 0, i + 1, 1) for i in range(3)],
+        crs="EPSG:4326",
+    )
+    path = tmp_path / "bg_chips.parquet"
+    gdf.to_parquet(path)
+    return path
+
+
+class TestBackgroundStyle:
+    def test_background_chips_get_the_class_style_alone(self, tmp_path: Path) -> None:
+        from ftw_dataset_tools.api.styles import BACKGROUND_CLASS_COLORS, write_styles
+
+        results = write_styles(
+            tmp_path,
+            "xx_background",
+            _background_chips(tmp_path),
+            None,
+            chips_tiles="../chips.pmtiles",
+            fields_tiles=None,
+        )
+
+        assert [(r.style_id, r.default) for r in results] == [("background", True)]
+        assert results[0].legend_rows == [
+            {"label": "land", "color": BACKGROUND_CLASS_COLORS["land"], "count": 2},
+            {"label": "ocean", "color": BACKGROUND_CLASS_COLORS["ocean"], "count": 1},
+        ]
+        style = json.loads(results[0].path.read_text())
+        assert _fill_match_values(style)[1] == ["get", "background_class"]
+
+    def test_field_chips_have_no_background_counts(self, tmp_path: Path) -> None:
+        from ftw_dataset_tools.api.styles import background_class_counts
+
+        assert background_class_counts(_chips(tmp_path)) == {}
+        assert background_class_counts(_background_chips(tmp_path)) == {"land": 2, "ocean": 1}
+
+
 class TestCropCodeTypes:
     """A MapLibre ``match`` compares by type, so the labels must match the property.
 

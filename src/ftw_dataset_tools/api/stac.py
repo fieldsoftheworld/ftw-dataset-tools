@@ -364,6 +364,16 @@ def _get_dataset_bounds(file_path: Path, geom_col: str = "geometry") -> list[flo
         conn.close()
 
 
+def _spatial_extent(fields_file: Path, chips_file: Path, *, background: bool) -> list[float]:
+    """The collection's bbox: the fields', or a background collection's chips' (they lie
+    outside the fields, some at sea), falling back to the fields' without chips."""
+    if background:
+        bounds = _get_dataset_bounds(chips_file, detect_geometry_column(chips_file) or "geometry")
+        if bounds[0] is not None:
+            return bounds
+    return _get_dataset_bounds(fields_file, detect_geometry_column(fields_file) or "geometry")
+
+
 #: Chips columns that, when present, are copied onto item properties (NULLs omitted).
 OPTIONAL_CHIP_COLUMNS = {
     "split": "ftw:split",
@@ -985,6 +995,29 @@ def _fields_extent(collection: dict, catalog_dir: Path) -> tuple[datetime, datet
         return None
 
 
+def _add_field_assets(
+    collection: Collection,
+    fields_file: Path,
+    boundary_lines_file: Path,
+    filtered_fields_file: Path | None,
+    *,
+    checksums: bool,
+) -> None:
+    """The fields, class-filtered fields and boundary lines assets of a field collection."""
+    _add_parquet_asset(
+        collection, "fields", fields_file, "Field boundary polygons", checksums=checksums
+    )
+    if filtered_fields_file is not None:
+        _add_filtered_fields(collection, Path(filtered_fields_file), checksums=checksums)
+    _add_parquet_asset(
+        collection,
+        "boundary_lines",
+        boundary_lines_file,
+        "Field boundary lines",
+        checksums=checksums,
+    )
+
+
 def _create_collection(
     dataset_name: str,
     fields_file: Path,
@@ -1000,6 +1033,7 @@ def _create_collection(
     mask_types: Sequence[str] | None = None,
     label_extent: bool = False,
     chip_fields: bool = False,
+    background: bool = False,
 ) -> Collection:
     """
     Create the single dataset collection with source-data and chip-definition assets.
@@ -1015,6 +1049,9 @@ def _create_collection(
         checksums: Compute file:checksum (multihash sha256) for every asset.
         background_class_value: Pixel value used for background in masks
             (3 for presence-only); the collection renders hide it.
+        background: A background collection (``stages.chips.background_cells``): its
+            chips hold no field, so the fields files (the whole source register, which
+            the field collection of the same dataset publishes) are not its assets.
 
     Returns:
         pystac Collection
@@ -1029,20 +1066,10 @@ def _create_collection(
         ),
     )
 
-    _add_parquet_asset(
-        collection, "fields", fields_file, "Field boundary polygons", checksums=checksums
-    )
-
-    if filtered_fields_file is not None:
-        _add_filtered_fields(collection, Path(filtered_fields_file), checksums=checksums)
-
-    _add_parquet_asset(
-        collection,
-        "boundary_lines",
-        boundary_lines_file,
-        "Field boundary lines",
-        checksums=checksums,
-    )
+    if not background:
+        _add_field_assets(
+            collection, fields_file, boundary_lines_file, filtered_fields_file, checksums=checksums
+        )
 
     _add_parquet_asset(
         collection,
@@ -1509,12 +1536,10 @@ def generate_stac_catalog(
     filtered_fields_file = Path(filtered_fields_file) if filtered_fields_file else None
 
     temporal_extent = _resolve_temporal_extent(fields_file, year)
+    background = config is not None and config.stages.chips.background_cells is not None
 
-    # Get spatial extent from fields
     logger.info("Calculating spatial extent...")
-    spatial_extent = _get_dataset_bounds(
-        fields_file, detect_geometry_column(fields_file) or "geometry"
-    )
+    spatial_extent = _spatial_extent(fields_file, chips_file, background=background)
 
     # Extract chip info (pass year for year-based naming). The geometry column is
     # detected rather than assumed, matching how the masks were rasterized.
@@ -1574,6 +1599,7 @@ def generate_stac_catalog(
         mask_types=config.stages.masks.mask_types if config is not None else None,
         label_extent=label_extent,
         chip_fields=any(CHIP_FIELDS_ASSET in item.assets for item in items),
+        background=background,
     )
 
     _apply_collection_context(collection, config, metadata, previous, provenance)

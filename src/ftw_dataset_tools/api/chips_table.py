@@ -7,7 +7,8 @@ filters on ``dataset`` skips most row groups. Columns, in order:
   (the chip's 3x3 grid block) and the admin names.
 - ``license`` and ``license_url`` (the collection's license and its own license link, or
   the SPDX page for a standard id), ``license_category`` (``LICENSE_CATEGORIES``) and
-  ``presence_only`` (the collection's ``ftw:presence_only``).
+  ``presence_only`` (the collection's ``ftw:presence_only``) and ``background`` (the
+  collection's ``ftw:background``: its chips hold no field and their masks are all 0).
 - One column per split scheme, all ``train`` / ``val`` / ``test`` or null:
 
   - ``split_legacy``: the split each dataset published before the table existed. Frozen:
@@ -227,6 +228,7 @@ class DatasetInput:
     license: str | None = None
     license_url: str | None = None
     presence_only: bool = False
+    background: bool = False
     local: bool = False  # read from a local build rather than the published files
 
 
@@ -318,6 +320,7 @@ def _collection_input(
         collection.get("ftw:split_type"),
         float(collection.get("ftw:chip_size_km", DEFAULT_CHIP_SIZE_KM)),
         **license_fields(collection),
+        background=bool(collection.get("ftw:background", False)),
         local=local,
     )
 
@@ -442,6 +445,7 @@ def _license_select(item: DatasetInput) -> str:
             f"{literal(item.license_url)}::VARCHAR AS license_url",
             f"{_sql(category)} AS license_category",
             f"{'true' if item.presence_only else 'false'} AS presence_only",
+            f"{'true' if item.background else 'false'} AS background",
         ]
     )
 
@@ -897,7 +901,7 @@ def check_rows(con: duckdb.DuckDBPyConnection, inputs: list[DatasetInput]) -> No
 
 _FINAL_SELECT = """
     SELECT r.dataset, r."group", r.id, h.block, {admin},
-           r.license, r.license_url, r.license_category, r.presence_only,
+           r.license, r.license_url, r.license_category, r.presence_only, r.background,
            r.split_legacy, r.split_predefined, h.split_hash_v1,
            a.unit_admin2_v1, a.split_admin2_v1,
            r.geometry, r.bbox
