@@ -983,12 +983,15 @@ def _chip_item_windows(catalog_dir: Path) -> list[tuple[datetime, datetime]]:
 
 
 def _fields_extent(collection: dict, catalog_dir: Path) -> tuple[datetime, datetime] | None:
-    """The extent the stac stage starts from: the fields' dates, else the build's year."""
+    """The extent the stac stage starts from: the fields' dates, else the build's year
+    (always the year for a background collection, which has no fields asset)."""
+    year = ((collection.get("ftw:config") or {}).get("config") or {}).get("year")
+    if collection.get("ftw:background"):
+        return get_temporal_extent_from_year(int(year)) if year is not None else None
     href = ((collection.get("assets") or {}).get("fields") or {}).get("href")
     fields_file = catalog_dir / str(href).removeprefix("./") if href else None
     if fields_file is None or not fields_file.is_file():
         return None
-    year = ((collection.get("ftw:config") or {}).get("config") or {}).get("year")
     try:
         return _resolve_temporal_extent(fields_file, year)
     except (ValueError, OSError, duckdb.Error):
@@ -1535,8 +1538,14 @@ def generate_stac_catalog(
     chips_base_dir = chips_base_dir_for(output_dir)
     filtered_fields_file = Path(filtered_fields_file) if filtered_fields_file else None
 
-    temporal_extent = _resolve_temporal_extent(fields_file, year)
     background = config is not None and config.stages.chips.background_cells is not None
+    # A background collection's chips have no field, so its extent is its year's
+    # (the config requires one), not the fields' declaration dates.
+    temporal_extent = (
+        get_temporal_extent_from_year(year)
+        if background and year is not None
+        else _resolve_temporal_extent(fields_file, year)
+    )
 
     logger.info("Calculating spatial extent...")
     spatial_extent = _spatial_extent(fields_file, chips_file, background=background)

@@ -1475,12 +1475,15 @@ def _build_tiles(ctx: PipelineContext) -> dict[str, Path]:
         return {}
 
     built: dict[str, Path] = {}
-    for key, attribute, out_name, spec in _TILE_TARGETS:
-        if key == "fields_tiles" and _is_background(ctx):
-            continue  # a background collection has no fields to map
+    for key, attribute, out_name, spec in _tile_targets(ctx):
         source = getattr(ctx, attribute)
         built[key] = tiles.build_pmtiles(source, ctx.output_dir / out_name, spec)
     return built
+
+
+def _tile_targets(ctx: PipelineContext) -> tuple:
+    """The archives to build: a background collection has no fields to map, only chips."""
+    return _TILE_TARGETS[:1] if _is_background(ctx) else _TILE_TARGETS
 
 
 def _is_background(ctx: PipelineContext) -> bool:

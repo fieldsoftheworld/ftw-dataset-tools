@@ -41,7 +41,9 @@ def test_readme_names_the_source_classes_license_and_via() -> None:
     assert text.startswith("# Background chips of Austria 2022\n")
     assert "3 background chips of the source dataset `at_2022`" in text
     # land first, whatever order the counts came in
-    assert text.index("| land (at least 99% on land) | 2 |") < text.index("| ocean (no land) | 1 |")
+    assert text.index("| land (at least 99% on land) | 2 |") < text.index(
+        "| ocean (no land: sea, or a lake outside every admin unit) | 1 |"
+    )
     assert "1 chip doesn't touch any admin unit (it lies at sea) and takes" in text
     assert "- License (the source dataset's): [CC-BY-4.0]" in text
     assert "- Derived from [AT](https://source.coop/ftw/harmonized-field-data/at)" in text

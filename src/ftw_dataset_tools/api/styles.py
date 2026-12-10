@@ -542,6 +542,13 @@ def _chip_styles(
     if background:
         # Every background chip has 0% field coverage and no crop: only where they lie.
         return [(*background_style(background, tiles_href=tiles_href), "Background chips")]
+    return _field_chip_styles(chips_parquet, tiles_href)
+
+
+def _field_chip_styles(
+    chips_parquet: Path, tiles_href: str
+) -> list[tuple[str, dict, list[dict], str]]:
+    """The styles of a field collection's chips: split, coverage, dominant crop."""
     built: list[tuple[str, dict, list[dict], str]] = []
     counts = split_counts(chips_parquet)
     if counts:

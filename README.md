@@ -811,8 +811,9 @@ ftwd chips-tiles --thumbnail catalog/chips/thumbnail.webp --style catalog/chips/
 A location is in every collection that covers it, so the table repeats it; the tiles have
 one feature per location: `chips` (zoom 7-12, one polygon per location with `id`, `block`,
 `split_hash_v1`, `split_admin2_v1`, `datasets`, `presence_only`, `background` (false for a
-table without the column), `legacy_conflict` and `admin0_name`) and `overview_train`, `overview_val` and `overview_test` (zoom 0-6, the chip
-centres of each `split_admin2_v1` clustered on their own where they crowd, each summing
+table without the column), `legacy_conflict` and `admin0_name`) and `overview_train`,
+`overview_val` and `overview_test` (zoom 0-6, the chip centres of each `split_admin2_v1`
+clustered on their own where they crowd, each summing
 `chips`, `conflicts` and `datasets`). The build refuses a table without the columns it
 needs, a chip id with more than one hash or admin2 split, a chip without an admin2 split,
 a footprint below 0.5 km2, and an archive where tippecanoe dropped features at any zoom. A

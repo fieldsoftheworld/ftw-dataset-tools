@@ -29,7 +29,7 @@ logger = get_logger(__name__)
 CLASSES = {
     "land": "land (at least 99% on land)",
     "coastal": "coastal (some land, some sea)",
-    "ocean": "ocean (no land)",
+    "ocean": "ocean (no land: sea, or a lake outside every admin unit)",
 }
 
 #: The documented queries, run against the collection before they are printed.
@@ -109,7 +109,7 @@ def _definition(stats: dict) -> str:
         f"This collection holds {_plural(stats['chips_total'], 'background chip')} of "
         f"{_sources(stats)}: grid cells in which no field of the source remains after its "
         "class filter, so every label mask is all background (0). They are hard negatives "
-        "for field boundary models: land without fields, coast and sea."
+        "for field boundary models: land without fields, coast and open water."
     )
 
 

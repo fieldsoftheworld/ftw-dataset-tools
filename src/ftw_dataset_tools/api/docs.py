@@ -25,6 +25,8 @@ from ftw_dataset_tools.api.logging_config import get_logger
 from ftw_dataset_tools.api.styles import split_counts, top_codes, total_weight
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from ftw_dataset_tools.api.styles import StyleResult
 
 logger = get_logger(__name__)
@@ -580,6 +582,16 @@ def _class_filtered(
     return first.get("rows_in") != all_fields_total
 
 
+def _fields_path(output_dir: Path, fields_parquet: Path | str | None) -> Path:
+    """The fields file to measure; without one, a path that never exists, so every fields
+    measurement is skipped."""
+    return Path(fields_parquet) if fields_parquet is not None else output_dir / _NO_FIELDS
+
+
+def _fields_name(fields: Path) -> str | None:
+    return None if fields.name == _NO_FIELDS else fields.name
+
+
 def collect_stats(
     output_dir: Path | str,
     chips_parquet: Path | str,
@@ -593,8 +605,7 @@ def collect_stats(
     """
     output_dir = Path(output_dir)
     chips = Path(chips_parquet)
-    # A path that never exists, so every fields measurement below is skipped.
-    fields = Path(fields_parquet) if fields_parquet is not None else output_dir / _NO_FIELDS
+    fields = _fields_path(output_dir, fields_parquet)
     collection = _read_json(output_dir / "collection.json")
 
     all_fields = _all_fields_file(collection, output_dir, fields)
@@ -622,7 +633,7 @@ def collect_stats(
         "split_counts": split_counts(chips) if chips.exists() else {},
         "coverage_quantiles": quantiles,
         "fields_total": fields_total,
-        "fields_file": fields.name if fields_parquet is not None else None,
+        "fields_file": _fields_name(fields),
         "all_fields_total": all_fields_total,
         "all_fields_file": all_fields.name if all_fields else None,
         "class_filtered": _class_filtered(collection, (narrow, hidden), all_fields_total),
@@ -662,7 +673,7 @@ def _resolve_href(output_dir: Path, href: str) -> str:
 def run_agents_queries(
     output_dir: Path | str,
     collection: dict,
-    templates: list[tuple[str, str]] = AGENTS_QUERIES,
+    templates: Sequence[tuple[str, str]] = tuple(AGENTS_QUERIES),
 ) -> list[tuple[str, str, list[tuple]]]:
     """Execute every documented query, dropping the ones whose inputs are absent.
 

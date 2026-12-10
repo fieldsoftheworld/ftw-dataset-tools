@@ -397,6 +397,60 @@ class TestBackgroundPipeline:
             assert "field_boundaries" not in json.loads(path.read_text())["assets"]
         assert not list(ctx.output_dir.glob("chips/*/*/*_fields.parquet"))
 
+    def test_the_extent_is_the_year_and_widens_to_the_imagery(self, tmp_path: Path) -> None:
+        from ftw_dataset_tools.api.stac import refresh_temporal_extent
+
+        ctx = self._run(tmp_path)
+        path = ctx.output_dir / "collection.json"
+        interval = json.loads(path.read_text())["extent"]["temporal"]["interval"][0]
+        assert interval == ["2023-01-01T00:00:00Z", "2023-12-31T23:59:59Z"]
+        # A chip dated past the year (as its imagery can be) widens it, without a fields asset.
+        item_path = sorted(ctx.output_dir.glob("chips/*/*/*_2023.json"))[0]
+        item = json.loads(item_path.read_text())
+        item["properties"]["end_datetime"] = "2024-02-01T00:00:00Z"
+        item_path.write_text(json.dumps(item))
+        # Without the build's year (the provenance `ftwd run` embeds) the extent stays.
+        assert refresh_temporal_extent(ctx.output_dir) is False
+        collection = json.loads(path.read_text())
+        collection["ftw:config"] = {"config": {"year": 2023}}
+        path.write_text(json.dumps(collection))
+        assert refresh_temporal_extent(ctx.output_dir) is True
+        widened = json.loads(path.read_text())["extent"]["temporal"]["interval"][0]
+        assert widened == ["2023-01-01T00:00:00Z", "2024-02-01T00:00:00Z"]
+
+    def test_a_build_without_chips_falls_back_to_the_fields_extent(self, tmp_path: Path) -> None:
+        cells = {"ftw-32UNA0003": CELLS["ftw-32UNA0003"]}
+        ctx = pipeline.build_context(background_config(tmp_path, write_selection(tmp_path, cells)))
+        pipeline.run_pipeline(ctx, ["reproject", "chips", "boundaries", "masks", "stac"])
+        collection = json.loads((ctx.output_dir / "collection.json").read_text())
+        assert collection["extent"]["spatial"]["bbox"][0] == pytest.approx(
+            [9.5, 50.0, 9.515, 50.003]
+        )
+
+    def test_docs_build_the_chip_tiles_and_the_background_style_alone(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from ftw_dataset_tools.api import tiles
+
+        built: list[str] = []
+
+        def fake_build(_source: Path, out: Path, _spec: object) -> Path:
+            built.append(out.name)
+            out.write_bytes(b"pmtiles")
+            return out
+
+        monkeypatch.setattr(tiles, "tippecanoe_available", lambda: True)
+        monkeypatch.setattr(tiles, "build_pmtiles", fake_build)
+        ctx = self._run(tmp_path)
+        pipeline.run_pipeline(ctx, ["docs"])
+        assert built == ["chips.pmtiles"]
+        assert sorted(p.name for p in (ctx.output_dir / "styles").iterdir()) == ["background.json"]
+        readme = (ctx.output_dir / "README.md").read_text()
+        assert "**Background chips** (the default view): background chips coloured by" in readme
+        collection = json.loads((ctx.output_dir / "collection.json").read_text())
+        assert "fields_tiles" not in collection["assets"]
+        assert "chips_tiles" in collection["assets"]
+
     def test_docs_describe_the_background_chips(self, tmp_path: Path) -> None:
         ctx = self._run(tmp_path, docs={"pmtiles": False})
         # The docs read the chips alone: they run without the fields file.
@@ -406,7 +460,7 @@ class TestBackgroundPipeline:
         agents = (ctx.output_dir / "AGENTS.md").read_text()
         assert "2 background chips of the source dataset `xx_2023`" in readme
         assert "| land (at least 99% on land) | 1 |" in readme
-        assert "| ocean (no land) | 1 |" in readme
+        assert "| ocean (no land: sea, or a lake outside every admin unit) | 1 |" in readme
         assert "all of them 0: `instance_mask`" in readme
         assert "field polygon" not in readme.lower()
         assert "## Crops" not in readme
