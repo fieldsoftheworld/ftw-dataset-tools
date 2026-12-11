@@ -146,8 +146,8 @@ CHIP_COLUMN_NOTES = {
     "filter, so its masks are all background",
     "source_dataset": "for a background chip, the dataset whose region and year it was "
     "selected for",
-    "background_class": "for a background chip, where it lies: land (at least 99% on land), "
-    "coastal (some land) or ocean (none)",
+    "background_class": "for a background chip, where it lies: land (at least 99% inside admin "
+    "units, lakes inside one included), coastal (partly inside) or ocean (outside every unit)",
 }
 
 # The fields table's columns whose meaning FTW sets; the rest come from the source.
@@ -1109,6 +1109,10 @@ def _season_sentence(season: str, summary: dict) -> str:
     return text + "."
 
 
+def _chips_have(count: int) -> str:
+    return f"{count:,} chip has" if count == 1 else f"{count:,} chips have"
+
+
 def _imagery_block(stats: dict) -> str:
     imagery = stats["imagery"]
     if not imagery:
@@ -1116,13 +1120,13 @@ def _imagery_block(stats: dict) -> str:
     lines = []
     if imagery["chips_with_scenes"]:
         lines.append(
-            f"{imagery['chips_with_scenes']:,} chips have Sentinel-2 scenes selected for them, "
+            f"{_chips_have(imagery['chips_with_scenes'])} Sentinel-2 scenes selected for them, "
             "one in the planting window and one in the harvest window of the crop calendar."
         )
         lines += [_season_sentence(s, imagery[s]) for s in SEASONS if imagery.get(s)]
     if imagery["chips_with_mosaics"]:
         lines.append(
-            f"{imagery['chips_with_mosaics']:,} chips have Sentinel-2 quarterly cloudless "
+            f"{_chips_have(imagery['chips_with_mosaics'])} Sentinel-2 quarterly cloudless "
             "mosaics selected for them, one for each quarter (Q1-Q4) of a single year."
         )
     return " ".join(lines)

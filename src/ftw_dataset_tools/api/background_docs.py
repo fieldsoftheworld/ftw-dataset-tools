@@ -27,9 +27,9 @@ logger = get_logger(__name__)
 
 #: background_class values in the order the documents list them, with their meaning.
 CLASSES = {
-    "land": "land (at least 99% on land)",
-    "coastal": "coastal (some land, some sea)",
-    "ocean": "ocean (no land: sea, or a lake outside every admin unit)",
+    "land": "land (at least 99% inside admin units; a lake inside one counts as land)",
+    "coastal": "coastal (partly inside admin units)",
+    "ocean": "ocean (outside every admin unit: sea, or a lake no unit covers)",
 }
 
 #: The documented queries, run against the collection before they are printed.
@@ -104,12 +104,22 @@ def _sources(stats: dict) -> str:
     return f"the source dataset{'' if len(names) == 1 else 's'} {listed}"
 
 
+#: What the chips of each class are, as hard negatives.
+_NEGATIVES = {"land": "land without fields", "coastal": "coast", "ocean": "open water"}
+
+
 def _definition(stats: dict) -> str:
+    one = stats["chips_total"] == 1
+    cells = "a grid cell" if one else "grid cells"
+    masks = "its label masks are" if one else "every label mask is"
+    kinds = [_NEGATIVES[c] for c in _NEGATIVES if (stats.get("classes") or {}).get(c)]
+    what = f": {docs._sentence_list(kinds)}" if kinds else ""
     return (
         f"This collection holds {_plural(stats['chips_total'], 'background chip')} of "
-        f"{_sources(stats)}: grid cells in which no field of the source remains after its "
-        "class filter, so every label mask is all background (0). They are hard negatives "
-        "for field boundary models: land without fields, coast and open water."
+        f"{_sources(stats)}: {cells} in which no field of the source remains after its "
+        f"class filter, so {masks} all background (0). "
+        f"{'It is a hard negative' if one else 'They are hard negatives'} for field boundary "
+        f"models{what}."
     )
 
 
@@ -288,8 +298,7 @@ def _related(collection: dict, stats: dict) -> str:
     field = f"the field {noun} {names}" if names else "the field collection of the same year"
     return (
         "## Related collections\n\n"
-        f"The source these chips have no field of is {docs._link(*via)}; its fields are in "
-        f"{field}."
+        f"These chips have no field in {docs._link(*via)}; its fields are in {field}."
     )
 
 
