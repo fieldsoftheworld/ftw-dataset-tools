@@ -139,3 +139,5 @@ def test_one_chip_agents_and_imagery_are_singular() -> None:
     assert "This chip has no field in [AT]" in text
     block = docs._imagery_block({"imagery": {"chips_with_scenes": 0, "chips_with_mosaics": 1}})
     assert "mosaics selected for it, one for each quarter" in block
+    scenes = docs._imagery_block({"imagery": {"chips_with_scenes": 1, "chips_with_mosaics": 0}})
+    assert scenes.startswith("1 chip has Sentinel-2 scenes selected for it, ")
