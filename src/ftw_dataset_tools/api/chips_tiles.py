@@ -10,6 +10,8 @@ dropping a location:
   dataset, by construction);
 - ``datasets``: how many datasets have the chip;
 - ``presence_only``: true when any of them is presence-only;
+- ``background``: true when any of them is a background collection (a background chip's
+  id is no field chip's, so in practice all or none; false for a table without the column);
 - ``legacy_conflict``: true when those datasets' ``split_legacy`` values disagree (any
   two of train, val and test);
 - ``admin0_name``.
@@ -49,6 +51,7 @@ ATTRIBUTES = (
     "split_admin2_v1",
     "datasets",
     "presence_only",
+    "background",
     "legacy_conflict",
     "admin0_name",
 )
@@ -180,6 +183,16 @@ def _footprints(con: duckdb.DuckDBPyConnection, table: str, previous: str | None
     )
 
 
+def _background_expr(con: duckdb.DuckDBPyConnection, table: str) -> str:
+    """``background`` per location: any of its rows, or false for a table from before the
+    column (``ftwd chips-table`` writes it since background collections were added)."""
+    columns = {
+        row[0]
+        for row in con.execute(f"DESCRIBE SELECT * FROM read_parquet({_sql(table)})").fetchall()
+    }
+    return "bool_or(background)" if "background" in columns else "false"
+
+
 def write_locations(table: str, out: Path, previous: str | None = None) -> int:
     """One row per chip id from ``table`` as GeoParquet at ``out``; the number of rows.
 
@@ -194,6 +207,7 @@ def write_locations(table: str, out: Path, previous: str | None = None) -> int:
     try:
         _check_table(con, table)
         _footprints(con, table, previous)
+        background = _background_expr(con, table)
         tmp = out.with_suffix(".tmp.parquet")
         con.execute(f"""
             COPY (SELECT t.id, any_value(block) AS block,
@@ -201,6 +215,7 @@ def write_locations(table: str, out: Path, previous: str | None = None) -> int:
                          any_value(split_admin2_v1) AS split_admin2_v1,
                          count(*)::INTEGER AS datasets,
                          bool_or(presence_only) AS presence_only,
+                         {background} AS background,
                          count(DISTINCT split_legacy) > 1 AS legacy_conflict,
                          any_value(admin0_name) AS admin0_name,
                          any_value(f.geometry) AS geometry

@@ -739,7 +739,8 @@ page for a standard id) come from each collection, and `license_category` sorts 
 filtering: `public-domain`, `attribution` and `share-alike` are open (any use, including
 commercial); then `non-commercial`, `restricted`, and `unknown` for a license nobody has
 judged yet. A judgment goes in `LICENSES` in `api/chips_table.py`. `presence_only` is the
-collection's `ftw:presence_only`.
+collection's `ftw:presence_only`, and `background` its `ftw:background` (a background
+collection, whose chips have no field).
 
 The other columns are `dataset`, `group`, `id`, `block` (the chip's 3x3 grid block), the
 admin names, `geometry` and `bbox`. Rows are sorted by group, dataset and id, so
@@ -809,9 +810,10 @@ ftwd chips-tiles --thumbnail catalog/chips/thumbnail.webp --style catalog/chips/
 
 A location is in every collection that covers it, so the table repeats it; the tiles have
 one feature per location: `chips` (zoom 7-12, one polygon per location with `id`, `block`,
-`split_hash_v1`, `split_admin2_v1`, `datasets`, `presence_only`, `legacy_conflict` and
-`admin0_name`) and `overview_train`, `overview_val` and `overview_test` (zoom 0-6, the chip
-centres of each `split_admin2_v1` clustered on their own where they crowd, each summing
+`split_hash_v1`, `split_admin2_v1`, `datasets`, `presence_only`, `background` (false for a
+table without the column), `legacy_conflict` and `admin0_name`) and `overview_train`,
+`overview_val` and `overview_test` (zoom 0-6, the chip centres of each `split_admin2_v1`
+clustered on their own where they crowd, each summing
 `chips`, `conflicts` and `datasets`). The build refuses a table without the columns it
 needs, a chip id with more than one hash or admin2 split, a chip without an admin2 split,
 a footprint below 0.5 km2, and an archive where tippecanoe dropped features at any zoom. A
@@ -875,15 +877,19 @@ ftwd select-background \
 
 To build the selected cells, run the source dataset's config with
 `stages.chips.background_cells` set to the selection, a separate `output_dir` and name,
-`min_coverage: 0` and `drop_border_chips: false` (the config refuses anything else, and
-presence-only or label-extent configs). The chips stage takes the selection's cells of the
+`min_coverage: 0`, `drop_border_chips: false`, `field_embeddings: false` and
+`stages.masks.field_vectors: false` (the config refuses anything else, and presence-only or
+label-extent configs). The chips stage takes the selection's cells of the
 config's year as its grid (of the dataset the config's name equals or starts with, when the
 year holds several), offshore ones included, and refuses a selection with stale
 chips. A cell that holds a field after all is dropped with a warning. Each chip gets
 `background`, `source_dataset` and `background_class`; masks, STAC and imagery run as for
 any chip, so the masks are all background. With `admin_names`, a chip that touches no GAUL
 unit takes the nearest one within 25 km, with the distance in `admin_nearest_km`, so the
-admin2 split can place it.
+admin2 split can place it. The collection doesn't list the fields files as assets (the field
+collection of the same dataset has them), its extent is the chips', and the docs stage writes
+a background README and AGENTS.md (chips by `background_class`, no field statistics), a
+`background` style by `background_class` and no field tiles.
 
 ### redraw-previews
 

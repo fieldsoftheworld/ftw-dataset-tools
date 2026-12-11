@@ -165,7 +165,12 @@ class World:
         write_chips(self.base / group / dataset / f"{dataset}_chips.parquet", chips, admin)
 
     def local(
-        self, dataset: str, chips: list | None, split_type: str | None = "block3x3", **kw
+        self,
+        dataset: str,
+        chips: list | None,
+        split_type: str | None = "block3x3",
+        background: bool = False,
+        **kw,
     ) -> Path:
         """A directory as ``ftwd run`` writes it: collection.json and the chips file."""
         folder = self.staging / dataset
@@ -177,6 +182,8 @@ class World:
             "ftw:presence_only": False,
             "assets": {"chips": {"href": f"./{dataset}_chips.parquet"}},
         }
+        if background:
+            collection["ftw:background"] = True
         if split_type:
             collection["ftw:split_type"] = split_type
         (folder / "collection.json").write_text(json.dumps(collection))
@@ -278,6 +285,7 @@ def test_build_columns_order_and_geoparquet(later: Path) -> None:
         "license_url",
         "license_category",
         "presence_only",
+        "background",
         "split_legacy",
         "split_predefined",
         "split_hash_v1",
@@ -290,6 +298,39 @@ def test_build_columns_order_and_geoparquet(later: Path) -> None:
         "rows are sorted by group (bb before zz), then dataset and id"
     )
     assert ("geo",) in meta, "the table is GeoParquet"
+
+
+def test_build_marks_background_collections(world: World) -> None:
+    # A background collection not published yet, in its own group: one cell in the 3x3
+    # block of AA's chips (ftw-33TUN0000) and one far from any field chip.
+    background = [("ftw-33TUN0200", "train"), ("ftw-33TUN8080", "train")]
+    world.local("aa_2021_background", background, split_type=None, background=True)
+    out = world.root / "bg.parquet"
+    build_chips_table(
+        world.inputs(("aa_2021_background",), {"aa_2021_background": "background"}),
+        out,
+        world.root / "boot.parquet",
+        workers=2,
+    )
+    con = duckdb.connect()
+    rows = {
+        (r[0], r[1]): r[2:]
+        for r in con.execute(
+            f"""SELECT dataset, id, "group", background, block, split_hash_v1, split_admin2_v1
+                FROM read_parquet('{out}')"""
+        ).fetchall()
+    }
+    con.close()
+    bg = rows[("aa_2021_background", "ftw-33TUN0200")]
+    field = rows[("aa_2021", SHARED)]
+    assert bg[:2] == ("background", True)
+    assert rows[("aa_2021_background", "ftw-33TUN8080")][1] is True
+    assert not any(v[1] for k, v in rows.items() if k[0] != "aa_2021_background"), (
+        "a field collection's rows are not background"
+    )
+    # A background chip in a field chip's block and admin unit shares its splits.
+    assert bg[2] == field[2]
+    assert bg[3:] == field[3:]
 
 
 def test_build_license_presence_only_and_admin2(later: Path) -> None:

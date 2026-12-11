@@ -32,6 +32,8 @@ logger = get_logger(__name__)
 
 SPLIT_ORDER = ("train", "val", "test")
 SPLIT_COLORS = {"train": "#1b9e77", "val": "#d95f02", "test": "#7570b3"}
+# Background chips by where they lie: green land, sand coast, blue sea.
+BACKGROUND_CLASS_COLORS = {"land": "#4d9221", "coastal": "#dfc27d", "ocean": "#2166ac"}
 COVERAGE_RAMP = ["#f7fcf5", "#c7e9c0", "#74c476", "#238b45", "#00441b"]
 COVERAGE_STOP_CANDIDATES = [1, 2, 5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95]
 
@@ -300,6 +302,51 @@ def split_style(
     return "split", style, legend
 
 
+def background_class_counts(chips: Path | str) -> dict[str, int]:
+    """Chips per ``background_class``; empty without the column (not a background build)."""
+    con = _connect()
+    try:
+        path = Path(chips)
+        if "background_class" not in _columns(con, path):
+            return {}
+        rows = con.execute(
+            f"SELECT background_class, count(*) FROM read_parquet('{sql_path(path)}') "
+            "WHERE background_class IS NOT NULL GROUP BY 1"
+        ).fetchall()
+    finally:
+        con.close()
+    return {str(value): int(count) for value, count in rows}
+
+
+def background_style(
+    counts: dict[str, int], *, tiles_href: str, layer: str = CHIPS_TILES.layer
+) -> tuple[str, dict, list[dict]]:
+    """Background chips coloured by where they lie: land, coastal or ocean."""
+    expr: list = ["match", ["get", "background_class"]]
+    legend: list[dict] = []
+    for name, color in BACKGROUND_CLASS_COLORS.items():
+        if counts.get(name):
+            expr += [name, color]
+            legend.append({"label": name, "color": color, "count": counts[name]})
+    expr.append(OTHER_COLOR)
+    style = _base(
+        "Background chips",
+        tiles_href,
+        "Background chips coloured by background_class: land, coastal or ocean.",
+    )
+    style["layers"] = [
+        {
+            "id": "chips-by-background-class",
+            "type": "fill",
+            "source": "data",
+            "source-layer": layer,
+            "paint": {"fill-color": expr, "fill-opacity": 0.65},
+        },
+        _outline_layer(layer, "chips-outline", color="rgba(51,51,51,0.6)"),
+    ]
+    return "background", style, legend
+
+
 def _coverage_labels(stops: list[float]) -> list[str]:
     labels = [f"< {stops[0]:g}%"]
     labels += [f"{a:g}-{b:g}%" for a, b in pairwise(stops)]
@@ -491,6 +538,17 @@ def _chip_styles(
     """Built chip styles as ``(style_id, style, legend, title)``, in presentation order."""
     if not tiles_href or chips_parquet is None or not Path(chips_parquet).exists():
         return []
+    background = background_class_counts(chips_parquet)
+    if background:
+        # Every background chip has 0% field coverage and no crop: only where they lie.
+        return [(*background_style(background, tiles_href=tiles_href), "Background chips")]
+    return _field_chip_styles(chips_parquet, tiles_href)
+
+
+def _field_chip_styles(
+    chips_parquet: Path, tiles_href: str
+) -> list[tuple[str, dict, list[dict], str]]:
+    """The styles of a field collection's chips: split, coverage, dominant crop."""
     built: list[tuple[str, dict, list[dict], str]] = []
     counts = split_counts(chips_parquet)
     if counts:

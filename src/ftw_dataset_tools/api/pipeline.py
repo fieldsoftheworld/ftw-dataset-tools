@@ -29,6 +29,7 @@ import duckdb
 from ftw_dataset_tools.api import (
     admin_names,
     background_chips,
+    background_docs,
     boundaries,
     chip_fields,
     chip_removal,
@@ -1474,10 +1475,20 @@ def _build_tiles(ctx: PipelineContext) -> dict[str, Path]:
         return {}
 
     built: dict[str, Path] = {}
-    for key, attribute, out_name, spec in _TILE_TARGETS:
+    for key, attribute, out_name, spec in _tile_targets(ctx):
         source = getattr(ctx, attribute)
         built[key] = tiles.build_pmtiles(source, ctx.output_dir / out_name, spec)
     return built
+
+
+def _tile_targets(ctx: PipelineContext) -> tuple:
+    """The archives to build: a background collection has no fields to map, only chips."""
+    return _TILE_TARGETS[:1] if _is_background(ctx) else _TILE_TARGETS
+
+
+def _is_background(ctx: PipelineContext) -> bool:
+    """Whether the run builds background chips (``stages.chips.background_cells``)."""
+    return ctx.config.stages.chips.background_cells is not None
 
 
 def _write_styles(ctx: PipelineContext, built: dict[str, Path]) -> list[styles.StyleResult]:
@@ -1488,7 +1499,7 @@ def _write_styles(ctx: PipelineContext, built: dict[str, Path]) -> list[styles.S
         ctx.output_dir,
         ctx.field_dataset,
         ctx.chips_path,
-        ctx.field_polygons_path,
+        None if _is_background(ctx) else ctx.field_polygons_path,
         # Styles are written under styles/, one directory below the PMTiles they
         # reference, so the embedded source URL must climb back out of styles/.
         chips_tiles=f"../{built['chips_tiles'].name}" if "chips_tiles" in built else None,
@@ -1501,6 +1512,16 @@ def _write_docs(ctx: PipelineContext, style_results: list[styles.StyleResult]) -
     docs_cfg = ctx.config.stages.docs
     if not (docs_cfg.readme or docs_cfg.agents):
         return []
+    if _is_background(ctx):
+        return background_docs.write_background_docs(
+            ctx.output_dir,
+            ctx.output_dir / "collection.json",
+            ctx.chips_path,
+            style_results,
+            ctx.config.config_dict(),
+            readme=docs_cfg.readme,
+            agents=docs_cfg.agents,
+        )
     return docs.write_docs(
         ctx.output_dir,
         ctx.output_dir / "collection.json",
@@ -1518,8 +1539,9 @@ def stage_docs(ctx: PipelineContext) -> None:
     collection_json = ctx.output_dir / "collection.json"
     _require(collection_json, stage="docs", produced_by="stac")
     _require(ctx.chips_path, stage="docs", produced_by="chips")
-    _require(ctx.field_polygons_path, stage="docs", produced_by=ctx.field_polygons_producer)
-    _require_hidden_fields_match(ctx, stage="docs")
+    if not _is_background(ctx):  # a background collection documents its chips alone
+        _require(ctx.field_polygons_path, stage="docs", produced_by=ctx.field_polygons_producer)
+        _require_hidden_fields_match(ctx, stage="docs")
 
     built = _build_tiles(ctx)
     style_results = _write_styles(ctx, built)

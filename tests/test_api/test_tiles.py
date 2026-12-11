@@ -52,6 +52,17 @@ class TestExportGeojsonseq:
 
         assert kept == ["id", "field_coverage_pct"]
 
+    def test_background_chips_tile_with_their_class(self, tmp_path: Path) -> None:
+        from ftw_dataset_tools.api.tiles import CHIPS_TILES, export_geojsonseq
+
+        chips = tmp_path / "bg.parquet"
+        frame = gpd.read_parquet(_chips(tmp_path)).drop(columns=["split"])
+        frame["background_class"] = ["land", "ocean"]
+        frame.to_parquet(chips)
+        kept = export_geojsonseq(chips, tmp_path / "c.geojsonseq", CHIPS_TILES.attributes)
+
+        assert kept == ["id", "field_coverage_pct", "background_class"]
+
     def test_reprojects_to_4326(self, tmp_path: Path) -> None:
         import json
 
