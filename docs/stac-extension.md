@@ -171,7 +171,7 @@ independently of imagery:
 | `ftw:admin_nearest_km` | number | Distance in km from the chip's centre to the GAUL unit its `ftw:admin*` names come from, for a background chip that touches no unit (at sea) and is named after the nearest one within 25 km. Absent on every other chip |
 | `ftw:background` | boolean | `true` on a background chip (built with `stages.chips.background_cells`): a grid cell with no field after the class filter, so its masks are all background |
 | `ftw:source_dataset` | string | For a background chip, the dataset whose region and year it was selected for |
-| `ftw:background_class` | string | For a background chip: `land` (at least 99% on land), `coastal` (some land) or `ocean` (none) |
+| `ftw:background_class` | string | For a background chip: `land` (at least 99% inside admin units, lakes inside them included), `coastal` (partly inside) or `ocean` (outside every unit) |
 
 The `ftw:hcat_*` properties are only present when the field polygons carry the fiboa
 HCAT extension (an `hcat:code` column); otherwise crop composition is skipped and these

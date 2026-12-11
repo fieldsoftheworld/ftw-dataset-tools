@@ -758,7 +758,7 @@ class TestImageryStats:
 
         assert stats is not None
         assert set(stats) >= {"q1", "q4"}
-        assert text.startswith("1 chips have Sentinel-2 quarterly cloudless mosaics")
+        assert text.startswith("1 chip has Sentinel-2 quarterly cloudless mosaics")
         assert "planting" not in text
 
     def test_each_mode_is_counted_on_its_own(self, tmp_path: Path) -> None:
@@ -778,7 +778,7 @@ class TestImageryStats:
 
         assert text.startswith("2 chips have Sentinel-2 scenes selected for them")
         assert "Planting imagery" in text
-        assert "1 chips have Sentinel-2 quarterly cloudless mosaics" in text
+        assert "1 chip has Sentinel-2 quarterly cloudless mosaics" in text
 
 
 class TestRegisterDocsAssetsPruning:

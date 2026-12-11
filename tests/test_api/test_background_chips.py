@@ -461,8 +461,11 @@ class TestBackgroundPipeline:
         readme = (ctx.output_dir / "README.md").read_text()
         agents = (ctx.output_dir / "AGENTS.md").read_text()
         assert "2 background chips of the source dataset `xx_2023`" in readme
-        assert "| land (at least 99% on land) | 1 |" in readme
-        assert "| ocean (no land: sea, or a lake outside every admin unit) | 1 |" in readme
+        assert (
+            "| land (at least 99% inside admin units; a lake inside one counts as land) | 1 |"
+            in readme
+        )
+        assert "| ocean (outside every admin unit: sea, or a lake no unit covers) | 1 |" in readme
         assert "all of them 0: `instance_mask`" in readme
         assert "field polygon" not in readme.lower()
         assert "## Crops" not in readme
