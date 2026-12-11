@@ -24,6 +24,7 @@ dependencies = [
     "geoarrow-pyarrow>=0.2.0",
     "geopandas>=1.0.0",
     "geoparquet-io>=0.9.0",
+    "httpx>=0.28.1",
     "matplotlib>=3.7.0",
     "numpy>=1.24.0",
     "obstore>=0.8",
