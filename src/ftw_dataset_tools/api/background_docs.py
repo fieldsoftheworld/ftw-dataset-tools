@@ -298,7 +298,8 @@ def _related(collection: dict, stats: dict) -> str:
     field = f"the field {noun} {names}" if names else "the field collection of the same year"
     return (
         "## Related collections\n\n"
-        f"These chips have no field in {docs._link(*via)}; its fields are in {field}."
+        f"{'This chip has' if stats.get('chips_total') == 1 else 'These chips have'} no field "
+        f"in {docs._link(*via)}; its fields are in {field}."
     )
 
 

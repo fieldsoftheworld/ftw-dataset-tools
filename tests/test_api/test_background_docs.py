@@ -130,3 +130,12 @@ def test_agents_related_sentence() -> None:
         "These chips have no field in [AT](https://source.coop/ftw/harmonized-field-data/at); "
         in text
     )
+
+
+def test_one_chip_agents_and_imagery_are_singular() -> None:
+    from ftw_dataset_tools.api import docs
+
+    text = background_docs.render_background_agents(COLLECTION, stats(chips_total=1), [])
+    assert "This chip has no field in [AT]" in text
+    block = docs._imagery_block({"imagery": {"chips_with_scenes": 0, "chips_with_mosaics": 1}})
+    assert "mosaics selected for it, one for each quarter" in block

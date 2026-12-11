@@ -1113,6 +1113,10 @@ def _chips_have(count: int) -> str:
     return f"{count:,} chip has" if count == 1 else f"{count:,} chips have"
 
 
+def _them(count: int) -> str:
+    return "it" if count == 1 else "them"
+
+
 def _imagery_block(stats: dict) -> str:
     imagery = stats["imagery"]
     if not imagery:
@@ -1120,14 +1124,16 @@ def _imagery_block(stats: dict) -> str:
     lines = []
     if imagery["chips_with_scenes"]:
         lines.append(
-            f"{_chips_have(imagery['chips_with_scenes'])} Sentinel-2 scenes selected for them, "
+            f"{_chips_have(imagery['chips_with_scenes'])} Sentinel-2 scenes selected for "
+            f"{_them(imagery['chips_with_scenes'])}, "
             "one in the planting window and one in the harvest window of the crop calendar."
         )
         lines += [_season_sentence(s, imagery[s]) for s in SEASONS if imagery.get(s)]
     if imagery["chips_with_mosaics"]:
         lines.append(
             f"{_chips_have(imagery['chips_with_mosaics'])} Sentinel-2 quarterly cloudless "
-            "mosaics selected for them, one for each quarter (Q1-Q4) of a single year."
+            f"mosaics selected for {_them(imagery['chips_with_mosaics'])}, one for each quarter "
+            "(Q1-Q4) of a single year."
         )
     return " ".join(lines)
 
