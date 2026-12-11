@@ -206,8 +206,55 @@ def _provenance(collection: dict, config_dict: dict) -> str:
     if via:
         # Worded as the field collections' line, which the benchmark catalog rewrites.
         lines.append(f"- Derived from {docs._link(*via)}")
-    lines += docs._config_lines(collection, config_dict)
+    lines += _grid_lines(collection, config_dict)
     return "## Provenance\n\n" + "\n".join(lines) if lines else ""
+
+
+def _grid_lines(collection: dict, config_dict: dict) -> list[str]:
+    """Chip size and mask pixel size: the field docs' lines about boundary lines and the
+    DECODE ring don't apply to masks that are all 0."""
+    stages = config_dict.get("stages") or {}
+    chip_km = (stages.get("chips") or {}).get("km_size") or collection.get("ftw:chip_size_km")
+    resolution = (stages.get("masks") or {}).get("resolution") or collection.get(
+        "ftw:mask_resolution_m"
+    )
+    lines = []
+    if chip_km:
+        lines.append(f"- Chips are {chip_km:g} km ({chip_km * 1000:,.0f} m) on a side")
+    if resolution:
+        lines.append(f"- Masks are {resolution:g} m per pixel, on each chip's own UTM zone grid")
+    return lines
+
+
+#: Chips columns that a background chip has but that are always empty, since it has no
+#: field: the crop composition.
+EMPTY_COLUMNS = ("hcat_dominant_code", "hcat_dominant_name_en", "hcat_dominant_pct", "hcat_top")
+
+
+def _schema(stats: dict) -> str:
+    """The field docs' schema section, with the empty crop columns said to be empty, and
+    the masks as all 0 instead of the notes on boundary lines and DECODE rings."""
+    empty = dict.fromkeys(EMPTY_COLUMNS, "empty for background chips, which have no field")
+    notes = {**docs.CHIP_COLUMN_NOTES, **empty}
+    lines = ["## Schema & field notes", ""]
+    columns = stats.get("chip_columns") or []
+    if columns:
+        lines += ["Columns in the chips table:", ""]
+        lines += docs._note_lines(columns, notes, "carried through from the source dataset")
+        lines.append("")
+    properties = stats.get("item_properties") or []
+    if properties:
+        item_notes = {**docs.ITEM_PROPERTY_NOTES, **{f"ftw:{c}": n for c, n in empty.items()}}
+        lines += ["FTW properties on each STAC item:", ""]
+        lines += docs._note_lines(
+            properties, item_notes, "set by the FTW pipeline; see the item JSON"
+        )
+        lines.append("")
+    masks = stats.get("mask_types") or []
+    if masks:
+        names = ", ".join(f"`{m}`" for m in masks)
+        lines.append(f"Label rasters available as item assets, all of them 0: {names}.")
+    return "\n".join(lines).strip() if len(lines) > 2 else ""
 
 
 def _overview(collection: dict, stats: dict) -> str:
@@ -229,14 +276,16 @@ def _quality(stats: dict) -> str:
     return "\n".join(lines)
 
 
-def _related(collection: dict) -> str:
+def _related(collection: dict, stats: dict) -> str:
     via = docs._via_link(collection)
     if not via:
         return ""
+    names = docs._sentence_list([f"`{n}`" for n in stats.get("source_datasets") or {}])
+    field = f"the field collection {names}" if names else "the field collection of the same year"
     return (
         "## Related collections\n\n"
         f"The source these chips have no field of is {docs._link(*via)}; its fields are in "
-        "the field collection of the same dataset and year."
+        f"{field}."
     )
 
 
@@ -248,10 +297,10 @@ def render_background_agents(
         [
             _overview(collection, stats),
             docs._agents_access(collection),
-            docs._agents_schema(stats),
+            _schema(stats),
             _quality(stats),
             docs._agents_queries(queries),
-            _related(collection),
+            _related(collection, stats),
         ]
     )
 

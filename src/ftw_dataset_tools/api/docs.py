@@ -206,7 +206,7 @@ ITEM_PROPERTY_NOTES = {
     **{f"ftw:{name}": note for name, note in _ADMIN_NOTES.items()},
     **{
         f"ftw:{name}": CHIP_COLUMN_NOTES[name]
-        for name in ("background", "source_dataset", "background_class")
+        for name in ("background", "source_dataset", "background_class", "admin_nearest_km")
     },
 }
 

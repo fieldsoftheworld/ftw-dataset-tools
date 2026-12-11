@@ -124,6 +124,7 @@ its own; re-selecting one mode never touches the other.
 |----------|------|------|-------------|
 | `ftw:imagery_modes` | parent | array of string | Modes whose selection is complete on the chip, in run order: `["scenes"]`, `["mosaics"]` or `["scenes", "mosaics"]`. Derived from the `ftw:<slot>` links |
 | `ftw:preview_slot` | parent `thumbnail` asset | string | Slot the chip preview was drawn from, e.g. `planting` or `q2` |
+| `ftw:preview_stretch` | `thumbnail` assets of background chips | string | `fixed`: drawn at one stretch for every chip (reflectance 0 to 0.3, gamma 0.7), not the chip's own percentiles |
 
 The parent's `start_datetime`/`end_datetime` span every selected image of both modes. The
 chip preview (`thumbnail`) comes from a scene (planting, else harvest) when one has a

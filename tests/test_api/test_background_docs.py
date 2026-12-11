@@ -62,7 +62,7 @@ def test_readme_without_counts_leaves_their_blocks_out() -> None:
 def test_agents_points_at_the_field_collection() -> None:
     text = background_docs.render_background_agents(COLLECTION, stats(), [])
     assert "## Related collections" in text
-    assert "the field collection of the same dataset and year" in text
+    assert "its fields are in the field collection `at_2022`." in text
     assert "there is nothing to recall" in text
 
 

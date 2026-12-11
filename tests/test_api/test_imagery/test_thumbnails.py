@@ -207,3 +207,62 @@ class TestSceneThumbnail:
         broken.write_bytes(b"not a raster")
         with pytest.raises(ThumbnailError, match="Failed to read"):
             generate_scene_thumbnail(str(broken), mask, tmp_path / "x.jpg")
+
+
+def _write_values_tif(path: Path, values: np.ndarray, nodata: float | None = None) -> None:
+    """A three-band int16 GeoTIFF with ``values`` in every band."""
+    height, width = values.shape
+    profile = {
+        "driver": "GTiff",
+        "width": width,
+        "height": height,
+        "count": 3,
+        "dtype": "int16",
+        "crs": "EPSG:32633",
+        "transform": from_origin(0, height, 1, 1),
+        "nodata": nodata,
+    }
+    with rasterio.open(path, "w", **profile) as dataset:
+        for band_index in range(1, 4):
+            dataset.write(values.astype(np.int16), band_index)
+
+
+def test_fixed_stretch_keeps_open_water_dark_and_flat(tmp_path: Path) -> None:
+    """A chip of water (reflectance ~0.02, a few DN of noise) stays dark and flat at the
+    fixed stretch, where the percentile stretch spreads its noise over the whole scale."""
+    from ftw_dataset_tools.api.imagery.thumbnails import BACKGROUND_STRETCH
+
+    rng = np.random.default_rng(0)
+    water = 200 + rng.integers(0, 6, size=(32, 32))
+    tif = tmp_path / "water.tif"
+    _write_values_tif(tif, water)
+
+    fixed = np.asarray(
+        Image.open(
+            generate_thumbnail(tif, tmp_path / "f.webp", quality=100, stretch=BACKGROUND_STRETCH)
+        )
+    )
+    percentile = np.asarray(Image.open(generate_thumbnail(tif, tmp_path / "p.webp", quality=100)))
+
+    expected = 255 * (200 / 3000) ** 0.7
+    assert abs(float(fixed.mean()) - expected) < 4
+    assert fixed.std() < 3
+    assert percentile.std() > 30
+
+
+def test_fixed_stretch_clips_bright_and_blacks_out_nodata(tmp_path: Path) -> None:
+    from ftw_dataset_tools.api.imagery.thumbnails import FixedStretch
+
+    values = np.full((8, 8), 6000)
+    values[:, :4] = -32768
+    tif = tmp_path / "half.tif"
+    _write_values_tif(tif, values, nodata=-32768)
+    image = np.asarray(
+        Image.open(
+            generate_thumbnail(
+                tif, tmp_path / "h.webp", quality=100, stretch=FixedStretch(vmax=3000, gamma=0.7)
+            )
+        )
+    )
+    assert image[:, :3].max() <= 2  # nodata black
+    assert image[:, 5:].min() >= 252  # above vmax clips to white

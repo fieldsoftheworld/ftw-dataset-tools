@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -15,6 +16,24 @@ from rasterio.vrt import WarpedVRT
 
 class ThumbnailError(Exception):
     """Error generating thumbnail."""
+
+
+@dataclass(frozen=True)
+class FixedStretch:
+    """One stretch for every chip: values 0 to ``vmax``, then ``gamma``; nodata black.
+
+    A per-chip percentile stretch turns a chip of open water into coloured noise, since
+    it spreads the chip's narrow range over the whole scale. Background chips are often
+    at sea, so their previews use this instead (the same as the benchmark catalog's
+    review contact sheets).
+    """
+
+    vmax: float = 3000.0
+    gamma: float = 0.7
+
+
+#: The stretch of background chips' previews: Sentinel-2 L2A reflectance 0-0.3.
+BACKGROUND_STRETCH = FixedStretch()
 
 
 #: Previews are written as WebP: every chip item carries one, so a browser
@@ -64,6 +83,7 @@ def generate_thumbnail(
     tif_path: str | Path,
     output_path: str | Path,
     quality: int = 85,
+    stretch: FixedStretch | None = None,
 ) -> Path:
     """Generate a WebP thumbnail from a multi-band GeoTIFF.
 
@@ -71,6 +91,8 @@ def generate_thumbnail(
         tif_path: Path to GeoTIFF (must have at least 3 bands for RGB)
         output_path: Output path for the preview
         quality: WebP quality (1-100)
+        stretch: A fixed stretch; None stretches each band between its own 2nd and
+            98th percentiles.
 
     Returns:
         Path to generated thumbnail
@@ -95,12 +117,10 @@ def generate_thumbnail(
                 masked=True,
             )
 
-            # Handle nodata
-            if np.ma.is_masked(data):
-                data = data.filled(fill_value=0)
-
-        # Normalize for display (percentile stretch)
-        data = _normalize_for_display(data)
+        if stretch is not None:
+            data = _fixed_stretch(data, stretch)
+        else:
+            data = _normalize_for_display(np.ma.filled(data, 0))
 
         # Convert to PIL image
         rgb_array = np.transpose(data, (1, 2, 0)).astype(np.uint8)
@@ -116,6 +136,15 @@ def generate_thumbnail(
         raise ThumbnailError(f"Failed to write thumbnail: {e}") from e
 
     return output_path
+
+
+def _fixed_stretch(data: np.ma.MaskedArray, stretch: FixedStretch) -> np.ndarray:
+    """``data`` 0 to ``stretch.vmax``, then ``stretch.gamma``, as uint8; masked pixels black."""
+    values = np.ma.filled(data.astype(np.float64), 0.0)
+    out = 255.0 * np.clip(values / stretch.vmax, 0.0, 1.0) ** stretch.gamma
+    missing = np.ma.getmaskarray(data).any(axis=0)
+    out[:, missing] = 0.0
+    return np.round(out).astype(np.uint8)
 
 
 def _normalize_for_display(

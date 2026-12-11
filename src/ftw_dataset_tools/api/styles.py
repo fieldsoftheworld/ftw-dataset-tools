@@ -330,7 +330,7 @@ def background_style(
             legend.append({"label": name, "color": color, "count": counts[name]})
     expr.append(OTHER_COLOR)
     style = _base(
-        "Background chips",
+        "Chips by where they lie",
         tiles_href,
         "Background chips coloured by background_class: land, coastal or ocean.",
     )
@@ -541,7 +541,7 @@ def _chip_styles(
     background = background_class_counts(chips_parquet)
     if background:
         # Every background chip has 0% field coverage and no crop: only where they lie.
-        return [(*background_style(background, tiles_href=tiles_href), "Background chips")]
+        return [(*background_style(background, tiles_href=tiles_href), "Chips by where they lie")]
     return _field_chip_styles(chips_parquet, tiles_href)
 
 
