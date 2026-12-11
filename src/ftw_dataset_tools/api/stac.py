@@ -1078,7 +1078,7 @@ def _create_collection(
         collection,
         "chips",
         chips_file,
-        "Chip definitions with field coverage",
+        "Chip definitions" if background else "Chip definitions with field coverage",
         checksums=checksums,
     )
 

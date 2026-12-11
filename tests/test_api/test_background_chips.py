@@ -446,7 +446,9 @@ class TestBackgroundPipeline:
         assert built == ["chips.pmtiles"]
         assert sorted(p.name for p in (ctx.output_dir / "styles").iterdir()) == ["background.json"]
         readme = (ctx.output_dir / "README.md").read_text()
-        assert "**Background chips** (the default view): background chips coloured by" in readme
+        assert (
+            "**Chips by where they lie** (the default view): background chips coloured by" in readme
+        )
         collection = json.loads((ctx.output_dir / "collection.json").read_text())
         assert "fields_tiles" not in collection["assets"]
         assert "chips_tiles" in collection["assets"]
@@ -468,6 +470,15 @@ class TestBackgroundPipeline:
         assert "-- result: land | 1" in agents
         assert "Field polygons intersecting" not in agents
         assert "`ftw:background_class`: for a background chip, where it lies" in agents
+        # All-zero masks: nothing about boundary lines or the DECODE ring.
+        for text in (readme, agents):
+            assert "boundary line" not in text.lower() and "DECODE" not in text.replace(
+                "decode_", ""
+            )
+        assert "- Masks are 10 m per pixel on each chip's own UTM zone grid" in readme
+        assert "all of them 0: `instance_mask`" in agents
+        collection = json.loads((ctx.output_dir / "collection.json").read_text())
+        assert collection["assets"]["chips"]["title"] == "Chip definitions"
 
     def test_other_years_are_not_built(self, tmp_path: Path) -> None:
         selection = write_selection(tmp_path, {**CELLS, **MANY}, years=(2022, 2023))

@@ -62,7 +62,7 @@ def test_readme_without_counts_leaves_their_blocks_out() -> None:
 def test_agents_points_at_the_field_collection() -> None:
     text = background_docs.render_background_agents(COLLECTION, stats(), [])
     assert "## Related collections" in text
-    assert "the field collection of the same dataset and year" in text
+    assert "its fields are in the field collection `at_2022`." in text
     assert "there is nothing to recall" in text
 
 
@@ -72,3 +72,27 @@ def test_stats_without_a_chips_file_are_empty(tmp_path: Path) -> None:
     assert result["chips_total"] == 0
     assert (result["classes"], result["source_datasets"], result["nearest_named"]) == ({}, {}, 0)
     assert result["fields_file"] is None
+
+
+def test_provenance_keeps_the_split_line_and_says_utm_only_when_it_is() -> None:
+    config = {
+        "stages": {
+            "chips": {"km_size": 2.0},
+            "splits": {"split_type": "admin2"},
+            "masks": {"resolution": 2.5, "utm": True},
+        }
+    }
+    text = background_docs.render_background_readme(COLLECTION, stats(), [], config)
+    assert "- Splits assigned with the `admin2` strategy" in text
+    assert "- Masks are 2.5 m per pixel on each chip's own UTM zone grid" in text
+    assert "boundary line" not in text.lower()
+    config["stages"]["masks"]["utm"] = False
+    text = background_docs.render_background_readme(COLLECTION, stats(), [], config)
+    assert "- Masks are 2.5 m per pixel\n" in text
+
+
+def test_agents_names_several_field_collections() -> None:
+    text = background_docs.render_background_agents(
+        COLLECTION, stats(source_datasets={"es_2025": 2, "es_cat_2024": 1}), []
+    )
+    assert "the field collections `es_2025` and `es_cat_2024`." in text
