@@ -95,6 +95,11 @@ def _write_atomic(path: Path, text: str) -> None:
         raise
 
 
+def write_text_atomic(path: Path, text: str) -> None:
+    """Write ``text`` to ``path`` so that a killed process never leaves it truncated."""
+    _write_atomic(path, text)
+
+
 def update_parent_item(
     parent_item: pystac.Item,
     parent_path: Path,

@@ -14,6 +14,10 @@ import pystac
 from shapely.geometry import shape
 from tqdm import tqdm
 
+from ftw_dataset_tools.api.imagery.background_previews import (
+    is_background_collection,
+    restretch_background_previews,
+)
 from ftw_dataset_tools.api.imagery.catalog_ops import iter_chip_dirs
 from ftw_dataset_tools.api.imagery.image_download import (
     download_and_clip_scene,
@@ -223,7 +227,19 @@ def download_imagery_for_catalog(
         redraw = redraw_catalog_previews(catalog_dir, workers=workers)
         result.previews_redrawn = redraw.redrawn
         result.previews_redraw_failed = redraw.failed
+        if is_background_collection(catalog_dir):
+            _restretch(catalog_dir, workers, chip_item_ids)
     return result
+
+
+def _restretch(catalog_dir: Path, workers: int, chip_item_ids: Collection[str] | None) -> None:
+    """A background collection's previews at one fixed stretch, after the overlays above."""
+    done = restretch_background_previews(catalog_dir, workers=workers, chip_item_ids=chip_item_ids)
+    logger.info(
+        f"Redrew {done.previews} preview(s) and {done.overlays} thumbnail(s) of "
+        f"{done.chips} background chip(s) at the fixed stretch"
+        + (f"; {done.failed} chip(s) failed" if done.failed else "")
+    )
 
 
 def _parent_id(item: pystac.Item) -> str | None:

@@ -475,26 +475,10 @@ class TestBackgroundPipeline:
             assert "boundary line" not in text.lower() and "DECODE" not in text.replace(
                 "decode_", ""
             )
-        assert "- Masks are 10 m per pixel, on each chip's own UTM zone grid" in readme
+        assert "- Masks are 10 m per pixel on each chip's own UTM zone grid" in readme
         assert "all of them 0: `instance_mask`" in agents
         collection = json.loads((ctx.output_dir / "collection.json").read_text())
         assert collection["assets"]["chips"]["title"] == "Chip definitions"
-
-    def test_the_download_stage_redraws_the_previews_at_the_fixed_stretch(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from ftw_dataset_tools.api.imagery import background_previews
-
-        calls: list[Path] = []
-        monkeypatch.setattr(pipeline, "download_imagery_for_catalog", lambda **_kw: None)
-        monkeypatch.setattr(
-            background_previews,
-            "restretch_background_previews",
-            lambda out, **_kw: calls.append(out) or background_previews.RestretchResult(),
-        )
-        ctx = self._run(tmp_path)
-        pipeline.stage_download_images(ctx)
-        assert calls == [ctx.output_dir]
 
     def test_other_years_are_not_built(self, tmp_path: Path) -> None:
         selection = write_selection(tmp_path, {**CELLS, **MANY}, years=(2022, 2023))
@@ -550,28 +534,3 @@ class TestNormalChipsUnchanged:
         assert calls == [{"nearest": False}]
         columns = set(gpd.read_parquet(ctx.chips_path).columns)
         assert not columns & {"background", "source_dataset", "background_class"}
-
-    def test_the_download_stage_keeps_field_previews_as_they_are(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from ftw_dataset_tools.api.imagery import background_previews
-
-        calls: list[Path] = []
-        monkeypatch.setattr(pipeline, "download_imagery_for_catalog", lambda **_kw: None)
-        monkeypatch.setattr(
-            background_previews,
-            "restretch_background_previews",
-            lambda out, **_kw: calls.append(out),
-        )
-        config = DatasetConfig.from_dict(
-            {
-                "fields_file": str(write_fields(tmp_path)),
-                "output_dir": str(tmp_path / "out"),
-                "year": 2023,
-            }
-        )
-        ctx = pipeline.build_context(config)
-        ctx.output_dir.mkdir(parents=True)
-        (ctx.output_dir / "collection.json").write_text("{}")
-        pipeline.stage_download_images(ctx)
-        assert calls == []

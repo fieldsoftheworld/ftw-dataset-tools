@@ -890,7 +890,8 @@ admin2 split can place it. The collection doesn't list the fields files as asset
 collection of the same dataset has them), its extent is the chips', and the docs stage writes
 a background README and AGENTS.md (chips by `background_class`, all-zero masks, no field
 statistics), a `background` style by `background_class` and no field tiles. After the
-download, the previews and overlays are redrawn at one fixed stretch (reflectance 0 to 0.3,
+download (in `ftwd run`, `download-images` and `create-dataset` alike), the previews and
+overlays are redrawn at one fixed stretch (reflectance 0 to 0.3,
 gamma 0.7, nodata black) instead of each chip's own percentiles, so open water looks like
 water rather than coloured noise; each redrawn `thumbnail` asset gets
 `ftw:preview_stretch: fixed`, and a rerun skips those.

@@ -62,7 +62,7 @@ from ftw_dataset_tools.api.geo import (
     reproject,
     sql_path,
 )
-from ftw_dataset_tools.api.imagery import background_previews, download_imagery_for_catalog
+from ftw_dataset_tools.api.imagery import download_imagery_for_catalog
 from ftw_dataset_tools.api.imagery.preview_workflow import preview_imagery_for_catalog
 from ftw_dataset_tools.api.imagery.selection_workflow import (
     find_chip_items,
@@ -1445,20 +1445,6 @@ def stage_download_images(ctx: PipelineContext) -> None:
         resume=download_cfg.resume,
         slots=slots,
         chip_item_ids=_chip_item_ids(ctx),
-    )
-    if _is_background(ctx):
-        _restretch_background_previews(ctx)
-
-
-def _restretch_background_previews(ctx: PipelineContext) -> None:
-    """Background chips' previews at one fixed stretch, so open water looks like water."""
-    result = background_previews.restretch_background_previews(
-        ctx.output_dir, workers=ctx.config.stages.download_images.workers
-    )
-    logger.info(
-        f"Redrew {result.previews} preview(s) and {result.overlays} overlay(s) of "
-        f"{result.chips} background chip(s) at the fixed stretch"
-        + (f"; {result.failed} chip(s) failed" if result.failed else "")
     )
 
 

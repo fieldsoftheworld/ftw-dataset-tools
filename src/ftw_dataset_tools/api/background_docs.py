@@ -211,18 +211,20 @@ def _provenance(collection: dict, config_dict: dict) -> str:
 
 
 def _grid_lines(collection: dict, config_dict: dict) -> list[str]:
-    """Chip size and mask pixel size: the field docs' lines about boundary lines and the
-    DECODE ring don't apply to masks that are all 0."""
-    stages = config_dict.get("stages") or {}
-    chip_km = (stages.get("chips") or {}).get("km_size") or collection.get("ftw:chip_size_km")
-    resolution = (stages.get("masks") or {}).get("resolution") or collection.get(
-        "ftw:mask_resolution_m"
-    )
-    lines = []
-    if chip_km:
-        lines.append(f"- Chips are {chip_km:g} km ({chip_km * 1000:,.0f} m) on a side")
+    """The field docs' chip size and split lines, and the mask pixel size: their lines
+    about boundary lines and the DECODE ring don't apply to masks that are all 0."""
+    masks = (config_dict.get("stages") or {}).get("masks") or {}
+    no_masks = {**config_dict, "stages": {**(config_dict.get("stages") or {}), "masks": {}}}
+    # Without the masks stage's settings, the field lines stop at the chips and splits.
+    lines = [
+        line
+        for line in docs._config_lines({**collection, "ftw:mask_resolution_m": None}, no_masks)
+        if not line.startswith(("- Masks", "- Field boundary"))
+    ]
+    resolution = masks.get("resolution") or collection.get("ftw:mask_resolution_m")
     if resolution:
-        lines.append(f"- Masks are {resolution:g} m per pixel, on each chip's own UTM zone grid")
+        grid = " on each chip's own UTM zone grid" if masks.get("utm") else ""
+        lines.append(f"- Masks are {resolution:g} m per pixel{grid}")
     return lines
 
 
@@ -280,8 +282,10 @@ def _related(collection: dict, stats: dict) -> str:
     via = docs._via_link(collection)
     if not via:
         return ""
-    names = docs._sentence_list([f"`{n}`" for n in stats.get("source_datasets") or {}])
-    field = f"the field collection {names}" if names else "the field collection of the same year"
+    datasets = list(stats.get("source_datasets") or {})
+    names = docs._sentence_list([f"`{n}`" for n in datasets])
+    noun = "collection" if len(datasets) == 1 else "collections"
+    field = f"the field {noun} {names}" if names else "the field collection of the same year"
     return (
         "## Related collections\n\n"
         f"The source these chips have no field of is {docs._link(*via)}; its fields are in "
