@@ -957,7 +957,8 @@ def _load_land_cover(con: duckdb.DuckDBPyConnection, land_cover: Path | str | No
         ).fetchone()
         if dup:
             raise ChipsTableError(f"{land_cover} has more than one row for {dup[0]} in {dup[1]}")
-    old = _LAND_COVER if "landcover_year" in _table_columns(con, "published") else ()
+    have = _table_columns(con, "published")
+    old = tuple(c for c in _LAND_COVER if c in have) if "landcover_year" in have else ()
     kept = ", ".join(
         f'any_value("{c}") AS "{c}"' if c in old else f'NULL::{_LC_TYPES[c]} AS "{c}"'
         for c in _LAND_COVER
