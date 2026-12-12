@@ -243,7 +243,8 @@ class TestLandCoverTable:
         import requests
 
         class Short:
-            headers = {"Content-Length": "10"}
+            def __init__(self) -> None:
+                self.headers = {"Content-Length": "10"}
 
             def __enter__(self):
                 return self
