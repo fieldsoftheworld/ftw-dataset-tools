@@ -1185,3 +1185,12 @@ def test_empty_land_cover_row_does_not_wipe_carried_values(world: World, tmp_pat
     empty = write_land_cover(tmp_path / "empty.parquet", [(SHARED, 2021, None, None)])
     out = build_with(world, empty, first)
     assert land_cover_of(out)[("aa_2021", SHARED)] == (2021, True, 5.0)
+
+
+def test_previous_null_land_cover_is_filled_by_the_file(world: World, tmp_path: Path) -> None:
+    empty = write_land_cover(tmp_path / "empty.parquet", [(SHARED, 2021, None, None)])
+    first = build_with(world, empty, world.root / "boot.parquet")
+    assert land_cover_of(first)[("aa_2021", SHARED)] == (None, None, None)
+    filled = write_land_cover(tmp_path / "filled.parquet", [(SHARED, 2021, 2021, 8.0)])
+    out = build_with(world, filled, first)
+    assert land_cover_of(out)[("aa_2021", SHARED)] == (2021, True, 8.0)

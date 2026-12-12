@@ -67,6 +67,23 @@ class TestChipsLandCoverCommand:
         assert result.exit_code == 0, result.output
         assert duckdb.sql(f"SELECT id FROM '{out}'").fetchall() == [(B,)]
 
+    def test_known_matches_background_datasets_by_year(self, chips: Path, tmp_path: Path) -> None:
+        first = tmp_path / "first.parquet"
+        CliRunner().invoke(cli, ["chips-land-cover", str(chips), str(first)])
+        root = tmp_path / "root.parquet"
+        duckdb.sql(
+            f"COPY (SELECT id, 'at_2021_background' AS dataset, landcover_year FROM '{first}' "
+            f"WHERE id = '{A}') TO '{root}' (FORMAT parquet)"
+        )
+        out = tmp_path / "lc.parquet"
+
+        result = CliRunner().invoke(
+            cli, ["chips-land-cover", str(chips), str(out), "--known", str(root)]
+        )
+
+        assert result.exit_code == 0, result.output
+        assert duckdb.sql(f"SELECT id FROM '{out}'").fetchall() == [(B,)]
+
     def test_known_without_land_cover_is_a_clean_error(self, chips: Path, tmp_path: Path) -> None:
         result = CliRunner().invoke(
             cli,
