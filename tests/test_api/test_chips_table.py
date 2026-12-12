@@ -1164,3 +1164,24 @@ def test_warns_about_chips_without_land_cover(world: World, caplog) -> None:
     with caplog.at_level(logging.WARNING):
         world.build(world.root / "boot.parquet")
     assert "5 of 5 chips have no land cover" in caplog.text
+
+
+def test_carry_covers_a_chip_new_to_a_dataset_in_a_known_year(world: World, tmp_path: Path) -> None:
+    # SHARED has values in aa_2021; a dataset new in 2021 with the same id gets them too,
+    # as chips-land-cover --known would skip that (id, year).
+    sidecar = write_land_cover(tmp_path / "in.parquet", [(SHARED, 2021, 2021, 5.0)])
+    first = build_with(world, sidecar, world.root / "boot.parquet")
+    world.write_catalog(
+        {"aa_2021": ("zz", "block3x3"), "bb_2022": ("bb", "predefined"), "cc_2021": ("cc", None)}
+    )
+    world.local("cc_2021", [(SHARED, "train")], split_type=None)
+    out = build_with(world, None, first, ("cc_2021",), {"cc_2021": "cc"})
+    assert land_cover_of(out)[("cc_2021", SHARED)] == (2021, True, 5.0)
+
+
+def test_empty_land_cover_row_does_not_wipe_carried_values(world: World, tmp_path: Path) -> None:
+    sidecar = write_land_cover(tmp_path / "in.parquet", [(SHARED, 2021, 2021, 5.0)])
+    first = build_with(world, sidecar, world.root / "boot.parquet")
+    empty = write_land_cover(tmp_path / "empty.parquet", [(SHARED, 2021, None, None)])
+    out = build_with(world, empty, first)
+    assert land_cover_of(out)[("aa_2021", SHARED)] == (2021, True, 5.0)

@@ -34,7 +34,7 @@ filters on ``dataset`` skips most row groups. Columns, in order:
   annual land-cover shares of the chip (see :mod:`land_cover_table`), context for error
   analysis and not labels. Each is read from the ``land_cover`` file of
   :func:`build_chips_table` by (id, dataset year), else carried from the previous table by
-  (dataset, id), else null.
+  (id, dataset year), else null.
 - ``geometry`` and ``bbox``.
 
 The frozen columns exist nowhere else once the per-dataset files stop carrying ``split``,
@@ -925,7 +925,7 @@ _FINAL_SELECT = """
     JOIN hashed h ON h.id = r.id AND h.km_size = s.km_size
     JOIN admin2 a ON a.id = r.id
     LEFT JOIN lc_new n ON n.id = r.id AND n.year = {year}
-    LEFT JOIN lc_old o ON o.dataset = r.dataset AND o.id = r.id
+    LEFT JOIN lc_old o ON o.id = r.id AND o.year = {year}
     ORDER BY r."group", r.dataset, r.id"""
 
 
@@ -943,7 +943,10 @@ def _load_land_cover(con: duckdb.DuckDBPyConnection, land_cover: Path | str | No
             missing = [c for c in ("id", "year", *_LAND_COVER) if c not in cols]
             if missing:
                 raise ChipsTableError(f"{land_cover} has no {', '.join(missing)}")
-            select = ", ".join(f'"{c}"' for c in ("id", "year", *_LAND_COVER))
+            select = ", ".join(
+                f'"{c}"::{_LC_TYPES[c]} AS "{c}"' if c in _LC_TYPES else f'"{c}"'
+                for c in ("id", "year", *_LAND_COVER)
+            )
             con.execute(
                 f"CREATE TABLE lc_new AS SELECT {select} FROM read_parquet({_sql(str(land_cover))})"
             )
@@ -956,9 +959,17 @@ def _load_land_cover(con: duckdb.DuckDBPyConnection, land_cover: Path | str | No
             raise ChipsTableError(f"{land_cover} has more than one row for {dup[0]} in {dup[1]}")
     old = _LAND_COVER if "landcover_year" in _table_columns(con, "published") else ()
     kept = ", ".join(
-        f'"{c}"' if c in old else f'NULL::{_LC_TYPES[c]} AS "{c}"' for c in _LAND_COVER
+        f'any_value("{c}") AS "{c}"' if c in old else f'NULL::{_LC_TYPES[c]} AS "{c}"'
+        for c in _LAND_COVER
     )
-    con.execute(f"CREATE TABLE lc_old AS SELECT dataset, id, {kept} FROM published")
+    year = (
+        f"TRY_CAST(regexp_extract(dataset, '{land_cover_table.YEAR_FROM_DATASET}', 1) AS INTEGER)"
+    )
+    where = "WHERE landcover_year IS NOT NULL" if old else "WHERE false"
+    con.execute(
+        f"CREATE TABLE lc_old AS SELECT id, {year} AS year, {kept} FROM published {where} "
+        "GROUP BY id, year"
+    )
 
 
 def _table_columns(con: duckdb.DuckDBPyConnection, table: str) -> set[str]:
@@ -966,9 +977,10 @@ def _table_columns(con: duckdb.DuckDBPyConnection, table: str) -> set[str]:
 
 
 def _land_cover_select() -> str:
-    """Each land-cover column: the new file's row when there is one, else the previous table's."""
+    """Each land-cover column: the new file's value when it has a map for the chip, else the previous table's."""
     return ", ".join(
-        f'CASE WHEN n.id IS NOT NULL THEN n."{c}" ELSE o."{c}" END AS "{c}"' for c in _LAND_COVER
+        f'CASE WHEN n.landcover_year IS NOT NULL THEN n."{c}" ELSE o."{c}" END AS "{c}"'
+        for c in _LAND_COVER
     )
 
 
