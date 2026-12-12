@@ -234,9 +234,37 @@ class TestLandCoverTable:
 
         monkeypatch.setattr(requests, "get", refuse)
         monkeypatch.setattr(land_cover, "signed_href", lambda href: href)
+        monkeypatch.setattr(land_cover_table, "READ_BACKOFF_S", 0.0)
 
         with pytest.raises(LandCoverTableError, match="Cannot download"):
             land_cover_table._download("https://x/y/33U_2021.tif", tmp_path / "33U_2021.tif")
+
+    def test_short_download_is_not_kept(self, tmp_path: Path, monkeypatch) -> None:
+        import requests
+
+        class Short:
+            headers = {"Content-Length": "10"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def raise_for_status(self) -> None:
+                pass
+
+            def iter_content(self, _size):
+                return [b"abc"]
+
+        monkeypatch.setattr(requests, "get", lambda *_a, **_k: Short())
+        monkeypatch.setattr(land_cover, "signed_href", lambda href: href)
+        monkeypatch.setattr(land_cover_table, "READ_BACKOFF_S", 0.0)
+
+        with pytest.raises(LandCoverTableError, match="got 3 of 10 bytes"):
+            land_cover_table._download("https://x/y/33U_2021.tif", tmp_path / "33U_2021.tif")
+
+        assert list(tmp_path.iterdir()) == [], "neither the target nor a partial file is left"
 
     def test_class_columns_sum_to_100(self, tmp_path: Path, tile: Path) -> None:
         chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021), (B, "x_2021", 2021)])

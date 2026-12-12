@@ -854,7 +854,10 @@ class _Settings:
 
 
 def _download(href: str, target: Path) -> None:
-    """Fetch the COG at ``href`` (signed) to ``target``, through a partial file."""
+    """Fetch the COG at ``href`` (signed) to ``target``, through a partial file.
+
+    The file is kept only when its size matches the response's Content-Length.
+    """
     import requests
 
     part = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.part")
@@ -862,12 +865,16 @@ def _download(href: str, target: Path) -> None:
         try:
             with requests.get(land_cover.signed_href(href), stream=True, timeout=120) as resp:
                 resp.raise_for_status()
+                expected = int(resp.headers.get("Content-Length", -1))
                 with part.open("wb") as out:
                     for block in resp.iter_content(1 << 20):
                         out.write(block)
+            if expected >= 0 and part.stat().st_size != expected:
+                raise OSError(f"got {part.stat().st_size} of {expected} bytes")
             part.replace(target)
             return
         except (RequestException, OSError) as err:
+            part.unlink(missing_ok=True)
             if attempt == READ_ATTEMPTS - 1:
                 raise LandCoverTableError(f"Cannot download {href}: {err}") from err
             time.sleep(READ_BACKOFF_S * 2**attempt)
@@ -880,6 +887,8 @@ def _prefetch(tasks: list[_Task], cache_dir: Path, workers: int) -> None:
     hrefs = {t.href for t in tasks} | {h for t in tasks for u in t.units for h in u.other_hrefs}
     cache_dir.mkdir(parents=True, exist_ok=True)
     local = {h: cache_dir / h.split("?", 1)[0].rsplit("/", 1)[-1] for h in hrefs}
+    if len(set(local.values())) != len(local):
+        raise LandCoverTableError("Two IO maps have the same file name; cannot cache them")
     missing = [h for h, path in local.items() if not path.exists()]
     logger.info(f"Downloading {len(missing)} of {len(hrefs)} IO maps to {cache_dir}")
     with ThreadPoolExecutor(max(1, workers)) as pool:
