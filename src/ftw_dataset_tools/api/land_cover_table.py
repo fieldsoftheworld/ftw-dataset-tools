@@ -36,8 +36,10 @@ memory (measured 4.6 GB).
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import threading
 import time
 import warnings
 from contextlib import contextmanager, suppress
@@ -793,6 +795,7 @@ def land_cover_table(
     max_failed_tasks: int = MAX_FAILED_TASKS,
     on_progress: Callable[[int, int], None] | None = None,
     known_file: Path | str | None = None,
+    cache_dir: Path | str | None = None,
 ) -> LandCoverTableResult:
     """Write the IO land cover of every distinct (id, year) in a chips table to Parquet.
 
@@ -813,6 +816,9 @@ def land_cover_table(
         max_failed_tasks: Stop the run after tasks on this many different maps in a row
             read no chip (an outage), keeping the finished rows for the rerun.
         on_progress: Called with (keys done, total keys).
+        cache_dir: Download the IO maps the run needs to this folder first and read the local
+            copies (much faster than remote reads for a large table; a map already there is
+            reused, so keep the folder between runs).
         known_file: A chips table that already has land cover (a published root table):
             the (id, year) it has a ``landcover_year`` for are left out of this run.
 
@@ -822,7 +828,13 @@ def land_cover_table(
             tasks on ``max_failed_tasks`` different maps in a row fail. Rows finished before the error
             stay in the parts for the next run.
     """
-    settings = _Settings(workers, max(1, chips_per_read), rows_per_part, max_failed_tasks)
+    settings = _Settings(
+        workers,
+        max(1, chips_per_read),
+        rows_per_part,
+        max_failed_tasks,
+        Path(cache_dir).resolve() if cache_dir else None,
+    )
     manifest = _manifest(source)
     known = Path(known_file).resolve() if known_file else None
     with _open_run(
@@ -837,6 +849,45 @@ class _Settings:
     chips_per_read: int
     rows_per_part: int
     max_failed_tasks: int
+    cache_dir: Path | None = None
+    download_workers: int = 16
+
+
+def _download(href: str, target: Path) -> None:
+    """Fetch the COG at ``href`` (signed) to ``target``, through a partial file."""
+    import requests
+
+    part = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.part")
+    for attempt in range(READ_ATTEMPTS):
+        try:
+            with requests.get(land_cover.signed_href(href), stream=True, timeout=120) as resp:
+                resp.raise_for_status()
+                with part.open("wb") as out:
+                    for block in resp.iter_content(1 << 20):
+                        out.write(block)
+            part.replace(target)
+            return
+        except (RequestException, OSError) as err:
+            if attempt == READ_ATTEMPTS - 1:
+                raise LandCoverTableError(f"Cannot download {href}: {err}") from err
+            time.sleep(READ_BACKOFF_S * 2**attempt)
+
+
+def _prefetch(tasks: list[_Task], cache_dir: Path, workers: int) -> None:
+    """Download the maps ``tasks`` read that ``cache_dir`` lacks, then point the tasks at them."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    hrefs = {t.href for t in tasks} | {h for t in tasks for u in t.units for h in u.other_hrefs}
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    local = {h: cache_dir / h.split("?", 1)[0].rsplit("/", 1)[-1] for h in hrefs}
+    missing = [h for h, path in local.items() if not path.exists()]
+    logger.info(f"Downloading {len(missing)} of {len(hrefs)} IO maps to {cache_dir}")
+    with ThreadPoolExecutor(max(1, workers)) as pool:
+        list(pool.map(lambda h: _download(h, local[h]), missing))
+    for task in tasks:
+        task.href = str(local[task.href])
+        for unit in task.units:
+            unit.other_hrefs = tuple(str(local[h]) for h in unit.other_hrefs)
 
 
 def _execute(
@@ -857,6 +908,8 @@ def _execute(
     if years:
         index = _index(source or land_cover.IOLulcSource(sign=False), _index_bbox(run.con))
         tasks, no_map = _plan(years, chips, index, settings.chips_per_read)
+        if settings.cache_dir is not None:
+            _prefetch(tasks, settings.cache_dir, settings.download_workers)
         n_keys = sum(len(y) for y in years.values())
         logger.info(
             f"Reading IO land cover for {n_keys:,} keys ({len(chips):,} chips, "

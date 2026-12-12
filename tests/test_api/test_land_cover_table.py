@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import duckdb
 import geopandas as gpd
@@ -37,9 +37,6 @@ from tests.test_api.test_land_cover import (
     chip_polygon,
     write_tile,
 )
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 A, B = "ftw-33UXP0001", "ftw-33UXP0002"
 
@@ -206,6 +203,40 @@ class TestLandCoverTable:
         assert (result.keys_total, result.keys_with_land_cover, result.failures) == (3, 3, 0)
         assert result.failures_path is None
         assert not parts_dir_for(tmp_path / "lc.parquet").exists()
+
+    def test_cache_dir_downloads_the_maps_and_reads_them_locally(
+        self, tmp_path: Path, tile: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021), (B, "x_2021", 2021)])
+        fetched: list[str] = []
+
+        def fake_download(href: str, target: Path) -> None:
+            fetched.append(href)
+            target.write_bytes(Path(href).read_bytes())
+
+        monkeypatch.setattr(land_cover_table, "_download", fake_download)
+        cache = tmp_path / "cache"
+        source = LocalSource({"33U": {2021: str(tile)}})
+
+        run_table(chips, tmp_path / "lc.parquet", source=source, cache_dir=cache)
+        run_table(chips, tmp_path / "lc2.parquet", source=source, cache_dir=cache)
+
+        assert fetched == [str(tile)], "one download, reused by the second run"
+        assert [p.name for p in cache.iterdir()] == [tile.name]
+        assert read_output(tmp_path / "lc.parquet") == read_output(tmp_path / "lc2.parquet")
+        assert read_output(tmp_path / "lc.parquet")[(B, 2021)]["landcover_crops_pct"] == 100.0
+
+    def test_failed_download_is_an_error(self, tmp_path: Path, monkeypatch) -> None:
+        import requests
+
+        def refuse(*_args, **_kwargs):
+            raise requests.ConnectionError("down")
+
+        monkeypatch.setattr(requests, "get", refuse)
+        monkeypatch.setattr(land_cover, "signed_href", lambda href: href)
+
+        with pytest.raises(LandCoverTableError, match="Cannot download"):
+            land_cover_table._download("https://x/y/33U_2021.tif", tmp_path / "33U_2021.tif")
 
     def test_class_columns_sum_to_100(self, tmp_path: Path, tile: Path) -> None:
         chips = write_table(tmp_path / "chips.parquet", [(A, "x_2021", 2021), (B, "x_2021", 2021)])
