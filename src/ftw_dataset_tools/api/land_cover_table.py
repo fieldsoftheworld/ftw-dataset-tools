@@ -75,6 +75,8 @@ __all__ = [
     "CLASS_COLUMNS",
     "DEFAULT_WORKERS",
     "OUTPUT_COLUMNS",
+    "VALUE_COLUMNS",
+    "YEAR_FROM_DATASET",
     "LandCoverTableError",
     "LandCoverTableResult",
     "class_shares",
@@ -103,6 +105,8 @@ OUTPUT_COLUMNS = (
     *CLASS_COLUMNS,
     NODATA_COLUMN,
 )
+#: The columns a chips table gets: everything but the (id, year) key.
+VALUE_COLUMNS = OUTPUT_COLUMNS[2:]
 
 DEFAULT_WORKERS = 16
 CHIPS_PER_READ = 250
@@ -127,7 +131,8 @@ _IO_ERRORS = (RasterioError, CPLE_BaseError, OSError, RequestException, APIError
 
 _CODES = np.array(list(land_cover.IO_CLASSES), dtype=np.int64)
 _NAMES = tuple(land_cover.IO_CLASSES.values())
-_YEAR_FROM_DATASET = r"_(\d{4})$"
+#: ``at_2024``, and ``at_2024_background`` for a background collection.
+YEAR_FROM_DATASET = r"_(\d{4})(?:_background)?$"
 # GDAL retries the HTTP errors it knows are transient before we see them.
 _GDAL_ENV = {**land_cover.GDAL_ENV, "GDAL_HTTP_MAX_RETRY": "3", "GDAL_HTTP_RETRY_DELAY": "1"}
 
@@ -202,7 +207,7 @@ class _Chip:
 def _year_sql(columns: Sequence[str], year_col: str, dataset_col: str) -> str:
     """SQL for a row's year: the year column, else (also per row) the dataset's ``_YYYY``."""
     from_dataset = (
-        f"TRY_CAST(regexp_extract(\"{dataset_col}\", '{_YEAR_FROM_DATASET}', 1) AS INTEGER)"
+        f"TRY_CAST(regexp_extract(\"{dataset_col}\", '{YEAR_FROM_DATASET}', 1) AS INTEGER)"
     )
     if year_col in columns and dataset_col in columns:
         return f'COALESCE(TRY_CAST("{year_col}" AS INTEGER), {from_dataset})'
@@ -216,12 +221,37 @@ def _year_sql(columns: Sequence[str], year_col: str, dataset_col: str) -> str:
     )
 
 
+def _drop_known(
+    con: duckdb.DuckDBPyConnection, known: Path, id_col: str, year_col: str, dataset_col: str
+) -> None:
+    """Remove from ``keys`` those (id, year) that ``known`` has a ``landcover_year`` for."""
+    columns = parquet_columns(known)
+    if "landcover_year" not in columns:
+        raise LandCoverTableError(f"{known} has no landcover_year column")
+    year = _year_sql(columns, year_col, dataset_col)
+    con.execute(f"""
+        DELETE FROM keys WHERE (id, year) IN (
+            SELECT CAST("{id_col}" AS VARCHAR), {year}
+            FROM read_parquet('{sql_path(known)}') WHERE landcover_year IS NOT NULL)
+    """)
+    kept = con.execute("SELECT count(*) FROM keys").fetchone()[0]
+    logger.info(f"{kept:,} chip years are not in {known.name} with land cover")
+
+
 def _load_keys(
-    con: duckdb.DuckDBPyConnection, chips_path: Path, id_col: str, year_col: str, dataset_col: str
+    con: duckdb.DuckDBPyConnection,
+    chips_path: Path,
+    id_col: str,
+    year_col: str,
+    dataset_col: str,
+    known: Path | None = None,
 ) -> str:
     """Create the ``keys`` table (distinct id, year) and return the geometry column."""
     try:
-        return _read_keys(con, chips_path, id_col, year_col, dataset_col)
+        geom_col = _read_keys(con, chips_path, id_col, year_col, dataset_col)
+        if known is not None:
+            _drop_known(con, known, id_col, year_col, dataset_col)
+        return geom_col
     except ValueError as err:
         raise LandCoverTableError(str(err)) from err
     except (duckdb.Error, pa.ArrowException) as err:
@@ -730,6 +760,7 @@ def _open_run(
     dataset_col: str,
     resume: bool,
     manifest: dict,
+    known: Path | None = None,
 ) -> Iterator[_Run]:
     output_path = Path(output_file).resolve()
     parts_dir = parts_dir_for(output_path)
@@ -739,7 +770,7 @@ def _open_run(
     con = duckdb.connect(":memory:")
     try:
         ensure_spatial_loaded(con)
-        _load_keys(con, Path(chips_file).resolve(), id_col, year_col, dataset_col)
+        _load_keys(con, Path(chips_file).resolve(), id_col, year_col, dataset_col, known)
         total = con.execute("SELECT count(*) FROM keys").fetchone()[0]
         resumed = _done_keys(con, parts_dir)
         yield _Run(output_path, parts_dir, con, total, resumed)
@@ -761,6 +792,7 @@ def land_cover_table(
     resume: bool = True,
     max_failed_tasks: int = MAX_FAILED_TASKS,
     on_progress: Callable[[int, int], None] | None = None,
+    known_file: Path | str | None = None,
 ) -> LandCoverTableResult:
     """Write the IO land cover of every distinct (id, year) in a chips table to Parquet.
 
@@ -781,6 +813,8 @@ def land_cover_table(
         max_failed_tasks: Stop the run after tasks on this many different maps in a row
             read no chip (an outage), keeping the finished rows for the rerun.
         on_progress: Called with (keys done, total keys).
+        known_file: A chips table that already has land cover (a published root table):
+            the (id, year) it has a ``landcover_year`` for are left out of this run.
 
     Raises:
         LandCoverTableError: If the table lacks the columns or is not in lon/lat, the IO
@@ -790,7 +824,10 @@ def land_cover_table(
     """
     settings = _Settings(workers, max(1, chips_per_read), rows_per_part, max_failed_tasks)
     manifest = _manifest(source)
-    with _open_run(chips_file, output_file, id_col, year_col, dataset_col, resume, manifest) as run:
+    known = Path(known_file).resolve() if known_file else None
+    with _open_run(
+        chips_file, output_file, id_col, year_col, dataset_col, resume, manifest, known
+    ) as run:
         return _execute(run, source, settings, on_progress)
 
 

@@ -8,6 +8,7 @@ import duckdb
 import pytest
 from click.testing import CliRunner
 
+from ftw_dataset_tools.api import chips_table
 from ftw_dataset_tools.cli import cli
 from tests.test_api.test_chips_table import AA, BB, STAGED_ROWS, World, write_previous
 
@@ -125,3 +126,28 @@ def test_chips_table_needs_previous(world: World) -> None:
     )
     assert result.exit_code == 2
     assert "--previous" in result.output
+
+
+def test_chips_table_land_cover_option(world: World, tmp_path: Path) -> None:
+    sidecar = tmp_path / "lc.parquet"
+    duckdb.sql(
+        "COPY (SELECT 'ftw-33TUN0000' AS id, 2021 AS year, 2021 AS landcover_year, "
+        "true AS landcover_year_exact, 'Trees' AS landcover_dominant, "
+        + ", ".join(f"1.0 AS {c}" for c in chips_table._LAND_COVER[3:])
+        + f") TO '{sidecar}' (FORMAT parquet)"
+    )
+    result = CliRunner().invoke(cli, _args(world, "--land-cover", str(sidecar)))
+    assert result.exit_code == 0, result.output
+    out = world.root / "out" / "chips.parquet"
+    got = duckdb.sql(
+        f"SELECT dataset, landcover_dominant FROM '{out}' WHERE id = 'ftw-33TUN0000' ORDER BY 1"
+    ).fetchall()
+    assert got == [("aa_2021", "Trees"), ("bb_2022", None)]
+
+
+def test_chips_table_bad_land_cover_is_a_click_error(world: World, tmp_path: Path) -> None:
+    bad = tmp_path / "bad.parquet"
+    bad.write_text("x")
+    result = CliRunner().invoke(cli, _args(world, "--land-cover", str(bad)))
+    assert result.exit_code == 1
+    assert "land cover file" in result.output

@@ -289,7 +289,7 @@ class TestLandCoverTable:
     def test_year_from_the_dataset_name(self, tmp_path: Path, tile: Path) -> None:
         path = tmp_path / "chips.parquet"
         gpd.GeoDataFrame(
-            {"id": [A, A], "dataset": ["at_2021", "es_po_2022"]},
+            {"id": [A, A], "dataset": ["at_2021_background", "es_po_2022"]},
             geometry=[chip_polygon(0, 0, 70, 100)] * 2,
             crs="EPSG:4326",
         ).to_parquet(path)

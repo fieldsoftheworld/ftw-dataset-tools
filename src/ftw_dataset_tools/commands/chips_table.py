@@ -60,6 +60,15 @@ def _parse_groups(values: tuple[str, ...]) -> dict[str, str]:
     help="CSV with dataset and id columns: chips that may go with their frozen splits, "
     "while every other chip of their datasets must stay.",
 )
+@click.option(
+    "--land-cover",
+    "land_cover",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Output of ftwd chips-land-cover: its Impact Observatory land-cover columns, "
+    "joined by chip id and the dataset's year, win over those of --previous (which a "
+    "build carries over otherwise).",
+)
 @click.option("--out", required=True, type=click.Path(dir_okay=False, path_type=Path))
 @click.option("--workers", type=click.IntRange(min=1), default=8, show_default=True)
 def chips_table(
@@ -70,6 +79,7 @@ def chips_table(
     previous: str,
     drop: tuple[str, ...],
     drop_chips_file: Path | None,
+    land_cover: Path | None,
     out: Path,
     workers: int,
 ) -> None:
@@ -96,7 +106,13 @@ def chips_table(
         drop_chips = read_drop_chips(drop_chips_file) if drop_chips_file else None
         inputs = resolve_inputs(catalog_json, data_base_url, local_dirs, _parse_groups(groups))
         rows = build_chips_table(
-            inputs, out, previous, drop=drop, workers=workers, drop_chips=drop_chips
+            inputs,
+            out,
+            previous,
+            drop=drop,
+            workers=workers,
+            drop_chips=drop_chips,
+            land_cover=land_cover,
         )
     except (ChipsTableError, OSError) as err:
         raise click.ClickException(str(err)) from err
