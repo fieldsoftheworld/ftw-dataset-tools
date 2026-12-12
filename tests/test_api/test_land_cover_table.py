@@ -219,6 +219,7 @@ class TestLandCoverTable:
         source = LocalSource({"33U": {2021: str(tile)}})
 
         run_table(chips, tmp_path / "lc.parquet", source=source, cache_dir=cache)
+        tile.unlink()  # the second run must read the cached copy
         run_table(chips, tmp_path / "lc2.parquet", source=source, cache_dir=cache)
 
         assert fetched == [str(tile)], "one download, reused by the second run"

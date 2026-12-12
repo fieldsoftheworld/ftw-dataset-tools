@@ -865,7 +865,13 @@ def _download(href: str, target: Path) -> None:
         try:
             with requests.get(land_cover.signed_href(href), stream=True, timeout=120) as resp:
                 resp.raise_for_status()
-                expected = int(resp.headers.get("Content-Length", -1))
+                length = resp.headers.get("Content-Length", "")
+                # A compressed body's length is not the decoded size.
+                expected = (
+                    int(length)
+                    if length.isdigit() and not resp.headers.get("Content-Encoding")
+                    else -1
+                )
                 with part.open("wb") as out:
                     for block in resp.iter_content(1 << 20):
                         out.write(block)
@@ -874,10 +880,11 @@ def _download(href: str, target: Path) -> None:
             part.replace(target)
             return
         except (RequestException, OSError) as err:
-            part.unlink(missing_ok=True)
             if attempt == READ_ATTEMPTS - 1:
                 raise LandCoverTableError(f"Cannot download {href}: {err}") from err
             time.sleep(READ_BACKOFF_S * 2**attempt)
+        finally:
+            part.unlink(missing_ok=True)
 
 
 def _prefetch(tasks: list[_Task], cache_dir: Path, workers: int) -> None:
