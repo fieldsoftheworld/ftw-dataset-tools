@@ -29,6 +29,12 @@ filters on ``dataset`` skips most row groups. Columns, in order:
     fewer than three admin2 units to balance. Frozen once published (see
     :func:`admin2_splits`).
 
+- ``landcover_year``, ``landcover_year_exact``, ``landcover_dominant``,
+  ``landcover_<class>_pct`` and ``landcover_nodata_pct``: the Impact Observatory 10 m
+  annual land-cover shares of the chip (see :mod:`land_cover_table`), context for error
+  analysis and not labels. Each is read from the ``land_cover`` file of
+  :func:`build_chips_table` by (id, dataset year), else carried from the previous table by
+  (id, dataset year), else null.
 - ``geometry`` and ``bbox``.
 
 The frozen columns exist nowhere else once the per-dataset files stop carrying ``split``,
@@ -53,6 +59,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 
+from ftw_dataset_tools.api import land_cover_table
 from ftw_dataset_tools.api.blocks import block_scores, chip_block_ids, mgrs_squares
 from ftw_dataset_tools.api.geo import configure_source_coop_s3, ensure_spatial_loaded, sql_path
 from ftw_dataset_tools.api.logging_config import get_logger
@@ -110,6 +117,13 @@ _PREVIOUS_COLUMNS = (
     "split_admin2_v1",
 )
 _PREVIOUS_REQUIRED = _PREVIOUS_COLUMNS[:6]
+_LAND_COVER = land_cover_table.VALUE_COLUMNS
+_LC_TYPES = {
+    "landcover_year": "INTEGER",
+    "landcover_year_exact": "BOOLEAN",
+    "landcover_dominant": "VARCHAR",
+    **dict.fromkeys(_LAND_COVER[3:], "DOUBLE"),
+}
 # license_category, most to least permissive. The first three are open: any use, including
 # commercial, with at most attribution or share-alike.
 LICENSE_CATEGORIES = (
@@ -532,7 +546,8 @@ def _load_previous(con: duckdb.DuckDBPyConnection, previous: str) -> None:
         raise ChipsTableError(
             f"can't read the previous table {previous}: it has no {', '.join(missing)}"
         )
-    select = ", ".join(f'"{c}"' for c in _PREVIOUS_COLUMNS if c in cols)
+    carried = _PREVIOUS_COLUMNS + (_LAND_COVER if "landcover_year" in cols else ())
+    select = ", ".join(f'"{c}"' for c in carried if c in cols)
     con.execute(f"CREATE TABLE published AS SELECT {select} FROM read_parquet({_sql(previous)})")
     old_ids = pd.Series(list(RENAMED_CHIPS.values()))
     new_ids = pd.Series(list(RENAMED_CHIPS))
@@ -904,11 +919,70 @@ _FINAL_SELECT = """
            r.license, r.license_url, r.license_category, r.presence_only, r.background,
            r.split_legacy, r.split_predefined, h.split_hash_v1,
            a.unit_admin2_v1, a.split_admin2_v1,
+           {land_cover},
            r.geometry, r.bbox
     FROM rows r JOIN sizes s USING (dataset)
     JOIN hashed h ON h.id = r.id AND h.km_size = s.km_size
     JOIN admin2 a ON a.id = r.id
+    LEFT JOIN lc_new n ON n.id = r.id AND n.year = {year}
+    LEFT JOIN lc_old o ON o.id = r.id AND o.year = {year}
     ORDER BY r."group", r.dataset, r.id"""
+
+
+def _load_land_cover(con: duckdb.DuckDBPyConnection, land_cover: Path | str | None) -> None:
+    """Tables ``lc_new`` (the ``land_cover`` file, by id and year) and ``lc_old`` (the
+    previous table's columns, by dataset and id), empty when there is no such source."""
+    shape = ", ".join(f'NULL::{t} AS "{c}"' for c, t in _LC_TYPES.items())
+    if land_cover is None:
+        con.execute(
+            f"CREATE TABLE lc_new AS SELECT NULL::VARCHAR AS id, NULL::INTEGER AS year, {shape} WHERE false"
+        )
+    else:
+        try:
+            cols = _columns(con, str(land_cover))
+            missing = [c for c in ("id", "year", *_LAND_COVER) if c not in cols]
+            if missing:
+                raise ChipsTableError(f"{land_cover} has no {', '.join(missing)}")
+            select = ", ".join(
+                f'"{c}"::{_LC_TYPES[c]} AS "{c}"' if c in _LC_TYPES else f'"{c}"'
+                for c in ("id", "year", *_LAND_COVER)
+            )
+            con.execute(
+                f"CREATE TABLE lc_new AS SELECT {select} FROM read_parquet({_sql(str(land_cover))})"
+            )
+        except duckdb.Error as err:
+            raise ChipsTableError(f"can't read the land cover file {land_cover}: {err}") from err
+        dup = con.execute(
+            "SELECT id, year FROM lc_new GROUP BY id, year HAVING count(*) > 1 LIMIT 1"
+        ).fetchone()
+        if dup:
+            raise ChipsTableError(f"{land_cover} has more than one row for {dup[0]} in {dup[1]}")
+    have = _table_columns(con, "published")
+    old = tuple(c for c in _LAND_COVER if c in have) if "landcover_year" in have else ()
+    kept = ", ".join(
+        f'any_value("{c}") AS "{c}"' if c in old else f'NULL::{_LC_TYPES[c]} AS "{c}"'
+        for c in _LAND_COVER
+    )
+    year = (
+        f"TRY_CAST(regexp_extract(dataset, '{land_cover_table.YEAR_FROM_DATASET}', 1) AS INTEGER)"
+    )
+    where = "WHERE landcover_year IS NOT NULL" if old else "WHERE false"
+    con.execute(
+        f"CREATE TABLE lc_old AS SELECT id, {year} AS year, {kept} FROM published {where} "
+        "GROUP BY id, year"
+    )
+
+
+def _table_columns(con: duckdb.DuckDBPyConnection, table: str) -> set[str]:
+    return {r[0] for r in con.execute(f"DESCRIBE {table}").fetchall()}
+
+
+def _land_cover_select() -> str:
+    """Each land-cover column: the new file's value when it has a map for the chip, else the previous table's."""
+    return ", ".join(
+        f'CASE WHEN n.landcover_year IS NOT NULL THEN n."{c}" ELSE o."{c}" END AS "{c}"'
+        for c in _LAND_COVER
+    )
 
 
 def _assemble(
@@ -918,6 +992,7 @@ def _assemble(
     previous: str,
     drop: set[str],
     drop_chips: Mapping[str, Collection[str]],
+    land_cover: Path | str | None = None,
 ) -> None:
     """Load the per-dataset parts, carry and check the splits, and add the derived tables."""
     files = ", ".join(_sql(str(p)) for p in parts)
@@ -930,21 +1005,32 @@ def _assemble(
     con.execute("CREATE TABLE prev_hash AS SELECT dataset, id, block, split_hash_v1 FROM published")
     check_hash_unchanged(con)
     _admin2_table(con, previous)
+    _load_land_cover(con, land_cover)
 
 
 def _write(con: duckdb.DuckDBPyConnection, joined: Path, out: Path) -> int:
     import geoparquet_io as gpio
 
     admin = ", ".join(f"r.{c}" for c in ADMIN_COLUMNS)
-    con.execute(
-        f"COPY ({_FINAL_SELECT.format(admin=admin)}) TO {_sql(str(joined))} (FORMAT parquet)"
+    year = (
+        f"TRY_CAST(regexp_extract(r.dataset, '{land_cover_table.YEAR_FROM_DATASET}', 1) AS INTEGER)"
     )
+    select = _FINAL_SELECT.format(admin=admin, land_cover=_land_cover_select(), year=year)
+    con.execute(f"COPY ({select}) TO {_sql(str(joined))} (FORMAT parquet)")
     gpio.read(str(joined)).write(str(out))
     written = con.execute(f"SELECT count(*) FROM read_parquet({_sql(str(out))})").fetchone()[0]
     expected = con.execute("SELECT count(*) FROM rows").fetchone()[0]
     if written != expected:
         out.unlink()
         raise ChipsTableError(f"wrote {written:,} rows from {expected:,} chips")
+    missing = con.execute(
+        f"SELECT count(*) FROM read_parquet({_sql(str(out))}) WHERE landcover_year IS NULL"
+    ).fetchone()[0]
+    if missing:
+        logger.warning(
+            f"{missing:,} of {written:,} chips have no land cover (new, or in no IO map); "
+            "run chips-land-cover with --known on this table and build again with --land-cover"
+        )
     return written
 
 
@@ -992,6 +1078,7 @@ def build_chips_table(
     drop: Iterable[str] = (),
     workers: int = 8,
     drop_chips: Mapping[str, Collection[str]] | None = None,
+    land_cover: Path | str | None = None,
 ) -> int:
     """Write the table to ``out``, carrying frozen splits from ``previous``; the number of rows.
 
@@ -1000,6 +1087,8 @@ def build_chips_table(
     out entirely, or chips a rebuild no longer has. ``drop_chips`` (``{dataset: ids}``,
     see :func:`read_drop_chips`) allows exactly those chips of a dataset to go with their
     frozen splits, so a partial update that drops a few chips cannot lose any other.
+    ``land_cover`` is a file from :func:`land_cover_table.land_cover_table`; its rows
+    win over the land-cover columns carried from ``previous``.
     """
     inputs = _keep_predefined(inputs, str(previous), frozenset(drop))
     _install_extensions([item.chips for item in inputs] + [str(previous)])
@@ -1011,7 +1100,7 @@ def build_chips_table(
             list(pool.map(_read_dataset, inputs, parts))
         con = _connect(str(previous))
         try:
-            _assemble(con, parts, inputs, str(previous), set(drop), drop_chips or {})
+            _assemble(con, parts, inputs, str(previous), set(drop), drop_chips or {}, land_cover)
             return _write(con, Path(tmp) / "joined.parquet", out)
         finally:
             con.close()

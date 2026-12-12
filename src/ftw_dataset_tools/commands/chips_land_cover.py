@@ -40,6 +40,24 @@ from ftw_dataset_tools.api.imagery.parallel import MAX_WORKERS
     show_default=True,
     help="Skip the keys an earlier run into OUTPUT_FILE finished.",
 )
+@click.option(
+    "--known",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help=(
+        "A chips table that already has landcover_* columns (the published root table): "
+        "the chip years it has values for are skipped, so only new chips are read."
+    ),
+)
+@click.option(
+    "--cache-dir",
+    type=click.Path(file_okay=False),
+    default=None,
+    help=(
+        "Download the IO maps the run needs to this folder first and read the local copies. "
+        "Faster than remote reads for a large table; maps already there are reused."
+    ),
+)
 def chips_land_cover_cmd(
     chips_file: str,
     output_file: str,
@@ -49,6 +67,8 @@ def chips_land_cover_cmd(
     workers: int,
     max_failed_tasks: int,
     resume: bool,
+    known: str | None,
+    cache_dir: str | None,
 ) -> None:
     """Write the Impact Observatory land cover of every chip and year in a chips table.
 
@@ -87,6 +107,8 @@ def chips_land_cover_cmd(
                 dataset_col=dataset_col,
                 workers=workers,
                 resume=resume,
+                known_file=known,
+                cache_dir=cache_dir,
                 max_failed_tasks=max_failed_tasks,
                 on_progress=progress,
             )

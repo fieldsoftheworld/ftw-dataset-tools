@@ -252,6 +252,8 @@ def signed_href(href: str) -> str:
     Signatures are cached and renewed shortly before they expire, so this is cheap to
     call before every open. An href that is already signed is returned unchanged.
     """
+    if not href.startswith(("http://", "https://")):
+        return href  # a local copy (see land_cover_table's cache_dir)
     import planetary_computer
 
     return planetary_computer.sign_url(href)

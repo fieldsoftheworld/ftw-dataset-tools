@@ -291,6 +291,7 @@ def test_build_columns_order_and_geoparquet(later: Path) -> None:
         "split_hash_v1",
         "unit_admin2_v1",
         "split_admin2_v1",
+        *chips_table._LAND_COVER,
         "geometry",
         "bbox",
     ]
@@ -1041,3 +1042,155 @@ def test_admin2_ocean_chip_named_after_the_nearest_unit_takes_its_split() -> Non
     assert out.loc["s0001", "split"] == "val"
     # Unnamed, it would be a block of no country instead.
     assert out.loc["s0002", "unit"] == "|block:s000"
+
+
+# --------------------------------------------------------------------------- #
+# Land cover columns
+# --------------------------------------------------------------------------- #
+
+LC = chips_table._LAND_COVER
+
+
+def write_land_cover(path: Path, rows: list[tuple[str, int, int | None, float | None]]) -> Path:
+    """(id, year, landcover_year, trees share): a sidecar as ftwd chips-land-cover writes it."""
+    con = duckdb.connect()
+    values = ", ".join(
+        f"('{i}', {y}, {ly if ly is not None else 'NULL'}, {t if t is not None else 'NULL'})"
+        for i, y, ly, t in rows
+    )
+    exprs = ", ".join(
+        {
+            "landcover_year": "ly",
+            "landcover_year_exact": "ly = y",
+            "landcover_dominant": "CASE WHEN ly IS NULL THEN NULL ELSE 'Trees' END",
+            "landcover_trees_pct": "t",
+        }.get(c, "CASE WHEN ly IS NULL THEN NULL ELSE 0.0 END")
+        + f' AS "{c}"'
+        for c in LC
+    )
+    con.execute(
+        f"COPY (SELECT id, y AS year, {exprs} FROM (VALUES {values}) v(id, y, ly, t)) "
+        f"TO '{path}' (FORMAT parquet)"
+    )
+    con.close()
+    return path
+
+
+def land_cover_of(table_path: Path) -> dict[tuple[str, str], tuple]:
+    con = duckdb.connect()
+    rows = con.execute(
+        f"SELECT dataset, id, landcover_year, landcover_year_exact, landcover_trees_pct "
+        f"FROM read_parquet('{table_path}')"
+    ).fetchall()
+    con.close()
+    return {(r[0], r[1]): r[2:] for r in rows}
+
+
+def build_with(world: World, land_cover: Path | None, previous: Path, local=(), groups=None):
+    out = world.root / "lc.parquet"
+    build_chips_table(world.inputs(local, groups), out, previous, workers=2, land_cover=land_cover)
+    return out
+
+
+def test_land_cover_columns_join_by_id_and_dataset_year(world: World) -> None:
+    sidecar = write_land_cover(
+        world.root / "lc_in.parquet",
+        [
+            (SHARED, 2021, 2021, 40.0),
+            (SHARED, 2022, 2022, 55.5),
+            ("ftw-33TUN0002", 2021, 2021, 1.0),
+        ],
+    )
+    out = build_with(world, sidecar, world.root / "boot.parquet")
+    lc = land_cover_of(out)
+    assert lc[("aa_2021", SHARED)] == (2021, True, 40.0)
+    assert lc[("bb_2022", SHARED)] == (2022, True, 55.5), "the dataset's own year picks the row"
+    assert lc[("aa_2021", "ftw-33TUN0602")] == (None, None, None), "no row: null"
+    cols = [r[0] for r in duckdb.connect().execute(f"DESCRIBE SELECT * FROM '{out}'").fetchall()]
+    assert cols[cols.index("split_admin2_v1") + 1 : cols.index("geometry")] == list(LC)
+
+
+def test_land_cover_is_carried_from_the_previous_table(world: World, tmp_path: Path) -> None:
+    sidecar = write_land_cover(tmp_path / "in.parquet", [(SHARED, 2021, 2020, 9.0)])
+    first = build_with(world, sidecar, world.root / "boot.parquet")
+    again = world.build(first, name="again")
+    lc = land_cover_of(again)
+    assert lc[("aa_2021", SHARED)] == (2020, False, 9.0), "kept without a sidecar"
+    newer = write_land_cover(tmp_path / "new.parquet", [(SHARED, 2021, 2021, 3.0)])
+    third = build_with(world, newer, first)
+    assert land_cover_of(third)[("aa_2021", SHARED)] == (2021, True, 3.0), "the sidecar wins"
+
+
+def test_background_dataset_takes_the_year_from_its_name(world: World) -> None:
+    world.local(
+        "aa_2021_background", [("ftw-33TUN0200", "train")], split_type=None, background=True
+    )
+    sidecar = write_land_cover(world.root / "in.parquet", [("ftw-33TUN0200", 2021, 2021, 7.0)])
+    out = build_with(
+        world,
+        sidecar,
+        world.root / "boot.parquet",
+        ("aa_2021_background",),
+        {"aa_2021_background": "background"},
+    )
+    assert land_cover_of(out)[("aa_2021_background", "ftw-33TUN0200")] == (2021, True, 7.0)
+
+
+def test_land_cover_file_without_columns_is_refused(world: World, tmp_path: Path) -> None:
+    thin = tmp_path / "thin.parquet"
+    rewrite_previous(
+        write_land_cover(tmp_path / "in.parquet", [(SHARED, 2021, 2021, 1.0)]),
+        thin,
+        "id, year",
+    )
+    with pytest.raises(ChipsTableError, match="has no landcover_year"):
+        build_with(world, thin, world.root / "boot.parquet")
+
+
+def test_land_cover_file_with_a_duplicate_key_is_refused(world: World, tmp_path: Path) -> None:
+    dup = write_land_cover(tmp_path / "d.parquet", [(SHARED, 2021, 2021, 1.0)] * 2)
+    with pytest.raises(ChipsTableError, match="more than one row"):
+        build_with(world, dup, world.root / "boot.parquet")
+
+
+def test_unreadable_land_cover_file_is_refused(world: World, tmp_path: Path) -> None:
+    bad = tmp_path / "bad.parquet"
+    bad.write_text("not parquet")
+    with pytest.raises(ChipsTableError, match="can't read the land cover file"):
+        build_with(world, bad, world.root / "boot.parquet")
+
+
+def test_warns_about_chips_without_land_cover(world: World, caplog) -> None:
+    with caplog.at_level(logging.WARNING):
+        world.build(world.root / "boot.parquet")
+    assert "5 of 5 chips have no land cover" in caplog.text
+
+
+def test_carry_covers_a_chip_new_to_a_dataset_in_a_known_year(world: World, tmp_path: Path) -> None:
+    # SHARED has values in aa_2021; a dataset new in 2021 with the same id gets them too,
+    # as chips-land-cover --known would skip that (id, year).
+    sidecar = write_land_cover(tmp_path / "in.parquet", [(SHARED, 2021, 2021, 5.0)])
+    first = build_with(world, sidecar, world.root / "boot.parquet")
+    world.write_catalog(
+        {"aa_2021": ("zz", "block3x3"), "bb_2022": ("bb", "predefined"), "cc_2021": ("cc", None)}
+    )
+    world.local("cc_2021", [(SHARED, "train")], split_type=None)
+    out = build_with(world, None, first, ("cc_2021",), {"cc_2021": "cc"})
+    assert land_cover_of(out)[("cc_2021", SHARED)] == (2021, True, 5.0)
+
+
+def test_empty_land_cover_row_does_not_wipe_carried_values(world: World, tmp_path: Path) -> None:
+    sidecar = write_land_cover(tmp_path / "in.parquet", [(SHARED, 2021, 2021, 5.0)])
+    first = build_with(world, sidecar, world.root / "boot.parquet")
+    empty = write_land_cover(tmp_path / "empty.parquet", [(SHARED, 2021, None, None)])
+    out = build_with(world, empty, first)
+    assert land_cover_of(out)[("aa_2021", SHARED)] == (2021, True, 5.0)
+
+
+def test_previous_null_land_cover_is_filled_by_the_file(world: World, tmp_path: Path) -> None:
+    empty = write_land_cover(tmp_path / "empty.parquet", [(SHARED, 2021, None, None)])
+    first = build_with(world, empty, world.root / "boot.parquet")
+    assert land_cover_of(first)[("aa_2021", SHARED)] == (None, None, None)
+    filled = write_land_cover(tmp_path / "filled.parquet", [(SHARED, 2021, 2021, 8.0)])
+    out = build_with(world, filled, first)
+    assert land_cover_of(out)[("aa_2021", SHARED)] == (2021, True, 8.0)

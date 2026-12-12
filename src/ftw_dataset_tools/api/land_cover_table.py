@@ -36,8 +36,10 @@ memory (measured 4.6 GB).
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import threading
 import time
 import warnings
 from contextlib import contextmanager, suppress
@@ -75,6 +77,8 @@ __all__ = [
     "CLASS_COLUMNS",
     "DEFAULT_WORKERS",
     "OUTPUT_COLUMNS",
+    "VALUE_COLUMNS",
+    "YEAR_FROM_DATASET",
     "LandCoverTableError",
     "LandCoverTableResult",
     "class_shares",
@@ -103,6 +107,8 @@ OUTPUT_COLUMNS = (
     *CLASS_COLUMNS,
     NODATA_COLUMN,
 )
+#: The columns a chips table gets: everything but the (id, year) key.
+VALUE_COLUMNS = OUTPUT_COLUMNS[2:]
 
 DEFAULT_WORKERS = 16
 CHIPS_PER_READ = 250
@@ -127,7 +133,8 @@ _IO_ERRORS = (RasterioError, CPLE_BaseError, OSError, RequestException, APIError
 
 _CODES = np.array(list(land_cover.IO_CLASSES), dtype=np.int64)
 _NAMES = tuple(land_cover.IO_CLASSES.values())
-_YEAR_FROM_DATASET = r"_(\d{4})$"
+#: ``at_2024``, and ``at_2024_background`` for a background collection.
+YEAR_FROM_DATASET = r"_(\d{4})(?:_background)?$"
 # GDAL retries the HTTP errors it knows are transient before we see them.
 _GDAL_ENV = {**land_cover.GDAL_ENV, "GDAL_HTTP_MAX_RETRY": "3", "GDAL_HTTP_RETRY_DELAY": "1"}
 
@@ -202,7 +209,7 @@ class _Chip:
 def _year_sql(columns: Sequence[str], year_col: str, dataset_col: str) -> str:
     """SQL for a row's year: the year column, else (also per row) the dataset's ``_YYYY``."""
     from_dataset = (
-        f"TRY_CAST(regexp_extract(\"{dataset_col}\", '{_YEAR_FROM_DATASET}', 1) AS INTEGER)"
+        f"TRY_CAST(regexp_extract(\"{dataset_col}\", '{YEAR_FROM_DATASET}', 1) AS INTEGER)"
     )
     if year_col in columns and dataset_col in columns:
         return f'COALESCE(TRY_CAST("{year_col}" AS INTEGER), {from_dataset})'
@@ -216,12 +223,37 @@ def _year_sql(columns: Sequence[str], year_col: str, dataset_col: str) -> str:
     )
 
 
+def _drop_known(
+    con: duckdb.DuckDBPyConnection, known: Path, id_col: str, year_col: str, dataset_col: str
+) -> None:
+    """Remove from ``keys`` those (id, year) that ``known`` has a ``landcover_year`` for."""
+    columns = parquet_columns(known)
+    if "landcover_year" not in columns:
+        raise LandCoverTableError(f"{known} has no landcover_year column")
+    year = _year_sql(columns, year_col, dataset_col)
+    con.execute(f"""
+        DELETE FROM keys WHERE (id, year) IN (
+            SELECT CAST("{id_col}" AS VARCHAR), {year}
+            FROM read_parquet('{sql_path(known)}') WHERE landcover_year IS NOT NULL)
+    """)
+    kept = con.execute("SELECT count(*) FROM keys").fetchone()[0]
+    logger.info(f"{kept:,} chip years are not in {known.name} with land cover")
+
+
 def _load_keys(
-    con: duckdb.DuckDBPyConnection, chips_path: Path, id_col: str, year_col: str, dataset_col: str
+    con: duckdb.DuckDBPyConnection,
+    chips_path: Path,
+    id_col: str,
+    year_col: str,
+    dataset_col: str,
+    known: Path | None = None,
 ) -> str:
     """Create the ``keys`` table (distinct id, year) and return the geometry column."""
     try:
-        return _read_keys(con, chips_path, id_col, year_col, dataset_col)
+        geom_col = _read_keys(con, chips_path, id_col, year_col, dataset_col)
+        if known is not None:
+            _drop_known(con, known, id_col, year_col, dataset_col)
+        return geom_col
     except ValueError as err:
         raise LandCoverTableError(str(err)) from err
     except (duckdb.Error, pa.ArrowException) as err:
@@ -730,6 +762,7 @@ def _open_run(
     dataset_col: str,
     resume: bool,
     manifest: dict,
+    known: Path | None = None,
 ) -> Iterator[_Run]:
     output_path = Path(output_file).resolve()
     parts_dir = parts_dir_for(output_path)
@@ -739,7 +772,7 @@ def _open_run(
     con = duckdb.connect(":memory:")
     try:
         ensure_spatial_loaded(con)
-        _load_keys(con, Path(chips_file).resolve(), id_col, year_col, dataset_col)
+        _load_keys(con, Path(chips_file).resolve(), id_col, year_col, dataset_col, known)
         total = con.execute("SELECT count(*) FROM keys").fetchone()[0]
         resumed = _done_keys(con, parts_dir)
         yield _Run(output_path, parts_dir, con, total, resumed)
@@ -761,6 +794,8 @@ def land_cover_table(
     resume: bool = True,
     max_failed_tasks: int = MAX_FAILED_TASKS,
     on_progress: Callable[[int, int], None] | None = None,
+    known_file: Path | str | None = None,
+    cache_dir: Path | str | None = None,
 ) -> LandCoverTableResult:
     """Write the IO land cover of every distinct (id, year) in a chips table to Parquet.
 
@@ -781,6 +816,11 @@ def land_cover_table(
         max_failed_tasks: Stop the run after tasks on this many different maps in a row
             read no chip (an outage), keeping the finished rows for the rerun.
         on_progress: Called with (keys done, total keys).
+        cache_dir: Download the IO maps the run needs to this folder first and read the local
+            copies (much faster than remote reads for a large table; a map already there is
+            reused, so keep the folder between runs).
+        known_file: A chips table that already has land cover (a published root table):
+            the (id, year) it has a ``landcover_year`` for are left out of this run.
 
     Raises:
         LandCoverTableError: If the table lacks the columns or is not in lon/lat, the IO
@@ -788,9 +828,18 @@ def land_cover_table(
             tasks on ``max_failed_tasks`` different maps in a row fail. Rows finished before the error
             stay in the parts for the next run.
     """
-    settings = _Settings(workers, max(1, chips_per_read), rows_per_part, max_failed_tasks)
+    settings = _Settings(
+        workers,
+        max(1, chips_per_read),
+        rows_per_part,
+        max_failed_tasks,
+        Path(cache_dir).resolve() if cache_dir else None,
+    )
     manifest = _manifest(source)
-    with _open_run(chips_file, output_file, id_col, year_col, dataset_col, resume, manifest) as run:
+    known = Path(known_file).resolve() if known_file else None
+    with _open_run(
+        chips_file, output_file, id_col, year_col, dataset_col, resume, manifest, known
+    ) as run:
         return _execute(run, source, settings, on_progress)
 
 
@@ -800,6 +849,61 @@ class _Settings:
     chips_per_read: int
     rows_per_part: int
     max_failed_tasks: int
+    cache_dir: Path | None = None
+    download_workers: int = 16
+
+
+def _download(href: str, target: Path) -> None:
+    """Fetch the COG at ``href`` (signed) to ``target``, through a partial file.
+
+    The file is kept only when its size matches the response's Content-Length.
+    """
+    import requests
+
+    part = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.part")
+    for attempt in range(READ_ATTEMPTS):
+        try:
+            with requests.get(land_cover.signed_href(href), stream=True, timeout=120) as resp:
+                resp.raise_for_status()
+                length = resp.headers.get("Content-Length", "")
+                # A compressed body's length is not the decoded size.
+                expected = (
+                    int(length)
+                    if length.isdigit() and not resp.headers.get("Content-Encoding")
+                    else -1
+                )
+                with part.open("wb") as out:
+                    for block in resp.iter_content(1 << 20):
+                        out.write(block)
+            if expected >= 0 and part.stat().st_size != expected:
+                raise OSError(f"got {part.stat().st_size} of {expected} bytes")
+            part.replace(target)
+            return
+        except (RequestException, OSError) as err:
+            if attempt == READ_ATTEMPTS - 1:
+                raise LandCoverTableError(f"Cannot download {href}: {err}") from err
+            time.sleep(READ_BACKOFF_S * 2**attempt)
+        finally:
+            part.unlink(missing_ok=True)
+
+
+def _prefetch(tasks: list[_Task], cache_dir: Path, workers: int) -> None:
+    """Download the maps ``tasks`` read that ``cache_dir`` lacks, then point the tasks at them."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    hrefs = {t.href for t in tasks} | {h for t in tasks for u in t.units for h in u.other_hrefs}
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    local = {h: cache_dir / h.split("?", 1)[0].rsplit("/", 1)[-1] for h in hrefs}
+    if len(set(local.values())) != len(local):
+        raise LandCoverTableError("Two IO maps have the same file name; cannot cache them")
+    missing = [h for h, path in local.items() if not path.exists()]
+    logger.info(f"Downloading {len(missing)} of {len(hrefs)} IO maps to {cache_dir}")
+    with ThreadPoolExecutor(max(1, workers)) as pool:
+        list(pool.map(lambda h: _download(h, local[h]), missing))
+    for task in tasks:
+        task.href = str(local[task.href])
+        for unit in task.units:
+            unit.other_hrefs = tuple(str(local[h]) for h in unit.other_hrefs)
 
 
 def _execute(
@@ -820,6 +924,8 @@ def _execute(
     if years:
         index = _index(source or land_cover.IOLulcSource(sign=False), _index_bbox(run.con))
         tasks, no_map = _plan(years, chips, index, settings.chips_per_read)
+        if settings.cache_dir is not None:
+            _prefetch(tasks, settings.cache_dir, settings.download_workers)
         n_keys = sum(len(y) for y in years.values())
         logger.info(
             f"Reading IO land cover for {n_keys:,} keys ({len(chips):,} chips, "
