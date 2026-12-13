@@ -797,6 +797,33 @@ On the full root chips table (3.09M rows, 2.49M chip reads) the run takes about 
 minutes with `--workers 32` on a large instance, and loading and planning use about 5 GB
 of memory.
 
+### chips-climate
+
+Write the Koppen-Geiger climate zone of every chip location in a chips table, for the
+catalog to join on:
+
+```bash
+ftwd chips-climate staging/chips/chips.parquet work/chips_climate.parquet
+```
+
+One row per distinct `id` (a location is the same in every dataset and year), sorted by id,
+with `climate_zone` (the symbol, e.g. `Cfb`), `climate_zone_code` (the legend number, 1 =
+Af to 30 = EF) and `climate_zone_name` (the legend text). The source is the present-day
+1991-2020 map at 0.00833 degrees (about 1 km) of Beck et al. (2023), Scientific Data 10,
+724, [CC BY 4.0](https://figshare.com/articles/dataset/21789074); the file's metadata
+cites it. Without `--raster` the 130 MB archive is downloaded to `--cache-dir` (default
+`~/.cache/ftwd/koppen_geiger`), checked against its MD5, and only the one 12 MB map is kept.
+
+The zone of a chip is the majority class of the land pixels its bounding box touches
+(all-touched, so a chip of 1-2.5 km, a few pixels across, always gets at least one); a tie
+goes to the pixel nearest the chip's centre. The map's class 0 (ocean) is never a
+candidate, so a chip that is mostly sea and partly coast gets the coast's class. A chip with
+no land pixel gets the nearest land pixel within 2 pixels of its box (about 2 km); farther
+out it is null, so background chips at sea can have no climate zone. A footprint wider than
+1 degree (one that crosses the antimeridian) is null. `--known` skips the chips a published
+table already has a zone for. On the 620,671 locations of a 3.09M-row root table the run
+takes about 10 seconds.
+
 ### chips-tiles
 
 Tile the root chips table into PMTiles, every chip location at every zoom (needs
