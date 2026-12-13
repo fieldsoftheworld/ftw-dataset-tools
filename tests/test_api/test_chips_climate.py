@@ -322,3 +322,50 @@ def test_legend_has_the_thirty_classes() -> None:
     assert sorted(CLASSES) == list(range(1, 31))
     assert CLASSES[15][0] == "Cfb"
     assert CLASSES[29][0] == "ET"
+
+
+class TestReviewFindings:
+    def test_all_known_needs_no_download(
+        self, tmp_path: Path, grid: np.ndarray, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        chips = write_chips(tmp_path / "c.parquet", {"a": pixel_box(3, 5, 1, 3)})
+        first = tmp_path / "first.parquet"
+        run(chips, first, raster=write_raster(tmp_path / "r.tif", grid))
+
+        def no_download(*_a: object, **_k: object) -> Path:
+            raise AssertionError("downloaded")
+
+        monkeypatch.setattr(chips_climate, "fetch_raster", no_download)
+        result = run(chips, tmp_path / "o.parquet", known_file=first)
+
+        assert result.chips_total == 0
+        assert read(tmp_path / "o.parquet") == {}
+
+    def test_codes_outside_the_legend_are_not_land(self, tmp_path: Path) -> None:
+        g = np.full((10, 10), 255, dtype="uint8")
+        g[:, 7:] = 15
+        chips = write_chips(tmp_path / "c.parquet", {"a": pixel_box(3, 4, 2, 3)})
+
+        result = run(chips, tmp_path / "o.parquet", raster=write_raster(tmp_path / "r.tif", g))
+
+        assert read(tmp_path / "o.parquet")["a"] == (None, None, None)
+        assert result.chips_with_zone == 0
+
+    def test_land_beyond_the_corner_of_the_reach_is_not_reached(self, tmp_path: Path) -> None:
+        g = np.zeros((12, 12), dtype="uint8")
+        g[7, 7] = 15  # the box is pixel (4, 4): this is (2, 2) away, 2.83 pixels
+        chips = write_chips(tmp_path / "c.parquet", {"a": pixel_box(4, 4, 4, 4)})
+
+        run(chips, tmp_path / "o.parquet", raster=write_raster(tmp_path / "r.tif", g))
+
+        assert read(tmp_path / "o.parquet")["a"] == (None, None, None)
+
+    def test_empty_footprint_is_null(self, tmp_path: Path, grid: np.ndarray) -> None:
+        from shapely.geometry import Polygon
+
+        chips = write_chips(tmp_path / "c.parquet", {"a": Polygon(), "b": pixel_box(3, 5, 1, 3)})
+
+        run(chips, tmp_path / "o.parquet", raster=write_raster(tmp_path / "r.tif", grid))
+
+        assert read(tmp_path / "o.parquet").get("a", (None,))[0] is None
+        assert read(tmp_path / "o.parquet")["b"][0] == "Cfb"

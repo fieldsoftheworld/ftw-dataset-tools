@@ -225,7 +225,7 @@ def _classify_box(
     rows, cols = np.mgrid[
         max(r0, 0) : max(r0, 0) + window.shape[0], max(c0, 0) : max(c0, 0) + window.shape[1]
     ]
-    is_land = window > 0
+    is_land = (window > 0) & (window < _N_CODES)
     if is_land.any():
         return _majority(window[is_land], rows[is_land], cols[is_land], centre), False
     return _nearest_land(grid, box), True
@@ -236,13 +236,16 @@ def _nearest_land(grid: np.ndarray, box: tuple[int, int, int, int]) -> int:
     r0, r1, c0, c1 = box
     top, left = max(r0 - COAST_PIXELS, 0), max(c0 - COAST_PIXELS, 0)
     window = grid[top : r1 + COAST_PIXELS + 1, left : c1 + COAST_PIXELS + 1]
-    rows, cols = np.nonzero(window)
+    rows, cols = np.nonzero((window > 0) & (window < _N_CODES))
     if len(rows) == 0:
         return 0
     rows, cols = rows + top, cols + left
     dist = np.maximum(r0 - rows, 0).astype(float) ** 2 + np.maximum(rows - r1, 0) ** 2
     dist += np.maximum(c0 - cols, 0).astype(float) ** 2 + np.maximum(cols - c1, 0) ** 2
-    nearest = int(np.argmin(dist))  # first in row-major order on a tie
+    reach = dist <= COAST_PIXELS**2  # a disc around the box, not the square corners
+    if not reach.any():
+        return 0
+    nearest = int(np.argmin(np.where(reach, dist, np.inf)))  # row-major first on a tie
     return int(grid[rows[nearest], cols[nearest]])
 
 
@@ -259,7 +262,7 @@ def classify_boxes(raster: Path | str, bounds: np.ndarray) -> _Tally:
     wide = (bounds[:, 2] - bounds[:, 0] > MAX_CHIP_DEGREES) | (
         bounds[:, 3] - bounds[:, 1] > MAX_CHIP_DEGREES
     )
-    todo = np.flatnonzero(~wide)
+    todo = np.flatnonzero(~wide & np.isfinite(bounds).all(axis=1))  # empty footprints: NaN
     if len(todo) == 0:
         return _Tally(codes, 0, int(wide.sum()))
     with rasterio.open(raster) as src:
@@ -395,12 +398,16 @@ def chips_climate(
     chips = Path(chips_file)
     known = Path(known_file) if known_file else None
     ids, bounds, n_known = _read_boxes(chips, id_col, known)
-    map_path = Path(raster) if raster else fetch_raster(cache_dir)
-    if not map_path.is_file():
+    map_path = Path(raster) if raster else (fetch_raster(cache_dir) if ids else None)
+    if map_path is not None and not map_path.is_file():
         raise ClimateError(f"Cannot read the climate map {map_path}: no such file")
     logger.info(f"Reading the climate zone of {len(ids):,} chips ({n_known:,} already known)")
     try:
-        tally = classify_boxes(map_path, bounds)
+        tally = (
+            classify_boxes(map_path, bounds)
+            if map_path is not None
+            else _Tally(np.zeros(0, dtype=np.int16), 0, 0)
+        )
     except rasterio.errors.RasterioError as err:
         raise ClimateError(f"Cannot read the climate map {map_path}: {err}") from err
     out = Path(output_file)
