@@ -14,6 +14,7 @@ COMMAND_MODULES = (
     "background_candidates",
     "chips_climate",
     "chips_land_cover",
+    "chips_field_stats",
     "chips_table",
     "chips_tiles",
     "convert_previews",

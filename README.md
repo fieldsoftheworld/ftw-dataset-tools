@@ -755,6 +755,43 @@ chip's block or `split_hash_v1`; a duplicate chip; a split value other than trai
 has no `split`; a predefined dataset no chip of which has a split; and a presence-only chip
 in a frozen val or test admin2 unit.
 
+### chips-field-stats
+
+Write how many fields each chip holds and how large they are, for the catalog to join on
+and for error analysis or a field size target:
+
+```bash
+ftwd chips-field-stats staging/chips/chips.parquet work/field_stats.parquet --fields-dir staging
+```
+
+One row per (dataset, id), sorted by both, from each dataset's fields file and the chips
+table's footprints:
+
+| column | meaning |
+|---|---|
+| `field_count` | fields overlapping the chip by at least 1 m2 (a multipolygon is one field; a field only touching the chip's edge does not count) |
+| `field_coverage_pct` | area of the union of the fields within the chip, in percent of the chip's area, a whole number (`uint8`, 0-100): rounded to the nearest percent but at least 1 for a chip with fields, so it never shows 0 (overlapping fields count once) |
+| `field_area_mean_m2`, `field_area_p25_m2`, `field_area_median_m2`, `field_area_p75_m2` | statistics of the **full** area of those fields in m2: the whole field polygon, not the piece inside the chip, one value per field. Percentiles interpolate linearly; the values are rounded to whole m² (int32; a field of more than 2,147 km² is an error). Null for a chip without fields |
+| `field_area_hist_ha` | `list<int32>` of 10 counts of the same full areas, in bins of [0.1, 0.5, 1, 2, 5, 10, 20, 50, 100] ha: below 0.1 ha, 0.1-0.5, 0.5-1, 1-2, 2-5, 5-10, 10-20, 20-50, 50-100, 100 and above |
+
+The bin edges follow a 1-2-5 progression (steps of about 0.3 in log10) from 0.1 ha, a few
+smallholder plots of 16 pixels of the 2.5 m masks, to 100 ha, a quarter of a 2 km chip,
+and the file's metadata holds them as `ftw:field_area_hist_edges_ha`. Areas are computed
+after projecting to EPSG:6933 (cylindrical equal-area: exact on the ellipsoid), never in
+degrees; an invalid field polygon is repaired first. A background chip, or one that no field
+overlaps, has count 0, coverage 0, null areas and an all-zero histogram.
+
+The fields are the file the masks were burned from: `<dataset>_fields_filtered.parquet` when
+the dataset has a class filter or drops hidden or narrow fields (so the counts match the
+masks), else `<dataset>_fields.parquet`. `--fields-dir` is searched as
+`<dir>/<group>/<dataset>/`, `<dir>/<dataset>/` (a build's `staging`) and `<dir>/`. Background
+datasets need no fields file. For a presence-only dataset only the labelled fields are in the
+file, so its counts and coverage are lower bounds. `--dataset` limits the run, `--known`
+skips chips a published table already has a `field_count` for, and finished datasets wait in
+`<output>.parts/` so an interrupted run resumes (`--no-resume` starts over). Measured on a
+synthetic dataset of 2M fields and 100k chips: 19 s on 8 cores; DuckDB spills to disk when
+the fields that meet the chips don't fit in memory.
+
 ### chips-land-cover
 
 Write the Impact Observatory land cover of every (id, year) in a chips table, such as the
