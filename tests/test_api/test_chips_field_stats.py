@@ -90,12 +90,12 @@ class TestStats:
         inside_a, crossing_a = true_area(inside), true_area(crossing)
         # coverage: the inside field plus the half of the crossing one, of the chip's area
         expected = 100 * (inside_a + crossing_a / 2) / true_area(CHIP)
-        assert row["field_coverage_pct"] == pytest.approx(expected, rel=0.01)
+        assert row["field_coverage_pct"] == round(expected)
         # the areas are the FULL fields', not the clipped pieces
         assert row["field_area_mean_m2"] == pytest.approx((inside_a + crossing_a) / 2, rel=0.01)
         assert row["field_area_median_m2"] == pytest.approx((inside_a + crossing_a) / 2, rel=0.01)
         # 1.0008 ha (the UTM scale factor) and 4.0 ha: bins 1-2 and 2-5
-        assert row["field_area_hist"] == [0, 0, 0, 1, 1, 0, 0, 0, 0, 0]
+        assert row["field_area_hist_ha"] == [0, 0, 0, 1, 1, 0, 0, 0, 0, 0]
         assert result.chips_with_fields == 1
 
     def test_quartiles_interpolate(self, tmp_path: Path, fields_dir: Path) -> None:
@@ -109,13 +109,13 @@ class TestStats:
         row = read(tmp_path / "o.parquet")[("ds_2021", "a")]
         areas = [true_area(p) for p in polys]
         assert row["field_area_p25_m2"] == pytest.approx(
-            areas[0] + 0.75 * (areas[1] - areas[0]), rel=1e-6
+            areas[0] + 0.75 * (areas[1] - areas[0]), abs=1
         )
-        assert row["field_area_median_m2"] == pytest.approx((areas[1] + areas[2]) / 2, rel=1e-6)
+        assert row["field_area_median_m2"] == pytest.approx((areas[1] + areas[2]) / 2, abs=1)
         assert row["field_area_p75_m2"] == pytest.approx(
-            areas[2] + 0.25 * (areas[3] - areas[2]), rel=1e-6
+            areas[2] + 0.25 * (areas[3] - areas[2]), abs=1
         )
-        assert row["field_area_hist"][:2] == [3, 1]
+        assert row["field_area_hist_ha"][:2] == [3, 1]
 
     def test_multipolygon_is_one_field_with_its_whole_area(
         self, tmp_path: Path, fields_dir: Path
@@ -132,9 +132,7 @@ class TestStats:
         assert row["field_area_median_m2"] == pytest.approx(
             true_area(part_in) + true_area(part_out), rel=0.01
         )
-        assert row["field_coverage_pct"] == pytest.approx(
-            100 * true_area(part_in) / true_area(CHIP), rel=0.01
-        )
+        assert row["field_coverage_pct"] == 1  # 0.25% rounds to 0 but a chip with fields shows 1
 
     def test_overlapping_fields_are_not_counted_twice_in_coverage(
         self, tmp_path: Path, fields_dir: Path
@@ -147,7 +145,7 @@ class TestStats:
 
         row = read(tmp_path / "o.parquet")[("ds_2021", "a")]
         assert row["field_count"] == 2
-        assert row["field_coverage_pct"] == pytest.approx(100 * 1_500_000 / 4_000_000, rel=0.01)
+        assert row["field_coverage_pct"] == 38  # 37.5 rounds up
 
     def test_chip_without_fields_has_zeros_and_null_areas(
         self, tmp_path: Path, fields_dir: Path
@@ -167,7 +165,7 @@ class TestStats:
         assert row["field_area_p25_m2"] is None
         assert row["field_area_median_m2"] is None
         assert row["field_area_p75_m2"] is None
-        assert row["field_area_hist"] == [0] * 10
+        assert row["field_area_hist_ha"] == [0] * 10
 
     def test_areas_are_in_square_metres_for_fields_in_degrees_too(
         self, tmp_path: Path, fields_dir: Path
@@ -223,7 +221,7 @@ class TestStats:
 
         run(chips, tmp_path / "o.parquet", fields_dir=fields_dir)
 
-        hist = read(tmp_path / "o.parquet")[("ds_2021", "a")]["field_area_hist"]
+        hist = read(tmp_path / "o.parquet")[("ds_2021", "a")]["field_area_hist_ha"]
         assert hist[bin_index] == 1
         assert sum(hist) == 1
 
@@ -236,8 +234,8 @@ class TestStats:
         run(chips, tmp_path / "o.parquet", fields_dir=fields_dir)
 
         row = read(tmp_path / "o.parquet")[("ds_2021", "a")]
-        assert row["field_area_hist"] == [0] * 9 + [1]
-        assert row["field_coverage_pct"] == 100.0
+        assert row["field_area_hist_ha"] == [0] * 9 + [1]
+        assert row["field_coverage_pct"] == 100
 
     def test_edges_are_in_the_file_metadata(self, tmp_path: Path, fields_dir: Path) -> None:
         write_fields(fields_dir / "ds_2021" / "ds_2021_fields.parquet", [square(100, 100, 100)])
@@ -251,7 +249,7 @@ class TestStats:
             == b"[0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0]"
         )
         assert schema.names == list(cfs.OUTPUT_COLUMNS)
-        assert str(schema.field("field_area_hist").type) == "list<element: int32>"
+        assert str(schema.field("field_area_hist_ha").type) == "list<element: int32>"
         assert len(BIN_EDGES_HA) + 1 == 10
 
 
@@ -269,7 +267,7 @@ class TestDatasets:
         for key in (("ds_2021_background", "b"), ("bg", "c")):
             assert rows[key]["field_count"] == 0
             assert rows[key]["field_coverage_pct"] == 0
-            assert rows[key]["field_area_hist"] == [0] * 10
+            assert rows[key]["field_area_hist_ha"] == [0] * 10
             assert rows[key]["field_area_median_m2"] is None
         assert result.chips_with_fields == 0
 
@@ -355,6 +353,59 @@ class TestDatasets:
 
         with pytest.raises(ChipFieldStatsError, match="field_count"):
             run(chips, tmp_path / "o.parquet", known_file=chips)
+
+
+class TestTypes:
+    def test_areas_are_int32_and_coverage_float32(self, tmp_path: Path, fields_dir: Path) -> None:
+        write_fields(fields_dir / "ds_2021" / "ds_2021_fields.parquet", [square(100, 100, 100)])
+        chips = write_chips(tmp_path / "c.parquet", [("ds_2021", "a", CHIP)])
+
+        run(chips, tmp_path / "o.parquet", fields_dir=fields_dir)
+
+        schema = pq.read_schema(tmp_path / "o.parquet")
+        for name in ("mean", "p25", "median", "p75"):
+            assert str(schema.field(f"field_area_{name}_m2").type) == "int32"
+        assert str(schema.field("field_coverage_pct").type) == "uint8"
+        assert read(tmp_path / "o.parquet")[("ds_2021", "a")]["field_area_mean_m2"] == 10008
+
+    def test_an_area_beyond_int32_is_an_error(self, tmp_path: Path, fields_dir: Path) -> None:
+        huge = square(-30_000, -30_000, 60_000)  # 3.6e9 m2
+        write_fields(fields_dir / "ds_2021" / "ds_2021_fields.parquet", [huge])
+        chips = write_chips(tmp_path / "c.parquet", [("ds_2021", "a", CHIP)])
+
+        with pytest.raises(ChipFieldStatsError, match="int32"):
+            run(chips, tmp_path / "o.parquet", fields_dir=fields_dir)
+
+
+class TestCoverageRounding:
+    @pytest.mark.parametrize("size_m", [5, 14, 40, 90])
+    def test_never_zero_for_a_chip_with_fields(
+        self, tmp_path: Path, fields_dir: Path, size_m: float
+    ) -> None:
+        # a 2 km chip is 4,000,000 m2: 25 m2 is 0.0006%, 8,100 m2 is 0.2%; all show 1
+        write_fields(fields_dir / "ds_2021" / "ds_2021_fields.parquet", [square(100, 100, size_m)])
+        chips = write_chips(tmp_path / "c.parquet", [("ds_2021", "a", CHIP)])
+
+        run(chips, tmp_path / "o.parquet", fields_dir=fields_dir)
+
+        row = read(tmp_path / "o.parquet")[("ds_2021", "a")]
+        assert row["field_count"] == 1
+        assert row["field_coverage_pct"] == 1
+
+    @pytest.mark.parametrize(("height_m", "expected"), [(1000, 25), (1012, 25), (1030, 26)])
+    def test_rounds_to_the_nearest_percent(
+        self, tmp_path: Path, fields_dir: Path, height_m: float, expected: int
+    ) -> None:
+        # 1000 m x height in a 2000 m chip: 25.0%, ~25.3%, ~25.75%
+        write_fields(
+            fields_dir / "ds_2021" / "ds_2021_fields.parquet",
+            [box(X0, Y0, X0 + 1000, Y0 + height_m)],
+        )
+        chips = write_chips(tmp_path / "c.parquet", [("ds_2021", "a", CHIP)])
+
+        run(chips, tmp_path / "o.parquet", fields_dir=fields_dir)
+
+        assert read(tmp_path / "o.parquet")[("ds_2021", "a")]["field_coverage_pct"] == expected
 
 
 class TestMixed:

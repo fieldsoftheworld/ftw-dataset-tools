@@ -770,9 +770,9 @@ table's footprints:
 | column | meaning |
 |---|---|
 | `field_count` | fields overlapping the chip by at least 1 m2 (a multipolygon is one field; a field only touching the chip's edge does not count) |
-| `field_coverage_pct` | area of the union of the fields within the chip, in percent of the chip's area (overlapping fields count once) |
-| `field_area_mean_m2`, `field_area_p25_m2`, `field_area_median_m2`, `field_area_p75_m2` | statistics of the **full** area of those fields in m2: the whole field polygon, not the piece inside the chip, one value per field. Percentiles interpolate linearly. Null for a chip without fields |
-| `field_area_hist` | `list<int32>` of 10 counts of the same full areas, in bins of [0.1, 0.5, 1, 2, 5, 10, 20, 50, 100] ha: below 0.1 ha, 0.1-0.5, 0.5-1, 1-2, 2-5, 5-10, 10-20, 20-50, 50-100, 100 and above |
+| `field_coverage_pct` | area of the union of the fields within the chip, in percent of the chip's area, a whole number (`uint8`, 0-100): rounded to the nearest percent but at least 1 for a chip with fields, so it never shows 0 (overlapping fields count once) |
+| `field_area_mean_m2`, `field_area_p25_m2`, `field_area_median_m2`, `field_area_p75_m2` | statistics of the **full** area of those fields in m2: the whole field polygon, not the piece inside the chip, one value per field. Percentiles interpolate linearly; the values are rounded to whole m² (int32; a field of more than 2,147 km² is an error). Null for a chip without fields |
+| `field_area_hist_ha` | `list<int32>` of 10 counts of the same full areas, in bins of [0.1, 0.5, 1, 2, 5, 10, 20, 50, 100] ha: below 0.1 ha, 0.1-0.5, 0.5-1, 1-2, 2-5, 5-10, 10-20, 20-50, 50-100, 100 and above |
 
 The bin edges follow a 1-2-5 progression (steps of about 0.3 in log10) from 0.1 ha, a few
 smallholder plots of 16 pixels of the 2.5 m masks, to 100 ha, a quarter of a 2 km chip,

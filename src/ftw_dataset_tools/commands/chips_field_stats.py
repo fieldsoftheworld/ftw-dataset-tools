@@ -65,7 +65,7 @@ def chips_field_stats_cmd(
     reads the dataset's fields file and writes to OUTPUT_FILE: field_count (fields
     overlapping the chip by at least 1 m2), field_coverage_pct (union of the fields within
     the chip, in percent of its area), field_area_mean_m2 / _p25_m2 / _median_m2 / _p75_m2
-    (the FULL area of those fields in m2, not clipped to the chip) and field_area_hist (10
+    (the FULL area of those fields in m2, not clipped to the chip) and field_area_hist_ha (10
     counts of the full areas, edges in the file's metadata). Areas are computed in an
     equal-area projection. Background and field-free chips get 0, 0, nulls and zeros. The
     counts of a presence-only dataset are lower bounds.

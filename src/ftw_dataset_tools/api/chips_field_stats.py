@@ -7,14 +7,16 @@ analysis and as a target for a model that predicts the field size distribution:
 - ``field_count``: the fields that overlap the chip by at least ``MIN_OVERLAP_M2`` (1 m2).
   A field counts once however many pieces it has (a multipolygon is one field).
 - ``field_coverage_pct``: the area of the union of the fields' overlaps with the chip, as a
-  percentage of the chip's area (0-100). Overlapping fields are not counted twice.
+  percentage of the chip's area, as a whole number (``uint8``, 0-100): rounded to the nearest
+  percent, but at least 1 wherever a field overlaps the chip, so a chip with fields never shows
+  0. Overlapping fields are not counted twice.
 - ``field_area_mean_m2``, ``field_area_p25_m2``, ``field_area_median_m2``,
   ``field_area_p75_m2``: statistics of the **full** area, in m2, of the fields counted in
   ``field_count``: the whole field polygon, also the part outside the chip, not the clipped
   piece. A field is one value per chip however much of it the chip holds, so a 300 ha field
   seen through a 4 ha chip is a 300 ha field. Percentiles interpolate linearly between the
   two nearest values (DuckDB ``quantile_cont``). Null when the chip holds no field.
-- ``field_area_hist``: ``list<int32>`` of ``len(BIN_EDGES_HA) + 1`` counts of those full
+- ``field_area_hist_ha``: ``list<int32>`` of ``len(BIN_EDGES_HA) + 1`` counts of those full
   areas. Bin ``i`` holds the areas in ``[edges[i-1], edges[i])`` hectares (bin 0 is below
   the first edge, the last bin is at or above the last edge): below 0.1, 0.1-0.5, 0.5-1,
   1-2, 2-5, 5-10, 10-20, 20-50, 50-100 and 100 ha and above. The edges follow a 1-2-5
@@ -57,6 +59,7 @@ from typing import TYPE_CHECKING
 
 import duckdb
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pyproj
 
@@ -85,7 +88,7 @@ __all__ = [
 
 logger = get_logger(__name__)
 
-#: The bin edges of ``field_area_hist``, in hectares; ``len(BIN_EDGES_HA) + 1`` bins.
+#: The bin edges of ``field_area_hist_ha``, in hectares; ``len(BIN_EDGES_HA) + 1`` bins.
 BIN_EDGES_HA = (0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0)
 N_BINS = len(BIN_EDGES_HA) + 1
 VALUE_COLUMNS = (
@@ -95,7 +98,7 @@ VALUE_COLUMNS = (
     "field_area_p25_m2",
     "field_area_median_m2",
     "field_area_p75_m2",
-    "field_area_hist",
+    "field_area_hist_ha",
 )
 OUTPUT_COLUMNS = ("dataset", "id", *VALUE_COLUMNS)
 
@@ -105,19 +108,19 @@ EQUAL_AREA_CRS = "EPSG:6933"
 MIN_OVERLAP_M2 = 1.0
 HIST_METADATA_KEY = b"ftw:field_area_hist_edges_ha"
 # Bump when a code change alters the values, so older parts are never resumed.
-FORMAT_VERSION = 1
+FORMAT_VERSION = 3
 
 _SCHEMA = pa.schema(
     [
         ("dataset", pa.string()),
         ("id", pa.string()),
         ("field_count", pa.int32()),
-        ("field_coverage_pct", pa.float64()),
-        ("field_area_mean_m2", pa.float64()),
-        ("field_area_p25_m2", pa.float64()),
-        ("field_area_median_m2", pa.float64()),
-        ("field_area_p75_m2", pa.float64()),
-        ("field_area_hist", pa.list_(pa.int32())),
+        ("field_coverage_pct", pa.uint8()),
+        ("field_area_mean_m2", pa.int32()),
+        ("field_area_p25_m2", pa.int32()),
+        ("field_area_median_m2", pa.int32()),
+        ("field_area_p75_m2", pa.int32()),
+        ("field_area_hist_ha", pa.list_(pa.int32())),
     ]
 )
 
@@ -316,6 +319,22 @@ def _fields_geometry_column(path: Path) -> str:
     return geom_col
 
 
+INT32_MAX = 2**31 - 1
+_AREA_COLUMNS = tuple(c for c in VALUE_COLUMNS if c.startswith("field_area_") and c.endswith("_m2"))
+
+
+def _to_schema(table: pa.Table, dataset: str) -> pa.Table:
+    """``table`` in the output types; a field area beyond int32 (2,147 km2) is an error."""
+    for column in _AREA_COLUMNS:
+        top = pc.max(table.column(column)).as_py()
+        if top is not None and top > INT32_MAX:
+            raise ChipFieldStatsError(
+                f"{dataset}: {column} is {top:,.0f} m2, more than the int32 maximum; "
+                "a field this large is probably an error in the fields file"
+            )
+    return table.cast(_SCHEMA)
+
+
 def _dataset_table(con: duckdb.DuckDBPyConnection, dataset: str, fields: Path | None) -> pa.Table:
     """The output rows of one dataset."""
     geom_col, src_crs = "", "EPSG:4326"
@@ -346,15 +365,16 @@ def _dataset_table(con: duckdb.DuckDBPyConnection, dataset: str, fields: Path | 
     query = f"""
         SELECT ? AS dataset, c.id,
                coalesce(s.n, 0)::INTEGER AS field_count,
-               least(coalesce(round(100 * s.union_area / ST_Area(c.g_ea), 2), 0.0), 100.0)
-                   AS field_coverage_pct,
-               s.mean_area AS field_area_mean_m2, s.q[1] AS field_area_p25_m2,
-               s.q[2] AS field_area_median_m2, s.q[3] AS field_area_p75_m2,
-               coalesce(s.hist, {zeros}) AS field_area_hist
+               CASE WHEN s.union_area > 0
+                    THEN least(greatest(round(100 * s.union_area / ST_Area(c.g_ea)), 1), 100)
+                    ELSE 0 END AS field_coverage_pct,
+               round(s.mean_area) AS field_area_mean_m2, round(s.q[1]) AS field_area_p25_m2,
+               round(s.q[2]) AS field_area_median_m2, round(s.q[3]) AS field_area_p75_m2,
+               coalesce(s.hist, {zeros}) AS field_area_hist_ha
         FROM chip_geoms c LEFT JOIN ({stats}) s USING (id) ORDER BY c.id
     """
     try:
-        return con.execute(query, [dataset]).fetch_arrow_table().cast(_SCHEMA)
+        return _to_schema(con.execute(query, [dataset]).fetch_arrow_table(), dataset)
     finally:
         con.execute("DROP TABLE IF EXISTS pairs")
 
@@ -405,7 +425,7 @@ def _combine(con: duckdb.DuckDBPyConnection, parts: list[Path], output: Path) ->
     meta = {
         HIST_METADATA_KEY: json.dumps(list(BIN_EDGES_HA)).encode(),
         b"ftw:field_area_hist_note": (
-            b"field_area_hist[i] counts full field areas in [edges[i-1], edges[i]) ha; "
+            b"field_area_hist_ha[i] counts full field areas in [edges[i-1], edges[i]) ha; "
             b"bin 0 is below the first edge, the last bin is at or above the last edge"
         ),
     }
