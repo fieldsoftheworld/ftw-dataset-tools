@@ -825,6 +825,39 @@ and so is a row without a footprint. `--thumbnail` renders `--style` over the ti
 [chiitiler](https://github.com/Kanahiro/chiitiler) (`--server`, default
 `http://localhost:13579`) into a WebP, and refuses a blank image.
 
+### chips-subsets
+
+Rank every chip of the root chips table into nested training subsets, and add its continent:
+
+```bash
+ftwd chips-subsets work/chips.parquet work/chips_subsets.parquet
+```
+
+Needs `dataset`, `id`, `split_admin2_v1`, `license_category`, `admin0_iso3`, `climate_zone`
+and `landcover_crops_pct` (and uses `background` where present). One row per (dataset, id)
+with `continent` (the UN M49 region of `admin0_iso3`, from `api/data/continents.csv`, built from
+https://unstats.un.org/unsd/methodology/m49/overview/ on 2026-12-13) and six 0-based ranks within the chip's
+`split_admin2_v1` split: `subset_random_rank`, `subset_country_open_rank`,
+`subset_country_all_rank`, `subset_climate_open_rank`, `subset_climate_all_rank` and
+`subset_landcover_open_rank`. The subset of `n` chips of a split is its rows with `rank < n`,
+so subsets are nested. `*_open_*` ranks (and the random one) cover `public-domain` and
+`attribution` chips only and are null elsewhere; `*_all_*` cover every chip.
+
+- A location is an `id`. Each location's rows (years) are ordered by the first 16 hex
+  digits of `sha256("<strategy>:<dataset>:<id>")` (strategy: `random`, `country_open`,
+  `country_all`, `climate_open`, `climate_all`, `landcover_open`); the first is the
+  location's year, and the other years rank after every location has one.
+- Background chips (`background`) are 11% of every prefix, within half a chip: position `k`
+  is a background chip where `round(0.11 * (k + 1))` steps up from `round(0.11 * k)`. If
+  either kind runs out in a round, the other continues, and the share lost is not made up in
+  later rounds (a round is every location's first year, then every second year, and so on).
+- The country, climate and land-cover variants take equal numbers per stratum
+  (`admin0_iso3`, `climate_zone`, `landcover_crops_pct` in 0-25 / 25-50 / 50-75 / 75-100; a
+  null is its own stratum) in round-robin, separately among field and background chips, until
+  a stratum runs out.
+
+Ranking a 3.4M-row table takes about 6 s.
+
 ### background-candidates and select-background
 
 Background chips are grid cells with no field, so their masks are all background.

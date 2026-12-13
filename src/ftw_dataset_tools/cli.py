@@ -14,6 +14,7 @@ COMMAND_MODULES = (
     "background_candidates",
     "chips_land_cover",
     "chips_table",
+    "chips_subsets",
     "chips_tiles",
     "convert_previews",
     "create_boundaries",

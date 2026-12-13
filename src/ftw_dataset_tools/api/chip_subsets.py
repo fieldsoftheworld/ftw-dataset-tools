@@ -1,0 +1,267 @@
+"""Nested training subsets of a chips table, as ranks within each split.
+
+``chip_subsets`` adds, per (dataset, id) row of a chips table, the ``continent`` of its
+country and six rank columns. A subset of ``n`` chips of a split is the rows of that split
+with ``rank < n``, so subsets are nested: the 10k subset is part of the 30k one, and so on.
+
+Columns (a rank is 0-based within the row's ``split_admin2_v1`` split, so each split is
+ranked on its own; null where the row is outside the variant's pool):
+
+- ``subset_random_rank``: random order, open licenses only.
+- ``subset_country_open_rank``, ``subset_country_all_rank``: equal numbers of chips per country
+  (``admin0_iso3``; a null country is a stratum of its own), until a country runs out.
+- ``subset_climate_open_rank``, ``subset_climate_all_rank``: the same per Koppen-Geiger zone
+  (``climate_zone``; null is a stratum).
+- ``subset_landcover_open_rank``: the same per share of crops, ``landcover_crops_pct``
+  in 0-25, 25-50, 50-75 and 75-100 (the lower bound belongs to the bin, 100 to the last; null
+  is a stratum).
+
+"Open" is ``license_category`` in ``OPEN_LICENSES`` (public-domain and attribution); the
+``*_open_rank`` columns and the random rank are null for the other licenses, the ``*_all_rank``
+columns rank every row.
+
+Rules, applied per variant and split:
+
+1. **Locations first.** A location is a chip ``id``: it appears once per dataset (year). Each
+   location's rows are ordered by the hash below. The first row of every location is in round
+   1, the second in round 2, and so on, and every row of a round is ranked before any row of
+   the next: a subset holds a second year of a location only once every location of the
+   pool has a chip in it. The year of a location is chosen by hash.
+2. **Hash.** The first 16 hex digits of ``sha256("<strategy>:<dataset>:<id>")``, where
+   ``strategy`` is the column's middle part (``random``, ``country_open``, ``country_all``,
+   ``climate_open``, ``climate_all``, ``landcover_open``); ordered as a string, ties broken
+   by (dataset, id). Rerunning on the same table gives the same ranks, whatever its row order.
+3. **Two streams.** In a round, background chips (``background`` true) and field chips are
+   ordered separately: by (index within stratum, hash), where the index counts the stratum's
+   rows of that stream in hash order. This is round-robin over strata, so every prefix holds
+   equal numbers per stratum until a stratum runs out. ``random`` has a single stratum.
+4. **Background share.** The two streams of a round are merged so that position ``k`` of the
+   split (0-based) is a background chip where ``round(0.11 * (k + 1))`` (halves up) exceeds
+   ``round(0.11 * k)``, and a field chip elsewhere: every prefix of ``n`` chips holds
+   ``round(0.11 * n)`` background chips, within half a chip. A stream that runs out in a
+   round leaves the other to continue, and a share lost that way is not made up later.
+
+``continent`` is the UN M49 region of ``admin0_iso3`` from ``data/continents.csv`` (Africa,
+Americas, Asia, Europe, Oceania; Antarctica for ATA), null for a null or unknown code. The file
+was built from the UN Statistics Division's "Standard country or area codes for statistical
+use (M49)" overview, https://unstats.un.org/unsd/methodology/m49/overview/, retrieved
+2026-12-13 (``source`` = ``m49``; ``subregion`` is M49's sub-region). Codes the chips table
+can carry that M49 does not list were added by hand (``source`` = ``ftwd``): ATA (Antarctica),
+TWN (Asia), XKX (Kosovo, Europe) and the Natural Earth codes xAP and xJK (Asia).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from importlib.resources import as_file, files
+from pathlib import Path
+
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from ftw_dataset_tools.api.chips_io import parquet_columns
+from ftw_dataset_tools.api.geo import sql_path
+from ftw_dataset_tools.api.logging_config import get_logger
+
+__all__ = [
+    "BACKGROUND_PERCENT",
+    "CONTINENT_COLUMN",
+    "OPEN_LICENSES",
+    "OUTPUT_COLUMNS",
+    "RANK_COLUMNS",
+    "STRATEGIES",
+    "ChipSubsetsError",
+    "chip_subsets",
+    "write_chip_subsets",
+]
+
+logger = get_logger(__name__)
+
+OPEN_LICENSES = ("public-domain", "attribution")
+#: Background chips are this many percent of every prefix of a subset.
+BACKGROUND_PERCENT = 11
+CONTINENT_COLUMN = "continent"
+SPLIT_COLUMN = "split_admin2_v1"
+REQUIRED_COLUMNS = (
+    "dataset",
+    "id",
+    SPLIT_COLUMN,
+    "license_category",
+    "admin0_iso3",
+    "climate_zone",
+    "landcover_crops_pct",
+)
+CROPS_BINS = (25, 50, 75)
+
+
+@dataclass(frozen=True)
+class Strategy:
+    """One rank column: its name in the hash, its pool and how it stratifies."""
+
+    name: str
+    open_only: bool
+    stratum: str  # SQL over the chips table's columns
+
+    @property
+    def column(self) -> str:
+        return f"subset_{self.name}_rank"
+
+
+def _crops_bin() -> str:
+    whens = " ".join(
+        f"WHEN landcover_crops_pct < {edge} THEN {i}" for i, edge in enumerate(CROPS_BINS)
+    )
+    return f"CASE WHEN landcover_crops_pct IS NULL OR isnan(landcover_crops_pct) THEN NULL {whens} ELSE {len(CROPS_BINS)} END"
+
+
+STRATEGIES = (
+    Strategy("random", True, "0"),
+    Strategy("country_open", True, "admin0_iso3"),
+    Strategy("country_all", False, "admin0_iso3"),
+    Strategy("climate_open", True, "climate_zone"),
+    Strategy("climate_all", False, "climate_zone"),
+    Strategy("landcover_open", True, _crops_bin()),
+)
+RANK_COLUMNS = tuple(s.column for s in STRATEGIES)
+OUTPUT_COLUMNS = ("dataset", "id", CONTINENT_COLUMN, *RANK_COLUMNS)
+
+
+class ChipSubsetsError(Exception):
+    """The chips table lacks a column or has duplicate (dataset, id) rows."""
+
+
+def _check(con: duckdb.DuckDBPyConnection, source: str) -> None:
+    columns = {row[0] for row in con.execute(f"DESCRIBE SELECT * FROM {source}").fetchall()}
+    missing = [c for c in REQUIRED_COLUMNS if c not in columns]
+    if missing:
+        raise ChipSubsetsError(f"The chips table has no {', '.join(missing)} column")
+    dupes = con.execute(
+        f"SELECT count(*) FROM (SELECT 1 FROM {source} GROUP BY dataset, id HAVING count(*) > 1)"
+    ).fetchone()[0]
+    if dupes:
+        raise ChipSubsetsError(f"The chips table has {dupes:,} duplicate (dataset, id) rows")
+
+
+def _base(con: duckdb.DuckDBPyConnection, source: str) -> None:
+    """Create ``subset_base``, the columns the ranks need."""
+    columns = {row[0] for row in con.execute(f"DESCRIBE SELECT * FROM {source}").fetchall()}
+    background = "coalesce(background, false)" if "background" in columns else "false"
+    open_list = ", ".join(f"'{lic}'" for lic in OPEN_LICENSES)
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE subset_base AS
+        SELECT dataset, id, {SPLIT_COLUMN} AS split, {background} AS is_bg,
+               coalesce(license_category IN ({open_list}), false) AS is_open,
+               admin0_iso3, climate_zone, landcover_crops_pct
+        FROM {source}
+    """)
+
+
+def _rank_sql(strategy: Strategy) -> str:
+    """The ranks of one variant: (dataset, id, rank), the rules in the module docstring.
+
+    A round's chips start at position ``k0`` of the split (the chips of earlier rounds). The
+    j-th background chip of the round takes the background slot ``round(0.11 * k0)`` + j and the
+    f-th field chip the field slot ``k0 - round(0.11 * k0)`` + f, slots being the positions
+    where ``round(0.11 * (k + 1))`` does or does not step up from ``round(0.11 * k)``: slot
+    i of background is position ``ceil((100 i + 50) / 11) - 1`` and slot i of fields is
+    ``(100 i + 50) // 89``. Ordering by (round, slot) then closes the gaps a stream that ran out
+    leaves.
+    """
+    name, pct = strategy.name, BACKGROUND_PERCENT
+    pool = "AND is_open" if strategy.open_only else ""
+    return f"""
+        CREATE OR REPLACE TEMP TABLE subset_rank_{name} AS
+        WITH pool AS (
+            SELECT dataset, id, split, is_bg, {strategy.stratum} AS stratum,
+                   substr(sha256('{name}:' || dataset || ':' || id), 1, 16) AS h
+            FROM subset_base WHERE split IS NOT NULL {pool}
+        ), rounds AS (
+            SELECT *, row_number() OVER (PARTITION BY split, id ORDER BY h, dataset) AS rnd
+            FROM pool
+        ), strata AS (
+            SELECT *, row_number() OVER (
+                PARTITION BY split, rnd, is_bg, stratum ORDER BY h, dataset, id) AS idx
+            FROM rounds
+        ), streams AS (
+            SELECT *, row_number() OVER (
+                PARTITION BY split, rnd, is_bg ORDER BY idx, h, dataset, id) - 1 AS sidx
+            FROM strata
+        ), starts AS (
+            SELECT split, rnd, sum(count(*)) OVER (PARTITION BY split ORDER BY rnd) - count(*) AS k0
+            FROM rounds GROUP BY split, rnd
+        ), slotted AS (
+            SELECT s.dataset, s.id, s.split, s.rnd,
+                   CASE WHEN s.is_bg
+                        THEN (100 * ((({pct} * k0 + 50) // 100) + s.sidx) + {50 + pct - 1}) // {pct} - 1
+                        ELSE (100 * (k0 - (({pct} * k0 + 50) // 100) + s.sidx) + 50)
+                             // {100 - pct}
+                   END AS k
+            FROM streams s JOIN starts USING (split, rnd)
+        )
+        SELECT dataset, id,
+               (row_number() OVER (PARTITION BY split ORDER BY rnd, k) - 1)::INTEGER AS rank
+        FROM slotted
+    """
+
+
+def chip_subsets(con: duckdb.DuckDBPyConnection, source: str) -> duckdb.DuckDBPyRelation:
+    """The continent and the six subset ranks of every row of the chips table ``source``.
+
+    ``source`` names a table or view of ``con`` with ``dataset``, ``id``, ``split_admin2_v1``,
+    ``license_category``, ``admin0_iso3``, ``climate_zone`` and ``landcover_crops_pct`` (and
+    optionally ``background``, false where absent). Returns a relation with ``OUTPUT_COLUMNS``,
+    one row per (dataset, id), sorted by both, to join onto the chips table or write as a
+    sidecar. Rows without a split get null ranks.
+
+    Raises:
+        ChipSubsetsError: If a column is missing or a (dataset, id) is repeated.
+    """
+    _check(con, source)
+    _base(con, source)
+    for strategy in STRATEGIES:
+        con.execute(_rank_sql(strategy))
+    ranks = ", ".join(f"subset_rank_{s.name}.rank AS {s.column}" for s in STRATEGIES)
+    joins = " ".join(f"LEFT JOIN subset_rank_{s.name} USING (dataset, id)" for s in STRATEGIES)
+    with as_file(files("ftw_dataset_tools.api.data").joinpath("continents.csv")) as csv_path:
+        con.execute(f"""
+            CREATE OR REPLACE TEMP TABLE chip_subsets AS
+            SELECT b.dataset, b.id, c.continent AS {CONTINENT_COLUMN}, {ranks}
+            FROM subset_base b
+            LEFT JOIN read_csv('{csv_path}', header = true) c ON c.iso3 = b.admin0_iso3
+            {joins}
+            ORDER BY b.dataset, b.id
+        """)
+    return con.table("chip_subsets")
+
+
+def write_chip_subsets(chips_file: Path | str, output_file: Path | str) -> int:
+    """Write :func:`chip_subsets` of a chips Parquet file to ``output_file``; returns its rows.
+
+    The output is a sidecar keyed by (dataset, id) with ``OUTPUT_COLUMNS``. A chips table
+    without one of the columns the ranks need (see :func:`chip_subsets`) is an error.
+    """
+    chips, out = Path(chips_file), Path(output_file)
+    columns = parquet_columns(chips)
+    missing = [c for c in REQUIRED_COLUMNS if c not in columns]
+    if missing:
+        raise ChipSubsetsError(f"{chips} has no {', '.join(missing)} column")
+    keep = [c for c in (*REQUIRED_COLUMNS, "background") if c in columns]
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TEMP VIEW chips AS SELECT "
+            + ", ".join(f'"{c}"' for c in keep)
+            + f" FROM read_parquet('{sql_path(chips)}')"
+        )
+        table: pa.Table = chip_subsets(con, "chips").fetch_arrow_table()
+    except duckdb.Error as err:
+        raise ChipSubsetsError(f"Cannot rank the chips table {chips}: {err}") from err
+    finally:
+        con.close()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + ".tmp")
+    pq.write_table(table, tmp)
+    tmp.replace(out)
+    logger.info(f"Wrote the subset ranks of {table.num_rows:,} chips to {out}")
+    return table.num_rows
