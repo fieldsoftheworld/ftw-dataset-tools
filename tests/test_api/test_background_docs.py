@@ -105,7 +105,10 @@ def test_one_chip_is_described_in_the_singular() -> None:
         [],
         {},
     )
-    assert "holds 1 background chip of the source dataset `at_2022`: a grid cell in which" in text
+    assert (
+        "holds 1 background chip of the source dataset `at_2022`: a grid cell where no register"
+        in text
+    )
     assert "so its label masks are all background (0). It is a hard negative" in text
     assert "models: land without fields." in text
 

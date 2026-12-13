@@ -116,8 +116,8 @@ def _definition(stats: dict) -> str:
     what = f": {docs._sentence_list(kinds)}" if kinds else ""
     return (
         f"This collection holds {_plural(stats['chips_total'], 'background chip')} of "
-        f"{_sources(stats)}: {cells} in which no field of the source remains after its "
-        f"class filter, so {masks} all background (0). "
+        f"{_sources(stats)}: {cells} where no register of the source has a field, after "
+        f"its class filter, so {masks} all background (0). "
         f"{'It is a hard negative' if one else 'They are hard negatives'} for field boundary "
         f"models{what}."
     )
