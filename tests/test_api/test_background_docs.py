@@ -39,7 +39,11 @@ def stats(**overrides: object) -> dict:
 def test_readme_names_the_source_classes_license_and_via() -> None:
     text = background_docs.render_background_readme(COLLECTION, stats(), [], {})
     assert text.startswith("# Background chips of Austria 2022\n")
-    assert "3 background chips of the source dataset `at_2022`" in text
+    assert (
+        "3 background chips of the source dataset `at_2022`: grid cells where no register of "
+        "the source has a field, after its class filter, so every label mask is all background"
+        in text
+    )
     # land first, whatever order the counts came in
     assert text.index(
         "| land (at least 99% inside admin units; a lake inside one counts as land) | 2 |"
