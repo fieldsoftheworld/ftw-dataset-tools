@@ -58,6 +58,7 @@ from typing import TYPE_CHECKING
 import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pyproj
 
 from ftw_dataset_tools.api.chips_io import parquet_columns
 from ftw_dataset_tools.api.geo import (
@@ -204,7 +205,8 @@ def _datasets(
 ) -> list[tuple[str, str | None, bool]]:
     """(dataset, group, is background) for every dataset still to do, sorted by name."""
     rows = con.execute(
-        "SELECT dataset, any_value(grp), bool_or(background) FROM chips_all GROUP BY 1 ORDER BY 1"
+        "SELECT dataset, any_value(grp), bool_and(background), bool_or(background) "
+        "FROM chips_all GROUP BY 1 ORDER BY 1"
     ).fetchall()
     if only is not None:
         unknown = sorted(set(only) - {r[0] for r in rows})
@@ -213,7 +215,12 @@ def _datasets(
                 f"Not in the chips table (or all known): {', '.join(unknown)}"
             )
         rows = [r for r in rows if r[0] in set(only)]
-    return rows
+    mixed = [r[0] for r in rows if r[2] != r[3]]
+    if mixed:
+        raise ChipFieldStatsError(
+            f"Datasets with both background and field chips: {', '.join(mixed)}"
+        )
+    return [(name, group, background) for name, group, background, _ in rows]
 
 
 def _locate(
@@ -508,7 +515,7 @@ def chips_field_stats(
         logger.info(f"Field statistics for {len(todo)} datasets ({n_known:,} chips already known)")
         parts, reused = _run_datasets(con, todo, files, parts_dir, on_progress)
         rows, with_fields = _combine(con, parts, output)
-    except duckdb.Error as err:
+    except (duckdb.Error, pa.ArrowException, pyproj.exceptions.ProjError) as err:
         raise ChipFieldStatsError(f"Cannot compute the field statistics: {err}") from err
     finally:
         con.close()

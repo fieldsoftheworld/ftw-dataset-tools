@@ -357,6 +357,18 @@ class TestDatasets:
             run(chips, tmp_path / "o.parquet", known_file=chips)
 
 
+class TestMixed:
+    def test_dataset_with_background_and_field_chips_is_an_error(self, tmp_path: Path) -> None:
+        chips = write_chips(
+            tmp_path / "c.parquet",
+            [("ds_2021", "a", CHIP), ("ds_2021", "b", square(0, 3000, 2000))],
+            background=[True, False],
+        )
+
+        with pytest.raises(ChipFieldStatsError, match="both background and field"):
+            run(chips, tmp_path / "o.parquet")
+
+
 class TestResume:
     def test_finished_datasets_are_reused_until_the_fields_change(
         self, tmp_path: Path, fields_dir: Path, monkeypatch: pytest.MonkeyPatch
