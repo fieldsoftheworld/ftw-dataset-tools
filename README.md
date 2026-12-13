@@ -807,7 +807,7 @@ ftwd chips-climate staging/chips/chips.parquet work/chips_climate.parquet
 ```
 
 One row per distinct `id` (a location is the same in every dataset and year), sorted by id,
-with `climate_zone` (the symbol, e.g. `Cfb`), `climate_zone_code` (the legend number, 1 =
+with `climate_zone` (the symbol, e.g. `Cfb`), `climate_zone_code` (int8, the legend number, 1 =
 Af to 30 = EF) and `climate_zone_name` (the legend text). The source is the present-day
 1991-2020 map at 0.00833 degrees (about 1 km) of Beck et al. (2023), Scientific Data 10,
 724, [CC BY 4.0](https://figshare.com/articles/dataset/21789074); the file's metadata

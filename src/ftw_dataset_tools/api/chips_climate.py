@@ -133,7 +133,7 @@ _SCHEMA = pa.schema(
     [
         ("id", pa.string()),
         ("climate_zone", pa.string()),
-        ("climate_zone_code", pa.int32()),
+        ("climate_zone_code", pa.int8()),
         ("climate_zone_name", pa.string()),
     ]
 )
@@ -354,7 +354,7 @@ def _table(ids: list[str], codes: np.ndarray) -> pa.Table:
     symbols = [CLASSES[c][0] if c in CLASSES else None for c in codes.tolist()]
     names = [CLASSES[c][1] if c in CLASSES else None for c in codes.tolist()]
     valid = np.isin(codes, list(CLASSES))
-    zone_code = pa.array(codes.astype(np.int32), mask=~valid, type=pa.int32())
+    zone_code = pa.array(codes.astype(np.int8), mask=~valid, type=pa.int8())
     return pa.table(
         [
             pa.array(ids, pa.string()),

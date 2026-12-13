@@ -197,7 +197,7 @@ class TestTable:
         table = pq.read_table(out)
         assert table.column_names == list(chips_climate.OUTPUT_COLUMNS)
         assert table.column("id").to_pylist() == ["a", "b"]
-        assert table.schema.field("climate_zone_code").type == "int32"
+        assert table.schema.field("climate_zone_code").type == "int8"
         assert b"CC BY 4.0" in table.schema.metadata[chips_climate.SOURCE_METADATA_KEY]
         assert result.chips_total == 2
 
