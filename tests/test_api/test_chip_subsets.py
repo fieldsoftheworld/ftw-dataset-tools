@@ -261,18 +261,15 @@ class TestRanks:
         assert rows["background"].all()
         assert rows["subset_random_rank"].tolist() == list(range(len(rows)))
 
-    def test_rows_without_a_split_have_no_rank(self, chips: pd.DataFrame) -> None:
+    def test_a_row_without_a_split_is_an_error(self, chips: pd.DataFrame) -> None:
         df = chips.copy()
         df.loc[df.index[:5], "split_admin2_v1"] = None
         con = duckdb.connect()
         con.register("df", df)
         con.execute("CREATE TABLE chips AS SELECT * FROM df")
 
-        out = chip_subsets(con, "chips").df()
-
-        keys = set(zip(df["dataset"][:5], df["id"][:5], strict=True))
-        no_rank = out[[(d, i) in keys for d, i in zip(out["dataset"], out["id"], strict=True)]]
-        assert no_rank[list(RANK_COLUMNS)].isna().all().all()
+        with pytest.raises(ChipSubsetsError, match="5 rows without a split_admin2_v1"):
+            chip_subsets(con, "chips")
 
 
 def literal_pattern(n_bg: int, n_fields: int) -> list[bool]:

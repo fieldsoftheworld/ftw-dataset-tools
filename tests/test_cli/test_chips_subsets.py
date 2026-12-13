@@ -45,3 +45,15 @@ def test_missing_column_is_a_click_error(tmp_path: Path) -> None:
 
     assert result.exit_code != 0
     assert "admin0_iso3" in result.output
+
+
+def test_null_split_is_a_click_error(tmp_path: Path) -> None:
+    chips = make_chips(n_locations=20)
+    chips.loc[chips.index[0], "split_admin2_v1"] = None
+    path = tmp_path / "chips.parquet"
+    chips.to_parquet(path)
+
+    result = CliRunner().invoke(cli, ["chips-subsets", str(path), str(tmp_path / "o.parquet")])
+
+    assert result.exit_code != 0
+    assert "without a split_admin2_v1" in result.output

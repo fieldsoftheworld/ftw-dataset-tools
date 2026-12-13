@@ -141,6 +141,11 @@ def _check(con: duckdb.DuckDBPyConnection, source: str) -> None:
     ).fetchone()[0]
     if dupes:
         raise ChipSubsetsError(f"The chips table has {dupes:,} duplicate (dataset, id) rows")
+    no_split = con.execute(
+        f"SELECT count(*) FROM {source} WHERE {SPLIT_COLUMN} IS NULL"
+    ).fetchone()[0]
+    if no_split:
+        raise ChipSubsetsError(f"The chips table has {no_split:,} rows without a {SPLIT_COLUMN}")
 
 
 def _base(con: duckdb.DuckDBPyConnection, source: str) -> None:
@@ -175,7 +180,7 @@ def _rank_sql(strategy: Strategy) -> str:
         WITH pool AS (
             SELECT dataset, id, split, is_bg, {strategy.stratum} AS stratum,
                    substr(sha256('{name}:' || dataset || ':' || id), 1, 16) AS h
-            FROM subset_base WHERE split IS NOT NULL {pool}
+            FROM subset_base WHERE true {pool}
         ), rounds AS (
             SELECT *, row_number() OVER (PARTITION BY split, id ORDER BY h, dataset) AS rnd
             FROM pool
@@ -212,10 +217,11 @@ def chip_subsets(con: duckdb.DuckDBPyConnection, source: str) -> duckdb.DuckDBPy
     ``license_category``, ``admin0_iso3``, ``climate_zone`` and ``landcover_crops_pct`` (and
     optionally ``background``, false where absent). Returns a relation with ``OUTPUT_COLUMNS``,
     one row per (dataset, id), sorted by both, to join onto the chips table or write as a
-    sidecar. Rows without a split get null ranks.
+    sidecar. Every row must have a split.
 
     Raises:
-        ChipSubsetsError: If a column is missing or a (dataset, id) is repeated.
+        ChipSubsetsError: If a column is missing, a (dataset, id) is repeated or a row has no
+            ``split_admin2_v1``.
     """
     _check(con, source)
     _base(con, source)

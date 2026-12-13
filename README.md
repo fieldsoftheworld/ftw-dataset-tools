@@ -840,7 +840,7 @@ https://unstats.un.org/unsd/methodology/m49/overview/ on 2026-12-13) and six 0-b
 `split_admin2_v1` split: `subset_random_rank`, `subset_country_open_rank`,
 `subset_country_all_rank`, `subset_climate_open_rank`, `subset_climate_all_rank` and
 `subset_landcover_open_rank`. The subset of `n` chips of a split is its rows with `rank < n`,
-so subsets are nested. `*_open_*` ranks (and the random one) cover `public-domain` and
+so subsets are nested. Every row must have a `split_admin2_v1`; a null is an error. `*_open_*` ranks (and the random one) cover `public-domain` and
 `attribution` chips only and are null elsewhere; `*_all_*` cover every chip.
 
 - A location is an `id`. Each location's rows (years) are ordered by the first 16 hex
