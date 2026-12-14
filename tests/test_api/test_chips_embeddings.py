@@ -315,7 +315,7 @@ class TestRunning:
     def test_a_persistent_read_error_stops_the_run(
         self, tmp_path: Path, aef: str, monkeypatch
     ) -> None:
-        def broken(self, window):
+        def broken(_self, _window):
             raise OSError("down")
 
         monkeypatch.setattr(fe.AefSource, "read", broken)

@@ -536,9 +536,7 @@ def chips_embeddings(
             if unknown:
                 raise ChipEmbeddingsError(f"Not in the chips to embed: {', '.join(unknown)}")
             rows = [r for r in rows if r[0] in set(datasets)]
-        parts, reused, done = _run_datasets(
-            con, rows, parts_dir, workers, index, all_rows, on_progress
-        )
+        parts, reused = _run_datasets(con, rows, parts_dir, workers, index, all_rows, on_progress)
         table = _combine(parts, output, index, all_rows)
     except (duckdb.Error, pa.ArrowException, pyproj.exceptions.ProjError) as err:
         raise ChipEmbeddingsError(f"Cannot compute the chip embeddings: {err}") from err
@@ -560,8 +558,8 @@ def _run_datasets(
     index: str,
     all_rows: bool,
     on_progress: Callable[[int, int], None] | None,
-) -> tuple[list[Path], int, int]:
-    """Compute (or reuse) each dataset's part; returns the part paths, reused count, chips."""
+) -> tuple[list[Path], int]:
+    """Compute (or reuse) each dataset's part; returns the part paths and how many were reused."""
     parts, reused, done = [], 0, 0
     total = sum(r[2] for r in rows)
     sources: dict[int, AefSource | None] = {}
@@ -591,4 +589,4 @@ def _run_datasets(
         done += n
         if on_progress is not None:
             on_progress(done, total)
-    return parts, reused, done
+    return parts, reused
