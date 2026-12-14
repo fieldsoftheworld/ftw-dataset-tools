@@ -23,9 +23,10 @@ Which pixel gives the class (chips are 1-2.5 km, a few pixels across):
 2. The class is the majority of the *land* pixels among them (class 0 is not a candidate: a
    chip that is mostly sea and partly coast gets the coast's class). A tie goes to the class
    of the pixel nearest the chip's centre, then to the pixel first in row-major order.
-3. A chip touching no land pixel gets the nearest land pixel within ``COAST_PIXELS`` (2)
-   pixels of its box, nearest by pixel distance from the box. Beyond that it is null:
-   background chips that lie at sea legitimately have no zone.
+3. A chip touching no land pixel gets the nearest land pixel within ``COAST_PIXELS`` (10)
+   pixels of its box (about 10 km), nearest by pixel distance from the box, within a disc
+   around the box. Beyond that it is null: background chips that lie at open sea legitimately have
+   no zone.
 
 A chip whose footprint spans more than ``MAX_CHIP_DEGREES`` of longitude or latitude (one
 that crosses the antimeridian is stored as spanning the globe) gets null and is counted in
@@ -113,8 +114,9 @@ OUTPUT_COLUMNS = ("id", "climate_zone", "climate_zone_code", "climate_zone_name"
 #: The columns a chips table gets: everything but the ``id`` key.
 VALUE_COLUMNS = OUTPUT_COLUMNS[1:]
 
-#: How far from the chip's box (in pixels) the nearest land pixel may be for a coastal chip.
-COAST_PIXELS = 2
+#: How far from the chip's box (in pixels, about 1 km each) the nearest land pixel may be for a
+#: coastal chip: a chip at sea within about 10 km of land takes the nearest land's class.
+COAST_PIXELS = 10
 #: A footprint wider than this (degrees) is not one chip's: it crosses the antimeridian.
 MAX_CHIP_DEGREES = 1.0
 
@@ -213,7 +215,10 @@ def _majority(land: np.ndarray, rows: np.ndarray, cols: np.ndarray, centre: tupl
 
 
 def _classify_box(
-    grid: np.ndarray, box: tuple[int, int, int, int], centre: tuple[float, float]
+    grid: np.ndarray,
+    box: tuple[int, int, int, int],
+    centre: tuple[float, float],
+    coast_pixels: int = COAST_PIXELS,
 ) -> tuple[int, bool]:
     """(class code or 0, whether it came from the coastal reach) for a box of pixels.
 
@@ -228,21 +233,23 @@ def _classify_box(
     is_land = (window > 0) & (window < _N_CODES)
     if is_land.any():
         return _majority(window[is_land], rows[is_land], cols[is_land], centre), False
-    return _nearest_land(grid, box), True
+    return _nearest_land(grid, box, coast_pixels), True
 
 
-def _nearest_land(grid: np.ndarray, box: tuple[int, int, int, int]) -> int:
-    """The land class nearest the box within ``COAST_PIXELS`` of it, else 0."""
+def _nearest_land(
+    grid: np.ndarray, box: tuple[int, int, int, int], coast_pixels: int = COAST_PIXELS
+) -> int:
+    """The land class nearest the box within ``coast_pixels`` of it, else 0."""
     r0, r1, c0, c1 = box
-    top, left = max(r0 - COAST_PIXELS, 0), max(c0 - COAST_PIXELS, 0)
-    window = grid[top : r1 + COAST_PIXELS + 1, left : c1 + COAST_PIXELS + 1]
+    top, left = max(r0 - coast_pixels, 0), max(c0 - coast_pixels, 0)
+    window = grid[top : r1 + coast_pixels + 1, left : c1 + coast_pixels + 1]
     rows, cols = np.nonzero((window > 0) & (window < _N_CODES))
     if len(rows) == 0:
         return 0
     rows, cols = rows + top, cols + left
     dist = np.maximum(r0 - rows, 0).astype(float) ** 2 + np.maximum(rows - r1, 0) ** 2
     dist += np.maximum(c0 - cols, 0).astype(float) ** 2 + np.maximum(cols - c1, 0) ** 2
-    reach = dist <= COAST_PIXELS**2  # a disc around the box, not the square corners
+    reach = dist <= coast_pixels**2  # a disc around the box, not the square corners
     if not reach.any():
         return 0
     nearest = int(np.argmin(np.where(reach, dist, np.inf)))  # row-major first on a tie
@@ -256,8 +263,13 @@ class _Tally:
     too_wide: int
 
 
-def classify_boxes(raster: Path | str, bounds: np.ndarray) -> _Tally:
-    """Climate class code per chip box (west, south, east, north), 0 where there is none."""
+def classify_boxes(
+    raster: Path | str, bounds: np.ndarray, coast_pixels: int = COAST_PIXELS
+) -> _Tally:
+    """Climate class code per chip box (west, south, east, north), 0 where there is none.
+
+    A box with no land pixel takes the nearest land within ``coast_pixels`` pixels of it.
+    """
     codes = np.zeros(len(bounds), dtype=np.int16)
     wide = (bounds[:, 2] - bounds[:, 0] > MAX_CHIP_DEGREES) | (
         bounds[:, 3] - bounds[:, 1] > MAX_CHIP_DEGREES
@@ -278,7 +290,7 @@ def classify_boxes(raster: Path | str, bounds: np.ndarray) -> _Tally:
         # the footprint's centre, in pixel coordinates where a pixel's centre is its index
         crow = (north - (b[:, 1] + b[:, 3]) / 2) / res_y - 0.5
         ccol = ((b[:, 0] + b[:, 2]) / 2 - west) / res_x - 0.5
-        margin = COAST_PIXELS + 1
+        margin = coast_pixels + 1
         top, left = max(int(row0.min()) - margin, 0), max(int(col0.min()) - margin, 0)
         bottom = min(int(row1.max()) + margin + 1, src.height)
         right = min(int(col1.max()) + margin + 1, src.width)
@@ -292,7 +304,9 @@ def classify_boxes(raster: Path | str, bounds: np.ndarray) -> _Tally:
     for i, r0, r1, c0, c1, cr, cc in boxes:
         if r1 < 0 or c1 < 0 or r0 >= grid.shape[0] or c0 >= grid.shape[1]:
             continue
-        code, coast = _classify_box(grid, (int(r0), int(r1), int(c0), int(c1)), (cr, cc))
+        code, coast = _classify_box(
+            grid, (int(r0), int(r1), int(c0), int(c1)), (cr, cc), coast_pixels
+        )
         codes[i] = code
         from_coast += coast and code > 0
     return _Tally(codes, from_coast, int(wide.sum()))
@@ -374,6 +388,7 @@ def chips_climate(
     cache_dir: Path | str = DEFAULT_CACHE_DIR,
     id_col: str = "id",
     known_file: Path | str | None = None,
+    coast_pixels: int = COAST_PIXELS,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> ClimateResult:
     """Write the Koppen-Geiger zone of every distinct chip id in a chips table to Parquet.
@@ -388,6 +403,8 @@ def chips_climate(
         id_col: Chip id column, written as ``id``.
         known_file: A chips table that already has ``climate_zone``: the ids it has a zone
             for are left out of this run.
+        coast_pixels: How far (in pixels, about 1 km) a chip with no land pixel may be from the
+            nearest land and still take its class; 0 turns the fallback off.
         on_progress: Called with (chips done, total chips); the run is a single pass, so
             it reports once, at the end.
 
@@ -395,6 +412,8 @@ def chips_climate(
         ClimateError: If the table lacks the columns or is not in lon/lat, the map cannot
             be fetched or is not an EPSG:4326 raster.
     """
+    if coast_pixels < 0:
+        raise ClimateError(f"coast_pixels must be 0 or more (got {coast_pixels})")
     chips = Path(chips_file)
     known = Path(known_file) if known_file else None
     ids, bounds, n_known = _read_boxes(chips, id_col, known)
@@ -404,7 +423,7 @@ def chips_climate(
     logger.info(f"Reading the climate zone of {len(ids):,} chips ({n_known:,} already known)")
     try:
         tally = (
-            classify_boxes(map_path, bounds)
+            classify_boxes(map_path, bounds, coast_pixels)
             if map_path is not None
             else _Tally(np.zeros(0, dtype=np.int16), 0, 0)
         )

@@ -148,17 +148,69 @@ class TestClassify:
         assert read(out)["a"][0] == "Cfb"
         assert result.chips_from_coast == 1
 
-    def test_chip_more_than_two_pixels_from_land_is_null(
-        self, tmp_path: Path, grid: np.ndarray
-    ) -> None:
+    def test_chip_beyond_the_coastal_reach_is_null(self, tmp_path: Path, grid: np.ndarray) -> None:
         # rows 16-17, cols 1-2: the nearest land is 4 pixels away (col 6)
         chips = write_chips(tmp_path / "c.parquet", {"a": pixel_box(16, 17, 1, 2)})
         out = tmp_path / "o.parquet"
 
-        result = run(chips, out, raster=write_raster(tmp_path / "r.tif", grid))
+        result = run(chips, out, raster=write_raster(tmp_path / "r.tif", grid), coast_pixels=2)
 
         assert read(out)["a"] == (None, None, None)
         assert result.chips_without_zone == 1
+
+    def test_the_default_reach_is_ten_pixels(self, tmp_path: Path) -> None:
+        assert chips_climate.COAST_PIXELS == 10
+        sea = np.zeros((30, 60), dtype="uint8")
+        sea[:, 30:] = 15  # land from col 30
+        chips = write_chips(
+            tmp_path / "c.parquet",
+            {
+                "near": pixel_box(5, 6, 19, 20),  # 9 pixels of sea between: land 10 away
+                "far": pixel_box(5, 6, 18, 19),  # land 11 pixels away
+            },
+        )
+        out = tmp_path / "o.parquet"
+
+        result = run(chips, out, raster=write_raster(tmp_path / "r.tif", sea))
+
+        zones = read(out)
+        assert zones["near"][0] == "Cfb"
+        assert zones["far"][0] is None
+        assert result.chips_from_coast == 1
+
+    def test_the_reach_is_a_disc_not_a_square(self, tmp_path: Path) -> None:
+        sea = np.zeros((40, 40), dtype="uint8")
+        sea[20:, 20:] = 15  # a land corner at row 20, col 20
+        # the box's corner is at (row 9, col 9): the land is 11 rows and 11 cols away,
+        # inside the square of 10 + 1 but 15.6 pixels away
+        chips = write_chips(tmp_path / "c.parquet", {"a": pixel_box(8, 9, 8, 9)})
+        out = tmp_path / "o.parquet"
+
+        run(chips, out, raster=write_raster(tmp_path / "r.tif", sea), coast_pixels=11)
+
+        assert read(out)["a"][0] is None
+
+    def test_zero_coast_pixels_turns_the_fallback_off(
+        self, tmp_path: Path, grid: np.ndarray
+    ) -> None:
+        chips = write_chips(tmp_path / "c.parquet", {"a": pixel_box(13, 14, 2, 3)})
+        out = tmp_path / "o.parquet"
+
+        result = run(chips, out, raster=write_raster(tmp_path / "r.tif", grid), coast_pixels=0)
+
+        assert read(out)["a"] == (None, None, None)
+        assert result.chips_from_coast == 0
+
+    def test_negative_coast_pixels_is_an_error(self, tmp_path: Path, grid: np.ndarray) -> None:
+        chips = write_chips(tmp_path / "c.parquet", {"a": pixel_box(13, 14, 2, 3)})
+
+        with pytest.raises(ClimateError, match="coast_pixels"):
+            run(
+                chips,
+                tmp_path / "o.parquet",
+                raster=write_raster(tmp_path / "r.tif", grid),
+                coast_pixels=-1,
+            )
 
     def test_chip_outside_the_map_is_null(self, tmp_path: Path, grid: np.ndarray) -> None:
         far = box(WEST + 50, NORTH + 5, WEST + 50.01, NORTH + 5.01)
@@ -346,7 +398,12 @@ class TestReviewFindings:
         g[:, 7:] = 15
         chips = write_chips(tmp_path / "c.parquet", {"a": pixel_box(3, 4, 2, 3)})
 
-        result = run(chips, tmp_path / "o.parquet", raster=write_raster(tmp_path / "r.tif", g))
+        result = run(
+            chips,
+            tmp_path / "o.parquet",
+            raster=write_raster(tmp_path / "r.tif", g),
+            coast_pixels=2,
+        )
 
         assert read(tmp_path / "o.parquet")["a"] == (None, None, None)
         assert result.chips_with_zone == 0
@@ -356,7 +413,12 @@ class TestReviewFindings:
         g[7, 7] = 15  # the box is pixel (4, 4): this is (2, 2) away, 2.83 pixels
         chips = write_chips(tmp_path / "c.parquet", {"a": pixel_box(4, 4, 4, 4)})
 
-        run(chips, tmp_path / "o.parquet", raster=write_raster(tmp_path / "r.tif", g))
+        run(
+            chips,
+            tmp_path / "o.parquet",
+            raster=write_raster(tmp_path / "r.tif", g),
+            coast_pixels=2,
+        )
 
         assert read(tmp_path / "o.parquet")["a"] == (None, None, None)
 

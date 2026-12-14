@@ -9,12 +9,12 @@ ranked on its own; null where the row is outside the variant's pool):
 
 - ``subset_random_rank``: random order, open licenses only.
 - ``subset_country_open_rank``, ``subset_country_all_rank``: equal numbers of chips per country
-  (``admin0_iso3``; a null country is a stratum of its own), until a country runs out.
+  (``admin0_iso3``), until a country runs out. A null country is not a stratum (see rule 3).
 - ``subset_climate_open_rank``, ``subset_climate_all_rank``: the same per Koppen-Geiger zone
-  (``climate_zone``; null is a stratum).
+  (``climate_zone``; null is not a stratum).
 - ``subset_landcover_open_rank``: the same per share of crops, ``landcover_crops_pct``
   in 0-25, 25-50, 50-75 and 75-100 (the lower bound belongs to the bin, 100 to the last; null
-  is a stratum).
+  is not a stratum).
 
 "Open" is ``license_category`` in ``OPEN_LICENSES`` (public-domain and attribution); the
 ``*_open_rank`` columns and the random rank are null for the other licenses, the ``*_all_rank``
@@ -34,7 +34,11 @@ Rules, applied per variant and split:
 3. **Two streams.** In a round, background chips (``background`` true) and field chips are
    ordered separately: by (index within stratum, hash), where the index counts the stratum's
    rows of that stream in hash order. This is round-robin over strata, so every prefix holds
-   equal numbers per stratum until a stratum runs out. ``random`` has a single stratum.
+   equal numbers per stratum until a stratum runs out. ``random`` has a single stratum. Rows
+   whose stratum key is null (no country, no climate zone, no crops share) are not a stratum:
+   within their stream and round they come after every row with a key, ordered by hash, so
+   they enter a subset only once the strata of their round have run out. A stream whose keys
+   are all null is ranked by hash alone.
 4. **Background share.** The two streams of a round are merged so that position ``k`` of the
    split (0-based) is a background chip where ``round(0.11 * (k + 1))`` (halves up) exceeds
    ``round(0.11 * k)``, and a field chip elsewhere: every prefix of ``n`` chips holds
@@ -157,7 +161,8 @@ def _base(con: duckdb.DuckDBPyConnection, source: str) -> None:
         CREATE OR REPLACE TEMP TABLE subset_base AS
         SELECT dataset, id, {SPLIT_COLUMN} AS split, {background} AS is_bg,
                coalesce(license_category IN ({open_list}), false) AS is_open,
-               admin0_iso3, climate_zone, landcover_crops_pct
+               admin0_iso3::VARCHAR AS admin0_iso3, climate_zone::VARCHAR AS climate_zone,
+               landcover_crops_pct
         FROM {source}
     """)
 
@@ -185,12 +190,12 @@ def _rank_sql(strategy: Strategy) -> str:
             SELECT *, row_number() OVER (PARTITION BY split, id ORDER BY h, dataset) AS rnd
             FROM pool
         ), strata AS (
-            SELECT *, row_number() OVER (
+            SELECT *, stratum IS NULL AS no_stratum, row_number() OVER (
                 PARTITION BY split, rnd, is_bg, stratum ORDER BY h, dataset, id) AS idx
             FROM rounds
         ), streams AS (
             SELECT *, row_number() OVER (
-                PARTITION BY split, rnd, is_bg ORDER BY idx, h, dataset, id) - 1 AS sidx
+                PARTITION BY split, rnd, is_bg ORDER BY no_stratum, idx, h, dataset, id) - 1 AS sidx
             FROM strata
         ), starts AS (
             SELECT split, rnd, sum(count(*)) OVER (PARTITION BY split ORDER BY rnd) - count(*) AS k0

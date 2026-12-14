@@ -855,8 +855,9 @@ The zone of a chip is the majority class of the land pixels its bounding box tou
 (all-touched, so a chip of 1-2.5 km, a few pixels across, always gets at least one); a tie
 goes to the pixel nearest the chip's centre. The map's class 0 (ocean) is never a
 candidate, so a chip that is mostly sea and partly coast gets the coast's class. A chip with
-no land pixel gets the nearest land pixel within 2 pixels of its box (about 2 km); farther
-out it is null, so background chips at sea can have no climate zone. A footprint wider than
+no land pixel gets the nearest land pixel within 10 pixels of its box (about 10 km, a disc
+around the box; `--coast-pixels` changes it, 0 turns it off); farther out it is null, so
+background chips at open sea can have no climate zone. A footprint wider than
 1 degree (one that crosses the antimeridian) is null. `--known` skips the chips a published
 table already has a zone for. On the 620,671 locations of a 3.09M-row root table the run
 takes about 10 seconds.
@@ -916,9 +917,10 @@ so subsets are nested. Every row must have a `split_admin2_v1`; a null is an err
   either kind runs out in a round, the other continues, and the share lost is not made up in
   later rounds (a round is every location's first year, then every second year, and so on).
 - The country, climate and land-cover variants take equal numbers per stratum
-  (`admin0_iso3`, `climate_zone`, `landcover_crops_pct` in 0-25 / 25-50 / 50-75 / 75-100; a
-  null is its own stratum) in round-robin, separately among field and background chips, until
-  a stratum runs out.
+  (`admin0_iso3`, `climate_zone`, `landcover_crops_pct` in 0-25 / 25-50 / 50-75 / 75-100) in
+  round-robin, separately among field and background chips, until a stratum runs out. A null
+  key is not a stratum: in its round and stream, those rows come after every row with a
+  key, ordered by hash.
 
 Ranking a 3.4M-row table takes about 6 s.
 
