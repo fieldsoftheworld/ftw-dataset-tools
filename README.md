@@ -113,7 +113,7 @@ slow.
 
 Chip items are written to render straight out of the box: each season's true-colour
 source scene is mirrored onto the item as a `visual` asset, mask classes carry
-`color_hint` colours, and `renders` supplies the nodata and the continuous colour ramps
+`color_hint` colours, and `renders` supplies the class colormaps and the continuous colour ramps
 (see [docs/stac-extension.md](docs/stac-extension.md#rendering)).
 
 **docs stage.** The final stage turns what was measured about the collection into

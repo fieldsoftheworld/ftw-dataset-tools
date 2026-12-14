@@ -39,6 +39,11 @@ def _item(assets: dict[str, list[dict] | None]) -> pystac.Item:
     return item
 
 
+TRANSPARENT = [0, 0, 0, 0]
+FIELD = [0, 158, 115, 255]  # LABEL_COLORS["field"] 009E73
+BOUNDARY = [213, 94, 0, 255]  # LABEL_COLORS["boundary"] D55E00
+
+
 class TestBuildItemRenders:
     def test_only_assets_present_get_renders(self) -> None:
         from ftw_dataset_tools.api.renders import build_item_renders
@@ -54,8 +59,8 @@ class TestBuildItemRenders:
 
         assert build_item_renders(_item({"thumbnail": None})) == {}
 
-    def test_categorical_renders_carry_no_colormap(self) -> None:
-        """Colours for categorical masks come from classification:classes, not renders."""
+    def test_categorical_renders_colour_each_class_and_carry_no_nodata(self) -> None:
+        """0 is a real class, so background is a transparent colormap entry, not nodata."""
         from ftw_dataset_tools.api.renders import build_item_renders
 
         renders = build_item_renders(
@@ -69,10 +74,14 @@ class TestBuildItemRenders:
         )
 
         for key in ("semantic_2class", "semantic_3class", "decode_boundary"):
-            assert set(renders[key]) == {"assets", "title", "nodata"}
-            assert renders[key]["nodata"] == 0
-            assert "colormap" not in renders[key]
-            assert "colormap_name" not in renders[key]
+            assert set(renders[key]) == {"assets", "title", "colormap"}
+        assert renders["semantic_2class"]["colormap"] == {"0": TRANSPARENT, "1": FIELD}
+        assert renders["semantic_3class"]["colormap"] == {
+            "0": TRANSPARENT,
+            "1": FIELD,
+            "2": BOUNDARY,
+        }
+        assert renders["decode_boundary"]["colormap"] == {"0": TRANSPARENT, "1": BOUNDARY}
 
     def test_instance_stretches_over_the_ids_actually_present(self) -> None:
         """Instance ids are global, so the stretch must start at the chip's own minimum."""
@@ -110,23 +119,24 @@ class TestBuildItemRenders:
         renders = build_item_renders(_item({"decode_distance_mask": None}))
 
         assert renders["decode_distance"]["rescale"] == [[0, 1]]
-        assert renders["decode_distance"]["nodata"] == 0
         assert renders["decode_distance"]["colormap_name"] == "viridis"
 
-    def test_decode_distance_uses_declared_band_nodata(self) -> None:
+    def test_decode_distance_has_no_nodata_because_zero_is_a_boundary_pixel(self) -> None:
         from ftw_dataset_tools.api.renders import build_item_renders
 
         renders = build_item_renders(
             _item({"decode_distance_mask": [{"nodata": -1, "data_type": "float32"}]})
         )
 
-        assert renders["decode_distance"]["nodata"] == -1
+        assert "nodata" not in renders["decode_distance"]
+        assert "colormap" not in renders["decode_distance"]
 
 
 class TestBackgroundValue:
-    """Presence-only datasets label background 3, so the renders must hide 3, not 0."""
+    """Presence-only and label-extent datasets change which classes the colormap holds."""
 
-    def test_dataset_background_reaches_the_class_valued_masks(self) -> None:
+    def test_presence_only_unknown_is_transparent_and_has_no_nodata(self) -> None:
+        """Class 3 covers most of a chip and has no colour hint, so it must not be drawn."""
         from ftw_dataset_tools.api.renders import build_item_renders
 
         renders = build_item_renders(
@@ -140,11 +150,50 @@ class TestBackgroundValue:
             background_value=3,
         )
 
-        assert renders["semantic_2class"]["nodata"] == 3
-        assert renders["semantic_3class"]["nodata"] == 3
+        assert renders["semantic_2class"]["colormap"] == {
+            "0": TRANSPARENT,
+            "1": FIELD,
+            "3": TRANSPARENT,
+        }
+        assert renders["semantic_3class"]["colormap"] == {
+            "1": FIELD,
+            "2": BOUNDARY,
+            "3": TRANSPARENT,
+        }
+        assert "nodata" not in renders["semantic_2class"]
+        assert "nodata" not in renders["semantic_3class"]
         assert renders["instance"]["nodata"] == 0
 
-    def test_decode_layers_always_use_zero(self) -> None:
+    def test_label_extent_draws_unknown_in_its_grey_hint(self) -> None:
+        from ftw_dataset_tools.api.renders import build_item_renders
+
+        renders = build_item_renders(
+            _item({"semantic_2class_mask": None, "semantic_3class_mask": None}),
+            label_extent=True,
+        )
+
+        grey = [153, 153, 153, 255]
+        assert renders["semantic_2class"]["colormap"] == {
+            "0": TRANSPARENT,
+            "1": FIELD,
+            "3": grey,
+        }
+        assert renders["semantic_3class"]["colormap"]["3"] == grey
+
+    def test_label_extent_wins_over_presence_only_for_unknown(self) -> None:
+        from ftw_dataset_tools.api.renders import build_item_renders
+
+        renders = build_item_renders(
+            _item({"semantic_2class_mask": None}), background_value=3, label_extent=True
+        )
+
+        assert renders["semantic_2class"]["colormap"] == {
+            "0": TRANSPARENT,
+            "1": FIELD,
+            "3": [153, 153, 153, 255],
+        }
+
+    def test_decode_layers_ignore_the_dataset_background(self) -> None:
         """The DECODE layers fold presence-only background into 0, so 0 it stays."""
         from ftw_dataset_tools.api.renders import build_item_renders
 
@@ -153,26 +202,25 @@ class TestBackgroundValue:
             background_value=3,
         )
 
-        assert renders["decode_boundary"]["nodata"] == 0
-        assert renders["decode_distance"]["nodata"] == 0
-
-    def test_declared_band_nodata_still_wins_for_decode_distance(self) -> None:
-        from ftw_dataset_tools.api.renders import build_item_renders
-
-        renders = build_item_renders(
-            _item({"decode_distance_mask": [{"nodata": -1}]}), background_value=3
-        )
-
-        assert renders["decode_distance"]["nodata"] == -1
+        assert renders["decode_boundary"]["colormap"] == {"0": TRANSPARENT, "1": BOUNDARY}
+        assert "nodata" not in renders["decode_distance"]
 
     def test_collection_renders_take_the_background_too(self) -> None:
         from ftw_dataset_tools.api.renders import build_collection_renders
 
         renders = build_collection_renders(background_value=3)
 
-        assert renders["semantic_2class_mask"]["nodata"] == 3
+        assert renders["semantic_2class_mask"]["colormap"]["3"] == TRANSPARENT
+        assert "nodata" not in renders["semantic_2class_mask"]
         assert renders["instance_mask"]["nodata"] == 0
-        assert renders["decode_boundary_mask"]["nodata"] == 0
+        assert renders["decode_boundary_mask"]["colormap"] == {"0": TRANSPARENT, "1": BOUNDARY}
+
+    def test_collection_renders_take_the_label_extent(self) -> None:
+        from ftw_dataset_tools.api.renders import build_collection_renders
+
+        renders = build_collection_renders(label_extent=True)
+
+        assert renders["semantic_3class_mask"]["colormap"]["3"] == [153, 153, 153, 255]
 
 
 class TestBuildCollectionRenders:
@@ -189,7 +237,8 @@ class TestBuildCollectionRenders:
             "instance_mask",
         }
         assert renders["semantic_3class_mask"]["assets"] == ["semantic_3class_mask"]
-        assert "colormap" not in renders["semantic_3class_mask"]
+        assert renders["semantic_3class_mask"]["colormap"]["0"] == TRANSPARENT
+        assert "nodata" not in renders["semantic_3class_mask"]
         assert renders["instance_mask"]["colormap_name"] == "viridis"
         assert renders["instance_mask"]["nodata"] == 0
         assert renders["decode_distance_mask"]["rescale"] == [[0, 1]]
@@ -227,24 +276,25 @@ class TestBoundaryOverlayColouring:
         overlay, item = self._overlay({"decode_boundary_mask": None})
 
         assert overlay["assets"] == ["decode_boundary_mask"]
-        # No colormap on the render: colour comes from the band's classes, which
-        # api.assets writes from this table when the asset is decorated.
-        assert "colormap" not in overlay
-        assert "colormap_name" not in overlay
+        # The colormap is built from the band's classes, which api.assets writes
+        # from this table when the asset is decorated.
+        assert overlay["colormap"] == {"0": TRANSPARENT, "1": BOUNDARY}
         assert item.assets[overlay["assets"][0]].href.endswith(".tif")
         hints = {name: LABEL_COLORS.get(name) for _, name, _ in MASK_CLASSES["decode_boundary"]}
         assert hints == {"background": None, "boundary": "D55E00"}
 
-    def test_the_chosen_overlay_hides_its_background(self) -> None:
+    def test_the_chosen_overlay_draws_its_background_transparent(self) -> None:
         overlay, _ = self._overlay({"decode_boundary_mask": None})
 
-        assert overlay["nodata"] == 0
+        assert overlay["colormap"]["0"] == TRANSPARENT
+        assert "nodata" not in overlay
 
-    def test_the_fallback_overlay_hides_its_background_too(self) -> None:
+    def test_the_fallback_overlay_draws_its_background_transparent_too(self) -> None:
         overlay, _ = self._overlay({"semantic_2class_mask": None})
 
         assert overlay["assets"] == ["semantic_2class_mask"]
-        assert overlay["nodata"] == 0
+        assert overlay["colormap"]["0"] == TRANSPARENT
+        assert "nodata" not in overlay
 
 
 class TestLabelColors:
