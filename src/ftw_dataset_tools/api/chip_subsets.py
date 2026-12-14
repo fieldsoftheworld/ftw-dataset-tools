@@ -74,9 +74,12 @@ __all__ = [
     "OPEN_LICENSES",
     "OUTPUT_COLUMNS",
     "RANK_COLUMNS",
+    "ROUND_ONE_COLUMNS",
+    "ROUND_ONE_STRATEGY",
     "STRATEGIES",
     "ChipSubsetsError",
     "chip_subsets",
+    "round_one_rows",
     "write_chip_subsets",
 ]
 
@@ -135,9 +138,11 @@ class ChipSubsetsError(Exception):
     """The chips table lacks a column or has duplicate (dataset, id) rows."""
 
 
-def _check(con: duckdb.DuckDBPyConnection, source: str) -> None:
+def _check(
+    con: duckdb.DuckDBPyConnection, source: str, required: tuple[str, ...] = REQUIRED_COLUMNS
+) -> None:
     columns = {row[0] for row in con.execute(f"DESCRIBE SELECT * FROM {source}").fetchall()}
-    missing = [c for c in REQUIRED_COLUMNS if c not in columns]
+    missing = [c for c in required if c not in columns]
     if missing:
         raise ChipSubsetsError(f"The chips table has no {', '.join(missing)} column")
     dupes = con.execute(
@@ -152,6 +157,10 @@ def _check(con: duckdb.DuckDBPyConnection, source: str) -> None:
         raise ChipSubsetsError(f"The chips table has {no_split:,} rows without a {SPLIT_COLUMN}")
 
 
+def _col(name: str, columns: set[str], missing: str) -> str:
+    return name if name in columns else missing
+
+
 def _base(con: duckdb.DuckDBPyConnection, source: str) -> None:
     """Create ``subset_base``, the columns the ranks need."""
     columns = {row[0] for row in con.execute(f"DESCRIBE SELECT * FROM {source}").fetchall()}
@@ -161,10 +170,29 @@ def _base(con: duckdb.DuckDBPyConnection, source: str) -> None:
         CREATE OR REPLACE TEMP TABLE subset_base AS
         SELECT dataset, id, {SPLIT_COLUMN} AS split, {background} AS is_bg,
                coalesce(license_category IN ({open_list}), false) AS is_open,
-               admin0_iso3::VARCHAR AS admin0_iso3, climate_zone::VARCHAR AS climate_zone,
-               landcover_crops_pct
+               {_col("admin0_iso3", columns, "NULL::VARCHAR")}::VARCHAR AS admin0_iso3,
+               {_col("climate_zone", columns, "NULL::VARCHAR")}::VARCHAR AS climate_zone,
+               {_col("landcover_crops_pct", columns, "NULL::DOUBLE")} AS landcover_crops_pct
         FROM {source}
     """)
+
+
+def _pool_rounds_cte(strategy: Strategy) -> str:
+    """The ``pool`` and ``rounds`` CTEs of one variant: its rows, each with its round.
+
+    Shared by the ranks and by :func:`round_one_rows`, so both pick the same row of a
+    location: the one first in the hash order of the strategy's name.
+    """
+    name = strategy.name
+    pool = "AND is_open" if strategy.open_only else ""
+    return f"""pool AS (
+            SELECT dataset, id, split, is_bg, {strategy.stratum} AS stratum,
+                   substr(sha256('{name}:' || dataset || ':' || id), 1, 16) AS h
+            FROM subset_base WHERE true {pool}
+        ), rounds AS (
+            SELECT *, row_number() OVER (PARTITION BY split, id ORDER BY h, dataset) AS rnd
+            FROM pool
+        )"""
 
 
 def _rank_sql(strategy: Strategy) -> str:
@@ -179,17 +207,9 @@ def _rank_sql(strategy: Strategy) -> str:
     leaves.
     """
     name, pct = strategy.name, BACKGROUND_PERCENT
-    pool = "AND is_open" if strategy.open_only else ""
     return f"""
         CREATE OR REPLACE TEMP TABLE subset_rank_{name} AS
-        WITH pool AS (
-            SELECT dataset, id, split, is_bg, {strategy.stratum} AS stratum,
-                   substr(sha256('{name}:' || dataset || ':' || id), 1, 16) AS h
-            FROM subset_base WHERE true {pool}
-        ), rounds AS (
-            SELECT *, row_number() OVER (PARTITION BY split, id ORDER BY h, dataset) AS rnd
-            FROM pool
-        ), strata AS (
+        WITH {_pool_rounds_cte(strategy)}, strata AS (
             SELECT *, stratum IS NULL AS no_stratum, row_number() OVER (
                 PARTITION BY split, rnd, is_bg, stratum ORDER BY h, dataset, id) AS idx
             FROM rounds
@@ -213,6 +233,36 @@ def _rank_sql(strategy: Strategy) -> str:
                (row_number() OVER (PARTITION BY split ORDER BY rnd, k) - 1)::INTEGER AS rank
         FROM slotted
     """
+
+
+#: The strategy whose round-1 rows get a chip embedding: the open pool, hashed as the
+#: diversity rank will be. Its stratum is not used to pick a row.
+ROUND_ONE_STRATEGY = Strategy("diversity_open", True, "NULL")
+ROUND_ONE_COLUMNS = ("dataset", "id", SPLIT_COLUMN, "license_category")
+
+
+def round_one_rows(
+    con: duckdb.DuckDBPyConnection,
+    source: str,
+    strategy: Strategy = ROUND_ONE_STRATEGY,
+) -> duckdb.DuckDBPyRelation:
+    """The round-1 row of every location of ``strategy``'s pool: (dataset, id, split).
+
+    These are exactly the rows :func:`chip_subsets` ranks first for the strategy (rule 1):
+    the first row of each (split, id) in hash order. ``source`` needs only ``dataset``, ``id``,
+    ``split_admin2_v1`` and ``license_category`` (and optionally ``background``). Rows come
+    sorted by (dataset, id).
+
+    Raises:
+        ChipSubsetsError: If a column is missing, a (dataset, id) is repeated or a row has no
+            split.
+    """
+    _check(con, source, ROUND_ONE_COLUMNS)
+    _base(con, source)
+    return con.sql(
+        f"WITH {_pool_rounds_cte(strategy)} "
+        "SELECT dataset, id, split FROM rounds WHERE rnd = 1 ORDER BY dataset, id"
+    )
 
 
 def chip_subsets(con: duckdb.DuckDBPyConnection, source: str) -> duckdb.DuckDBPyRelation:

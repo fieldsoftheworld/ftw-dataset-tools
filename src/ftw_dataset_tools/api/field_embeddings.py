@@ -34,6 +34,7 @@ nothing is resampled.
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -365,6 +366,16 @@ class AefSource:
         finally:
             con.close()
         return cls(year, [_aef_tile(*row) for row in rows])
+
+    def tiles(self, zone: int) -> list[_AefTile]:
+        """The year's COG tiles in a UTM zone (bounds in that zone's own CRS)."""
+        return self._tiles.get(zone, [])
+
+    def with_opener(self, opener: Callable) -> AefSource:
+        """The same tiles, reading each COG through ``opener(path)`` (a context manager)."""
+        view = copy.copy(self)
+        view._opener = opener
+        return view
 
     def _open(self, path: str) -> Any:
         """A rasterio dataset for one COG (the Source Cooperative bucket is public)."""
