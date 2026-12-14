@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING
 import duckdb
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from ftw_dataset_tools.api import chip_subsets
@@ -145,6 +146,18 @@ def _embedded(con: duckdb.DuckDBPyConnection, embeddings: Path) -> tuple[pa.Tabl
     means = table.column("aef_mean").filter(pa.array(present))
     flat = means.combine_chunks().flatten().to_numpy(zero_copy_only=False)
     vectors = flat.reshape(-1, BANDS).astype(np.float32)
+    finite = np.isfinite(vectors).all(axis=1)
+    if not finite.all():
+        # a vector with a NaN or inf is treated as having no embedding
+        logger.warning(
+            f"{int((~finite).sum()):,} embeddings have non-finite values; left unclustered"
+        )
+        present = present.copy()
+        present[np.flatnonzero(present)[~finite]] = False
+        vectors = vectors[finite]
+    table = table.set_column(
+        table.schema.get_field_index("has_vector"), "has_vector", pa.array(present)
+    )
     return table.drop(["aef_mean"]), unit_normalise(vectors)
 
 
@@ -184,12 +197,19 @@ def _read_centroids(path: Path) -> np.ndarray:
     columns = parquet_columns(path)
     if "centroid" not in columns:
         raise ChipClustersError(f"{path} has no centroid column")
+    if CLUSTER_COLUMN not in columns:
+        raise ChipClustersError(f"{path} has no {CLUSTER_COLUMN} column")
     table = pq.read_table(path).sort_by(CLUSTER_COLUMN)
-    flat = table.column("centroid").combine_chunks().flatten().to_numpy(zero_copy_only=False)
-    centroids = flat.reshape(table.num_rows, -1).astype(np.float32)
-    if centroids.shape[1] != BANDS:
-        raise ChipClustersError(f"{path} has centroids of {centroids.shape[1]} values, not {BANDS}")
-    return centroids
+    column = table.column("centroid").combine_chunks()
+    lengths = set(pc.list_value_length(column).to_pylist())
+    if table.num_rows == 0 or lengths != {BANDS}:
+        raise ChipClustersError(
+            f"{path} must hold centroids of exactly {BANDS} values, not {lengths or 'none'}"
+        )
+    if table.column(CLUSTER_COLUMN).to_pylist() != list(range(table.num_rows)):
+        raise ChipClustersError(f"{path}: {CLUSTER_COLUMN} must be 0 to {table.num_rows - 1}")
+    flat = column.flatten().to_numpy(zero_copy_only=False)
+    return flat.reshape(table.num_rows, BANDS).astype(np.float32)
 
 
 # ---- outputs ---------------------------------------------------------------
@@ -257,6 +277,8 @@ def chips_clusters(
     emb, chips, out = Path(embeddings_file), Path(chips_file), Path(output_file)
     centroids_out = Path(centroids_file) if centroids_file else default_centroids_path(out)
     say = on_progress or (lambda _msg: None)
+    if centroids_out.resolve() == out.resolve():
+        raise ChipClustersError("The centroids file must differ from the output file")
     con = duckdb.connect(":memory:")
     try:
         rows, vectors = _embedded(con, emb)
@@ -293,13 +315,17 @@ def chips_clusters(
         "niter": niter if centroids_in is None else None,
         "library": "faiss-cpu",
         "normalisation": "aef_mean scaled to unit length",
-        "training_pool": "open (public-domain, attribution) train round-1 rows (chip_subsets)",
+        "training_pool": (
+            "open (public-domain, attribution) train round-1 rows (chip_subsets)"
+            if centroids_in is None
+            else "given centroids"
+        ),
         "train_rows": n_train,
         "centroids": centroids_out.name if centroids_in is None else Path(centroids_in).name,
     }
-    _write(table, out, meta)
     if centroids_in is None:
         _write(_centroid_table(centroids), centroids_out, meta)
+    _write(table, out, meta)
     used = int(np.unique(labels[labels >= 0]).size)
     logger.info(
         f"Clusters: {int((labels >= 0).sum()):,} of {rows.num_rows:,} rows, {used:,} used; wrote {out}"

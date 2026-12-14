@@ -126,16 +126,21 @@ class TestClusters:
 
     def test_the_pool_is_open_train_round_one_rows_only(self, tmp_path: Path) -> None:
         emb, chips_path, _ = write_inputs(tmp_path)
-        chips = pd.read_parquet(chips_path)
-        round_one = chips[chips["dataset"] == "ds_2021"]  # the other year is never first here
-        want = (
-            (round_one["split_admin2_v1"] == "train")
-            & (round_one["license_category"] == "attribution")
-        ).sum()
+        con = duckdb.connect()
+        want = con.execute(
+            f"""SELECT count(*) FROM (
+                  SELECT dataset, id, row_number() OVER (
+                    PARTITION BY id ORDER BY
+                    substr(sha256('diversity_open:' || dataset || ':' || id), 1, 16), dataset) rn,
+                    split_admin2_v1 s, license_category l
+                  FROM '{chips_path}' WHERE license_category = 'attribution')
+                WHERE rn = 1 AND s = 'train'"""
+        ).fetchone()[0]
 
         result = self.run(tmp_path, emb, chips_path)
 
         assert result.train_rows == want
+        assert want < len(pd.read_parquet(chips_path))
 
     def test_scaling_the_vectors_does_not_change_the_clusters(self, tmp_path: Path) -> None:
         emb, chips, _ = write_inputs(tmp_path)
@@ -171,6 +176,7 @@ class TestClusters:
         out = clusters_of(tmp_path / "clusters.parquet")
         assert out["aef_cluster"].isna().sum() == 5
         assert result.clustered == len(out) - 5
+        assert result.train_rows <= result.clustered
 
     def test_same_seed_same_clusters_and_centroids(self, tmp_path: Path) -> None:
         emb, chips, _ = write_inputs(tmp_path)
@@ -217,7 +223,11 @@ class TestClusters:
         df = pd.read_parquet(emb)
         chips = pd.read_parquet(chips_path)
         key = chips.set_index(["dataset", "id"])["split_admin2_v1"]
-        held = [key[(d, i)] != "train" for d, i in zip(df["dataset"], df["id"], strict=True)]
+        license_ = chips.set_index(["dataset", "id"])["license_category"]
+        held = [
+            key[(d, i)] != "train" or license_[(d, i)] != "attribution"
+            for d, i in zip(df["dataset"], df["id"], strict=True)
+        ]
         base = self.run(tmp_path, emb, chips_path)
         df.loc[held, "aef_mean"] = pd.Series([[1.0] + [0.0] * 63] * sum(held), index=df.index[held])
         (tmp_path / "moved").mkdir()
@@ -268,5 +278,40 @@ class TestErrors:
             bad,
         )
 
-        with pytest.raises(ChipClustersError, match="not 64"):
+        with pytest.raises(ChipClustersError, match="exactly 64"):
             chips_clusters(emb, chips, tmp_path / "o.parquet", centroids_in=bad)
+
+    def test_centroids_with_gaps_in_the_ids_are_refused(self, tmp_path: Path) -> None:
+        emb, chips, _ = write_inputs(tmp_path)
+        bad = tmp_path / "gaps.parquet"
+        cc._write(
+            pa.table(
+                {
+                    "aef_cluster": pa.array([0, 2], pa.int32()),
+                    "centroid": pa.array([[0.0] * 64, [1.0] * 64], pa.list_(pa.float32())),
+                }
+            ),
+            bad,
+        )
+
+        with pytest.raises(ChipClustersError, match="0 to 1"):
+            chips_clusters(emb, chips, tmp_path / "o.parquet", centroids_in=bad)
+
+    def test_the_centroids_file_may_not_be_the_output(self, tmp_path: Path) -> None:
+        emb, chips, _ = write_inputs(tmp_path)
+
+        with pytest.raises(ChipClustersError, match="differ"):
+            chips_clusters(
+                emb, chips, tmp_path / "o.parquet", centroids_file=tmp_path / "o.parquet", k=K
+            )
+
+    def test_non_finite_embeddings_are_left_unclustered(self, tmp_path: Path) -> None:
+        emb, chips, _ = write_inputs(tmp_path)
+        df = pd.read_parquet(emb)
+        df.at[0, "aef_mean"] = [float("nan")] + [0.0] * 63
+        df.to_parquet(emb)
+
+        chips_clusters(emb, chips, tmp_path / "o.parquet", k=K, seed=0)
+
+        out = clusters_of(tmp_path / "o.parquet")
+        assert out["aef_cluster"].isna().sum() == 1
