@@ -235,8 +235,9 @@ def _rank_sql(strategy: Strategy) -> str:
     """
 
 
-#: The strategy whose round-1 rows get a chip embedding: the open pool, hashed as the
-#: diversity rank will be. Its stratum is not used to pick a row.
+#: The strategy whose round-1 rows get a chip embedding: the open pool, hashed under the name
+#: ``diversity_open``, which the diversity rank must keep (the hash includes the name). Its
+#: stratum is not used to pick a row. Not in ``STRATEGIES`` until that rank exists.
 ROUND_ONE_STRATEGY = Strategy("diversity_open", True, "NULL")
 ROUND_ONE_COLUMNS = ("dataset", "id", SPLIT_COLUMN, "license_category")
 

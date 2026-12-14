@@ -97,6 +97,9 @@ logger = get_logger(__name__)
 DEFAULT_WORKERS = 8
 #: Chips per task: bounds how long a task holds its COG handles and how much work a failure loses.
 TASK_CHIPS = 2000
+#: A chip wider or taller than this (m, in its zone) is not a chip footprint (an antimeridian
+#: polygon, say); it is left empty instead of reading a huge window.
+MAX_CHIP_M = 20_000.0
 #: Key of the JSON description (attribution included) in the output's key-value metadata.
 METADATA_KEY = b"ftw:chips_embeddings"
 #: Bump when a code change alters the values, so older parts are not reused.
@@ -158,11 +161,18 @@ def _load_chips(con: duckdb.DuckDBPyConnection, chips: Path, all_rows: bool) -> 
         + ", ".join(f'"{c}"' for c in keep)
         + f" FROM read_parquet('{sql_path(chips)}')"
     )
-    selected = (
-        "(SELECT dataset, id FROM chips_src)"
-        if all_rows
-        else "(" + chip_subsets.round_one_rows(con, "chips_src").sql_query() + ")"
-    )
+    if all_rows:
+        dupes = con.execute(
+            "SELECT count(*) FROM (SELECT 1 FROM chips_src GROUP BY dataset, id HAVING count(*) > 1)"
+        ).fetchone()[0]
+        if dupes:
+            raise ChipEmbeddingsError(f"{chips} has {dupes:,} duplicate (dataset, id) rows")
+        selected = "(SELECT dataset, id FROM chips_src)"
+    else:
+        try:
+            selected = "(" + chip_subsets.round_one_rows(con, "chips_src").sql_query() + ")"
+        except chip_subsets.ChipSubsetsError as err:
+            raise ChipEmbeddingsError(str(err)) from err
     con.execute(f"""
         CREATE TEMP TABLE todo AS
         SELECT s.dataset::VARCHAR AS dataset, s.id::VARCHAR AS id, {year} AS year,
@@ -180,6 +190,14 @@ def _load_chips(con: duckdb.DuckDBPyConnection, chips: Path, all_rows: bool) -> 
         raise ChipEmbeddingsError(
             f"No year (no year column, and no _YYYY in the name) for: {', '.join(no_year)}"
         )
+    mixed = [
+        r[0]
+        for r in con.execute(
+            "SELECT dataset FROM todo GROUP BY dataset HAVING count(DISTINCT year) > 1 ORDER BY 1"
+        ).fetchall()
+    ]
+    if mixed:
+        raise ChipEmbeddingsError(f"More than one year within a dataset: {', '.join(mixed)}")
 
 
 # ---- reading ---------------------------------------------------------------
@@ -234,7 +252,11 @@ def _chip_window(box: np.ndarray, zone: int) -> Window:
     x1 = np.ceil(box[2] / PIXEL_M) * PIXEL_M
     y0 = np.floor(box[1] / PIXEL_M) * PIXEL_M
     return Window(
-        zone, float(x0), float(y1), max(round((x1 - x0) / PIXEL_M), 1), max(round((y1 - y0) / PIXEL_M), 1)
+        zone,
+        float(x0),
+        float(y1),
+        max(round((x1 - x0) / PIXEL_M), 1),
+        max(round((y1 - y0) / PIXEL_M), 1),
     )
 
 
@@ -275,6 +297,15 @@ class _Results:
             self.mean[i], self.std[i] = mean, std
 
 
+def _read(view: AefSource, handles: _Handles, window: Window) -> np.ndarray:
+    """One window; a failed read drops the task's handles so the retry reopens the COGs."""
+    try:
+        return view.read(window)
+    except Exception:
+        handles.close()
+        raise
+
+
 def _run_task(task: _Task, source: AefSource, results: _Results) -> None:
     """Embed one task's chips, reading each COG once through a shared handle."""
     with capture_logs(task.logs):
@@ -282,12 +313,13 @@ def _run_task(task: _Task, source: AefSource, results: _Results) -> None:
         view = source.with_opener(handles.open)
         try:
             boxes = shapely.bounds(task.geoms)
-            usable = _usable(boxes)
+            size = boxes[:, 2:] - boxes[:, :2]
+            usable = _usable(boxes) & np.all(size < MAX_CHIP_M, axis=1)
             for j, i in enumerate(task.index):
                 if not usable[j]:
                     continue
                 window = _chip_window(boxes[j], task.zone)
-                codes = _with_retries(lambda w=window: view.read(w), f"AEF {window}")
+                codes = _with_retries(lambda w=window: _read(view, handles, w), f"AEF {window}")
                 results.set(int(i), *chip_statistics(codes, task.geoms[j], window))
         finally:
             handles.close()
@@ -298,10 +330,13 @@ def _tasks(source: AefSource, geoms: np.ndarray) -> list[_Task]:
 
     Chips of a COG are ordered north to south, then west to east, for the block cache.
     """
+    lon = shapely.bounds(geoms)[:, [0, 2]]
+    geoms = np.where((lon[:, 1] - lon[:, 0]) <= 180, geoms, None)  # across the antimeridian
     centres = shapely.centroid(geoms)
-    zones = utm_zone(shapely.get_x(centres))
+    valid = ~shapely.is_missing(geoms) & ~shapely.is_empty(geoms)
+    zones = np.where(valid, utm_zone(np.nan_to_num(shapely.get_x(centres))), 0)
     tasks: list[_Task] = []
-    for zone in np.unique(zones):
+    for zone in np.unique(zones[valid]):
         rows = np.flatnonzero(zones == zone)
         tiles = source.tiles(int(zone))
         if not tiles:
@@ -318,6 +353,8 @@ def _tasks(source: AefSource, geoms: np.ndarray) -> list[_Task]:
         hit_pt, hit_tile = shapely.STRtree(boxes).query(pts, predicate="intersects")
         _, first = np.unique(hit_pt, return_index=True)  # a point on a tile edge: first tile
         hit_pt, hit_tile = hit_pt[first], hit_tile[first]
+        if hit_pt.size < rows.size:
+            logger.info(f"{rows.size - hit_pt.size:,} chips of zone {zone} have no AEF tile")
         for tile in np.unique(hit_tile):
             mine = hit_pt[hit_tile == tile]
             order = np.lexsort((shapely.get_x(pts[mine]), -shapely.get_y(pts[mine])))
@@ -372,13 +409,14 @@ def parts_dir_for(output: Path | str) -> Path:
     return out.with_name(out.name + ".parts")
 
 
-def _signature(year: int, index: str, all_rows: bool, chips: tuple) -> dict:
+def _signature(year: int, index: str, all_rows: bool, chips: tuple, tiles: int) -> dict:
     return {
         "format": FORMAT_VERSION,
         "algorithm": field_embeddings.ALGORITHM_VERSION,
         "year": year,
         "index": index,
         "all_rows": all_rows,
+        "tiles": tiles,
         "chips": list(chips),
     }
 
@@ -490,7 +528,7 @@ def chips_embeddings(
         ensure_spatial_loaded(con)
         _load_chips(con, chips, all_rows)
         rows = con.execute(
-            "SELECT dataset, any_value(year), count(*), bit_xor(hash(id, wkb)) "
+            "SELECT dataset, any_value(year), count(*), sum(hash(id, wkb)::HUGEINT) "
             "FROM todo GROUP BY 1 ORDER BY 1"
         ).fetchall()
         if datasets is not None:
@@ -498,7 +536,9 @@ def chips_embeddings(
             if unknown:
                 raise ChipEmbeddingsError(f"Not in the chips to embed: {', '.join(unknown)}")
             rows = [r for r in rows if r[0] in set(datasets)]
-        parts, reused, done = _run_datasets(con, rows, parts_dir, workers, index, all_rows, on_progress)
+        parts, reused, done = _run_datasets(
+            con, rows, parts_dir, workers, index, all_rows, on_progress
+        )
         table = _combine(parts, output, index, all_rows)
     except (duckdb.Error, pa.ArrowException, pyproj.exceptions.ProjError) as err:
         raise ChipEmbeddingsError(f"Cannot compute the chip embeddings: {err}") from err
@@ -506,7 +546,9 @@ def chips_embeddings(
         con.close()
     shutil.rmtree(parts_dir, ignore_errors=True)
     with_pixels = int((table.column("aef_pixels").to_numpy() > 0).sum())
-    logger.info(f"Chip embeddings: {table.num_rows:,} chips, {with_pixels:,} with pixels; wrote {output}")
+    logger.info(
+        f"Chip embeddings: {table.num_rows:,} chips, {with_pixels:,} with pixels; wrote {output}"
+    )
     return ChipEmbeddingsResult(output, table.num_rows, with_pixels, len(rows), reused)
 
 
@@ -525,12 +567,13 @@ def _run_datasets(
     sources: dict[int, AefSource | None] = {}
     for dataset, year, n, digest in rows:
         part = parts_dir / f"{dataset}.parquet"
-        signature = _signature(year, index, all_rows, (n, str(digest)))
+        if year not in sources:
+            sources[year] = _open_source(year, index)
+        tiles = sum(len(sources[year].tiles(z)) for z in range(1, 61)) if sources[year] else 0
+        signature = _signature(year, index, all_rows, (n, str(digest)), tiles)
         if _part_is_current(part, signature):
             reused += 1
         else:
-            if year not in sources:
-                sources[year] = _open_source(year, index)
             started = time.monotonic()
             data = con.execute(
                 "SELECT id, wkb FROM todo WHERE dataset = ? ORDER BY id", [dataset]
@@ -541,7 +584,9 @@ def _run_datasets(
             )
             _write_part(table, part, signature)
             took = time.monotonic() - started
-            logger.info(f"{dataset}: {n:,} chips in {took:.1f} s ({n / max(took, 1e-9):.1f} chips/s)")
+            logger.info(
+                f"{dataset}: {n:,} chips in {took:.1f} s ({n / max(took, 1e-9):.1f} chips/s)"
+            )
         parts.append(part)
         done += n
         if on_progress is not None:

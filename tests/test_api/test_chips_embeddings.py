@@ -75,9 +75,7 @@ def aef(tmp_path: Path) -> str:
 
 def table(path: Path) -> dict:
     cols = "dataset, id, aef_year, aef_pixels, aef_mean, aef_std"
-    return {
-        (r[0], r[1]): r[2:] for r in duckdb.sql(f"SELECT {cols} FROM '{path}'").fetchall()
-    }
+    return {(r[0], r[1]): r[2:] for r in duckdb.sql(f"SELECT {cols} FROM '{path}'").fetchall()}
 
 
 @pytest.fixture(autouse=True)
@@ -99,7 +97,9 @@ class TestStatistics:
         a, b = chip_box(1000, 1000), chip_box(3000, 2000)
         out = tmp_path / "o.parquet"
 
-        chips_embeddings(chips(tmp_path, [("ds_2022", "a", a), ("ds_2022", "b", b)]), out, index=aef)
+        chips_embeddings(
+            chips(tmp_path, [("ds_2022", "a", a), ("ds_2022", "b", b)]), out, index=aef
+        )
 
         got = table(out)
         for key, poly in (("a", a), ("b", b)):
@@ -357,7 +357,9 @@ class TestResume:
         assert (ce.parts_dir_for(out) / "ds_2022.parquet").exists()
 
         calls.clear()
-        monkeypatch.setattr(ce, "_dataset_table", lambda d, *a, **k: calls.append(d) or real(d, *a, **k))
+        monkeypatch.setattr(
+            ce, "_dataset_table", lambda d, *a, **k: calls.append(d) or real(d, *a, **k)
+        )
         result = chips_embeddings(path, out, index=aef)
 
         assert calls == ["other_2022"]
@@ -370,7 +372,7 @@ class TestResume:
         parts.mkdir()
         stale = ce._dataset_table("ds_2022", 2022, ["zzz"], np.asarray([box(0, 0, 1, 1)]), None, 1)
         ce._write_part(
-            stale, parts / "ds_2022.parquet", ce._signature(2022, aef, False, (1, "stale"))
+            stale, parts / "ds_2022.parquet", ce._signature(2022, aef, False, (1, "stale"), 1)
         )
 
         chips_embeddings(chips(tmp_path, [("ds_2022", "a", chip_box(1000, 1000))]), out, index=aef)
@@ -419,8 +421,12 @@ class TestErrors:
     def test_chips_not_in_lon_lat_are_refused(self, tmp_path: Path, aef: str) -> None:
         path = tmp_path / "c.parquet"
         gpd.GeoDataFrame(
-            {"dataset": ["ds_2022"], "id": ["a"], "split_admin2_v1": ["train"],
-             "license_category": ["attribution"]},
+            {
+                "dataset": ["ds_2022"],
+                "id": ["a"],
+                "split_admin2_v1": ["train"],
+                "license_category": ["attribution"],
+            },
             geometry=[chip_box(1000, 1000)],
             crs="EPSG:32631",
         ).to_parquet(path)
@@ -432,5 +438,61 @@ class TestErrors:
         g = chip_box(1000, 1000)
         path = chips(tmp_path, [("ds_2022", "a", g), ("ds_2022", "a", g)])
 
-        with pytest.raises(cs.ChipSubsetsError, match="duplicate"):
+        with pytest.raises(ChipEmbeddingsError, match="duplicate"):
             chips_embeddings(path, tmp_path / "o.parquet", index=aef)
+        with pytest.raises(ChipEmbeddingsError, match="duplicate"):
+            chips_embeddings(path, tmp_path / "o.parquet", index=aef, all_rows=True)
+
+    def test_two_years_in_one_dataset_are_refused(self, tmp_path: Path, aef: str) -> None:
+        g = chip_box(1000, 1000)
+        path = chips(tmp_path, [("ds", "a", g), ("ds", "b", g)], year=[2021, 2022])
+
+        with pytest.raises(ChipEmbeddingsError, match="More than one year"):
+            chips_embeddings(path, tmp_path / "o.parquet", index=aef)
+
+    def test_a_footprint_across_the_antimeridian_is_left_empty(
+        self, tmp_path: Path, aef: str
+    ) -> None:
+        import geopandas as gpd
+
+        path = tmp_path / "c.parquet"
+        gpd.GeoDataFrame(
+            {
+                "dataset": ["ds_2022"],
+                "id": ["a"],
+                "split_admin2_v1": ["train"],
+                "license_category": ["attribution"],
+            },
+            geometry=[box(179.99, 10, -179.99, 10.02)],
+            crs="EPSG:4326",
+        ).to_parquet(path)
+
+        chips_embeddings(path, tmp_path / "o.parquet", index=aef)
+
+        assert table(tmp_path / "o.parquet")[("ds_2022", "a")] == (2022, 0, None, None)
+
+    def test_a_southern_zone_chip_is_read_on_the_shifted_grid(self, tmp_path: Path) -> None:
+        # EPSG:32731 stores y + 10,000 km; the chip is at -4,000,000 + ... in EPSG:32631 terms.
+        south_y0 = 10_000_000 - 3_000_000  # tile's south edge, as stored
+        tile = write_aef_tile(tmp_path / "s.tif", X0, south_y0, SIZE, south_up=True, epsg=32731)
+        index = tmp_path / "index.parquet"
+        duckdb.sql(
+            "COPY (SELECT * FROM (VALUES "
+            f"('{tile.path}', 'EPSG:32731', 2022, {X0}, {south_y0}, {X0 + SIZE * 10}, "
+            f"{south_y0 + SIZE * 10})) t(path, crs, year, utm_west, utm_south, utm_east, utm_north)) "
+            f"TO '{index}' (FORMAT parquet)"
+        )
+        # In EPSG:32631 terms the tile spans y -3,000,000 .. -2,994,000.
+        poly = box(X0 + 1003, -3_000_000 + 1003, X0 + 1203, -3_000_000 + 1203)
+        path = write_chips(
+            tmp_path / "c.parquet",
+            [("ds_2022", "s", poly)],
+            split_admin2_v1=["train"],
+            license_category=["attribution"],
+        )
+
+        chips_embeddings(path, tmp_path / "o.parquet", index=str(index))
+
+        _, pixels, mean, _ = table(tmp_path / "o.parquet")[("ds_2022", "s")]
+        assert pixels == 400
+        assert mean is not None
