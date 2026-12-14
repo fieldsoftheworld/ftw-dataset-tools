@@ -16,6 +16,11 @@ ranked on its own; null where the row is outside the variant's pool):
   in 0-25, 25-50, 50-75 and 75-100 (the lower bound belongs to the bin, 100 to the last; null
   is not a stratum).
 
+- ``subset_diversity_open_rank`` (only when the chips table has ``aef_cluster``, from
+  ``chips-clusters``): equal numbers of chips per AlphaEarth embedding cluster. A location's
+  stratum is the cluster of its round-1 row, so repeat years of a location inherit it; a null
+  cluster is not a stratum (see rule 3).
+
 "Open" is ``license_category`` in ``OPEN_LICENSES`` (public-domain and attribution); the
 ``*_open_rank`` columns and the random rank are null for the other licenses, the ``*_all_rank``
 columns rank every row.
@@ -109,6 +114,8 @@ class Strategy:
     name: str
     open_only: bool
     stratum: str  # SQL over the chips table's columns
+    #: Rows of a location take the stratum of its round-1 row (the others' own is ignored).
+    inherit: bool = False
 
     @property
     def column(self) -> str:
@@ -130,8 +137,13 @@ STRATEGIES = (
     Strategy("climate_all", False, "climate_zone"),
     Strategy("landcover_open", True, _crops_bin()),
 )
+#: Computed only when the chips table has an ``aef_cluster`` column. Round 1 of a location is
+#: its first open row in hash order, and the later rows take its cluster.
+DIVERSITY = Strategy("diversity_open", True, "aef_cluster", inherit=True)
+CLUSTER_COLUMN = "aef_cluster"
 RANK_COLUMNS = tuple(s.column for s in STRATEGIES)
 OUTPUT_COLUMNS = ("dataset", "id", CONTINENT_COLUMN, *RANK_COLUMNS)
+DIVERSITY_COLUMN = DIVERSITY.column
 
 
 class ChipSubsetsError(Exception):
@@ -172,7 +184,8 @@ def _base(con: duckdb.DuckDBPyConnection, source: str) -> None:
                coalesce(license_category IN ({open_list}), false) AS is_open,
                {_col("admin0_iso3", columns, "NULL::VARCHAR")}::VARCHAR AS admin0_iso3,
                {_col("climate_zone", columns, "NULL::VARCHAR")}::VARCHAR AS climate_zone,
-               {_col("landcover_crops_pct", columns, "NULL::DOUBLE")} AS landcover_crops_pct
+               {_col("landcover_crops_pct", columns, "NULL::DOUBLE")} AS landcover_crops_pct,
+               {_col(CLUSTER_COLUMN, columns, "NULL::INTEGER")}::INTEGER AS aef_cluster
         FROM {source}
     """)
 
@@ -185,13 +198,14 @@ def _pool_rounds_cte(strategy: Strategy) -> str:
     """
     name = strategy.name
     pool = "AND is_open" if strategy.open_only else ""
+    replace = "REPLACE (first_value(stratum) OVER w AS stratum)" if strategy.inherit else ""
     return f"""pool AS (
             SELECT dataset, id, split, is_bg, {strategy.stratum} AS stratum,
                    substr(sha256('{name}:' || dataset || ':' || id), 1, 16) AS h
             FROM subset_base WHERE true {pool}
         ), rounds AS (
-            SELECT *, row_number() OVER (PARTITION BY split, id ORDER BY h, dataset) AS rnd
-            FROM pool
+            SELECT * {replace}, row_number() OVER w AS rnd
+            FROM pool WINDOW w AS (PARTITION BY split, id ORDER BY h, dataset)
         )"""
 
 
@@ -235,10 +249,9 @@ def _rank_sql(strategy: Strategy) -> str:
     """
 
 
-#: The strategy whose round-1 rows get a chip embedding: the open pool, hashed under the name
-#: ``diversity_open``, which the diversity rank must keep (the hash includes the name). Its
-#: stratum is not used to pick a row. Not in ``STRATEGIES`` until that rank exists.
-ROUND_ONE_STRATEGY = Strategy("diversity_open", True, "NULL")
+#: The strategy whose round-1 rows get a chip embedding: the diversity strategy's, so the rows
+#: ``chips-embeddings`` embeds are the ones whose cluster the other rows of a location inherit.
+ROUND_ONE_STRATEGY = DIVERSITY
 ROUND_ONE_COLUMNS = ("dataset", "id", SPLIT_COLUMN, "license_category")
 
 
@@ -267,12 +280,12 @@ def round_one_rows(
 
 
 def chip_subsets(con: duckdb.DuckDBPyConnection, source: str) -> duckdb.DuckDBPyRelation:
-    """The continent and the six subset ranks of every row of the chips table ``source``.
+    """The continent and the subset ranks of every row of the chips table ``source``.
 
     ``source`` names a table or view of ``con`` with ``dataset``, ``id``, ``split_admin2_v1``,
     ``license_category``, ``admin0_iso3``, ``climate_zone`` and ``landcover_crops_pct`` (and
-    optionally ``background``, false where absent). Returns a relation with ``OUTPUT_COLUMNS``,
-    one row per (dataset, id), sorted by both, to join onto the chips table or write as a
+    optionally ``background``, false where absent, and ``aef_cluster``). Returns a relation with
+    ``OUTPUT_COLUMNS``, plus ``DIVERSITY_COLUMN`` when ``source`` has ``aef_cluster``, one row per (dataset, id), sorted by both, to join onto the chips table or write as a
     sidecar. Every row must have a split.
 
     Raises:
@@ -281,10 +294,12 @@ def chip_subsets(con: duckdb.DuckDBPyConnection, source: str) -> duckdb.DuckDBPy
     """
     _check(con, source)
     _base(con, source)
-    for strategy in STRATEGIES:
+    columns = {row[0] for row in con.execute(f"DESCRIBE SELECT * FROM {source}").fetchall()}
+    strategies = (*STRATEGIES, DIVERSITY) if CLUSTER_COLUMN in columns else STRATEGIES
+    for strategy in strategies:
         con.execute(_rank_sql(strategy))
-    ranks = ", ".join(f"subset_rank_{s.name}.rank AS {s.column}" for s in STRATEGIES)
-    joins = " ".join(f"LEFT JOIN subset_rank_{s.name} USING (dataset, id)" for s in STRATEGIES)
+    ranks = ", ".join(f"subset_rank_{s.name}.rank AS {s.column}" for s in strategies)
+    joins = " ".join(f"LEFT JOIN subset_rank_{s.name} USING (dataset, id)" for s in strategies)
     with as_file(files("ftw_dataset_tools.api.data").joinpath("continents.csv")) as csv_path:
         con.execute(f"""
             CREATE OR REPLACE TEMP TABLE chip_subsets AS
@@ -297,11 +312,18 @@ def chip_subsets(con: duckdb.DuckDBPyConnection, source: str) -> duckdb.DuckDBPy
     return con.table("chip_subsets")
 
 
-def write_chip_subsets(chips_file: Path | str, output_file: Path | str) -> int:
+def write_chip_subsets(
+    chips_file: Path | str,
+    output_file: Path | str,
+    clusters_file: Path | str | None = None,
+) -> int:
     """Write :func:`chip_subsets` of a chips Parquet file to ``output_file``; returns its rows.
 
     The output is a sidecar keyed by (dataset, id) with ``OUTPUT_COLUMNS``. A chips table
     without one of the columns the ranks need (see :func:`chip_subsets`) is an error.
+    ``clusters_file`` (from ``chips-clusters``, with dataset, id and ``aef_cluster``) is joined
+    onto the chips table and adds the diversity rank; a chips table that already has
+    ``aef_cluster`` gets it too.
     """
     chips, out = Path(chips_file), Path(output_file)
     columns = parquet_columns(chips)
@@ -309,13 +331,26 @@ def write_chip_subsets(chips_file: Path | str, output_file: Path | str) -> int:
     if missing:
         raise ChipSubsetsError(f"{chips} has no {', '.join(missing)} column")
     keep = [c for c in (*REQUIRED_COLUMNS, "background") if c in columns]
+    clusters = Path(clusters_file) if clusters_file else None
+    if clusters is not None:
+        missing = [
+            c for c in ("dataset", "id", CLUSTER_COLUMN) if c not in parquet_columns(clusters)
+        ]
+        if missing:
+            raise ChipSubsetsError(f"{clusters} has no {', '.join(missing)} column")
+    elif CLUSTER_COLUMN in columns:
+        keep.append(CLUSTER_COLUMN)
     con = duckdb.connect(":memory:")
     try:
-        con.execute(
-            "CREATE TEMP VIEW chips AS SELECT "
-            + ", ".join(f'"{c}"' for c in keep)
-            + f" FROM read_parquet('{sql_path(chips)}')"
-        )
+        select = ", ".join(f'c."{c}"' for c in keep)
+        if clusters is None:
+            sql = f"SELECT {select} FROM read_parquet('{sql_path(chips)}') c"
+        else:
+            sql = (
+                f"SELECT {select}, k.{CLUSTER_COLUMN} FROM read_parquet('{sql_path(chips)}') c "
+                f"LEFT JOIN read_parquet('{sql_path(clusters)}') k USING (dataset, id)"
+            )
+        con.execute(f"CREATE TEMP VIEW chips AS {sql}")
         table: pa.Table = chip_subsets(con, "chips").fetch_arrow_table()
     except duckdb.Error as err:
         raise ChipSubsetsError(f"Cannot rank the chips table {chips}: {err}") from err
