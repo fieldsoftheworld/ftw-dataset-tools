@@ -5,13 +5,14 @@ them raw shows a near-black square. The
 `render extension <https://github.com/stac-extensions/render>`_ tells a client how
 to draw each one instead.
 
-Colour is *not* set here for the categorical masks: their colours live in
-``classification:classes[].color_hint`` (see :mod:`ftw_dataset_tools.api.assets`),
-which is the primary rendering mechanism for them. The render entries for those
-masks carry only the asset, a title and ``nodata`` so background pixels are drawn
-transparent. Only the genuinely continuous rasters -- the normalized DECODE
-distance map and the id-valued instance mask -- get a colour ramp
-(``colormap_name``).
+The categorical masks get an explicit ``colormap`` (value -> RGBA, the form of
+render extension v2.0.0) built from their ``classification:classes``: a class with
+a ``color_hint`` is drawn in it, fully opaque, and every other class -- background
+above all -- is fully transparent. They carry no ``nodata``: 0 is a real class in
+those masks, and a viewer shows a render's ``nodata`` as the asset's nodata value.
+The continuous rasters get a ramp (``colormap_name``): the normalized DECODE
+distance map, where 0 is a boundary pixel and so is drawn, and the id-valued
+instance mask, whose file declares nodata 0 (0 means "no field").
 
 A chip that has season imagery also gets a true-colour render per season, and
 :func:`build_render_order` names the stack a viewer should open the item on:
@@ -22,6 +23,8 @@ convention.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+
+from ftw_dataset_tools.api.assets import mask_class_list
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -77,10 +80,8 @@ _CATEGORICAL = frozenset({"semantic_2class", "semantic_3class", "decode_boundary
 #: Default background pixel value; ``background_class_value`` overrides it per dataset.
 _DEFAULT_BACKGROUND = 0
 
-#: Mask kinds whose background pixel is the dataset's ``background_class_value``
-#: (3 for presence-only labels). The DECODE layers and the instance mask always
-#: use 0 -- see ``assets.MASK_CLASSES`` and ``api.decode`` -- so they are absent.
-_DATASET_BACKGROUND_KINDS = frozenset({"semantic_2class", "semantic_3class"})
+#: Instance mask fill: 0 means "no field", and the file declares it as nodata.
+_INSTANCE_NODATA = 0
 
 #: Ramp for the continuous rasters; a built-in of the render extension.
 _CONTINUOUS_COLORMAP = "viridis"
@@ -124,30 +125,48 @@ def _first_band(asset: pystac.Asset | None) -> dict:
     return bands[0] if bands else {}
 
 
-def _background_for(render_key: str, background_value: int) -> int:
-    """The pixel value this mask kind actually uses for background."""
-    if render_key in _DATASET_BACKGROUND_KINDS:
-        return background_value
-    return _DEFAULT_BACKGROUND
+#: RGBA of a pixel value the viewer should not draw.
+_TRANSPARENT = [0, 0, 0, 0]
 
 
-def _categorical_render(render_key: str, asset_key: str, background: int) -> dict:
-    """A render that only hides the background; colours come from the class hints."""
+def _class_colormap(render_key: str, background_value: int, label_extent: bool) -> dict:
+    """Value -> RGBA for each class of a categorical mask, as the render extension's ``colormap``.
+
+    A class with a ``color_hint`` is opaque in that colour; one without (background,
+    and the ``unknown`` class of a presence-only mask, which covers most of a chip
+    and would hide the imagery) is fully transparent. Keys are strings, as in JSON.
+    """
+    classes = mask_class_list(render_key, background_value, label_extent=label_extent)
+    colormap = {}
+    for cls in classes or []:
+        hint = cls.get("color_hint")
+        if hint:
+            colormap[str(cls["value"])] = [int(hint[i : i + 2], 16) for i in (0, 2, 4)] + [255]
+        else:
+            colormap[str(cls["value"])] = list(_TRANSPARENT)
+    return dict(sorted(colormap.items(), key=lambda kv: int(kv[0])))
+
+
+def _categorical_render(
+    render_key: str, asset_key: str, background_value: int, label_extent: bool
+) -> dict:
+    """A render that draws each class in its colour hint and leaves the rest transparent."""
     return {
         "title": _RENDER_TITLES[render_key],
         "assets": [asset_key],
-        "nodata": background,
+        "colormap": _class_colormap(render_key, background_value, label_extent),
     }
 
 
-def _decode_distance_render(asset_key: str, band: dict, background: int) -> dict:
-    """The normalized [0, 1] distance map, drawn as a continuous ramp."""
-    nodata = band.get("nodata")
+def _decode_distance_render(asset_key: str) -> dict:
+    """The normalized [0, 1] distance map, drawn as a continuous ramp.
+
+    No ``nodata``: 0 is a boundary pixel here, and the file declares none.
+    """
     return {
         "title": _RENDER_TITLES["decode_distance"],
         "assets": [asset_key],
         "rescale": [[0, 1]],
-        "nodata": nodata if nodata is not None else background,
         "colormap_name": _CONTINUOUS_COLORMAP,
     }
 
@@ -167,7 +186,7 @@ def _instance_rescale(band: dict) -> list[list[float]]:
     return [[minimum, maximum]]
 
 
-def _instance_render(asset_key: str, band: dict | None, background: int) -> dict:
+def _instance_render(asset_key: str, band: dict | None) -> dict:
     """Instance ids drawn as a ramp; ``band`` is None where no stretch is knowable."""
     render = {
         "title": _RENDER_TITLES["instance"],
@@ -175,7 +194,8 @@ def _instance_render(asset_key: str, band: dict | None, background: int) -> dict
     }
     if band is not None:
         render["rescale"] = _instance_rescale(band)
-    render["nodata"] = background
+    # The mask file declares nodata 0 too, so the render agrees with the asset.
+    render["nodata"] = _INSTANCE_NODATA
     render["colormap_name"] = _CONTINUOUS_COLORMAP
     return render
 
@@ -185,6 +205,7 @@ def _render_for(
     asset_key: str,
     asset: pystac.Asset | None,
     background_value: int,
+    label_extent: bool,
 ) -> dict:
     """Build one render definition, reading band metadata from the asset when present.
 
@@ -192,13 +213,12 @@ def _render_for(
     exist; the instance render then carries no ``rescale`` at all rather than a
     stretch that would be wrong for every chip.
     """
-    background = _background_for(render_key, background_value)
     if render_key in _CATEGORICAL:
-        return _categorical_render(render_key, asset_key, background)
+        return _categorical_render(render_key, asset_key, background_value, label_extent)
     if render_key == "decode_distance":
-        return _decode_distance_render(asset_key, _first_band(asset), background)
+        return _decode_distance_render(asset_key)
     band = _first_band(asset) if asset is not None else None
-    return _instance_render(asset_key, band, background)
+    return _instance_render(asset_key, band)
 
 
 def _bands_of(asset: pystac.Asset) -> list[dict]:
@@ -363,7 +383,9 @@ def build_render_order(renders: dict) -> list[str]:
     return [base, overlay] if overlay else [base]
 
 
-def build_item_renders(item: pystac.Item, background_value: int = _DEFAULT_BACKGROUND) -> dict:
+def build_item_renders(
+    item: pystac.Item, background_value: int = _DEFAULT_BACKGROUND, *, label_extent: bool = False
+) -> dict:
     """Build the ``renders`` object for a chip item: one entry per label asset, plus imagery.
 
     Belongs under ``item.properties``: the render extension's Feature branch
@@ -374,13 +396,17 @@ def build_item_renders(item: pystac.Item, background_value: int = _DEFAULT_BACKG
             decorated with ``raster:bands``.
         background_value: Pixel value the semantic masks use for background
             (3 for presence-only labels).
+        label_extent: The dataset has a label extent, so its semantic masks also hold
+            an ``unknown`` class (3), drawn in its grey colour hint.
 
     Returns:
         Render definitions keyed by mask kind, plus ``<season>_rgb`` for each season
         the chip has imagery for; empty when the item carries neither.
     """
     renders = {
-        render_key: _render_for(render_key, asset_key, item.assets[asset_key], background_value)
+        render_key: _render_for(
+            render_key, asset_key, item.assets[asset_key], background_value, label_extent
+        )
         for render_key, asset_key in _RENDER_ASSETS.items()
         if asset_key in item.assets
     }
@@ -392,7 +418,10 @@ def build_item_renders(item: pystac.Item, background_value: int = _DEFAULT_BACKG
 
 
 def build_collection_renders(
-    background_value: int = _DEFAULT_BACKGROUND, mask_types: Sequence[str] | None = None
+    background_value: int = _DEFAULT_BACKGROUND,
+    mask_types: Sequence[str] | None = None,
+    *,
+    label_extent: bool = False,
 ) -> dict:
     """Build collection-level ``renders``, keyed by the asset name each one draws.
 
@@ -403,9 +432,10 @@ def build_collection_renders(
         background_value: Pixel value the semantic masks use for background.
         mask_types: The ``MaskType`` values the build writes; only their masks get a
             render, so a viewer is not offered a mask no chip has. None renders all.
+        label_extent: The dataset has a label extent; see :func:`build_item_renders`.
     """
     return {
-        asset_key: _render_for(render_key, asset_key, None, background_value)
+        asset_key: _render_for(render_key, asset_key, None, background_value, label_extent)
         for render_key, asset_key in _RENDER_ASSETS.items()
         if mask_types is None or _RENDER_MASK_TYPES[render_key] in mask_types
     }

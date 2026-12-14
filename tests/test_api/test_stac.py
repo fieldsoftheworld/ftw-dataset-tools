@@ -395,7 +395,11 @@ class TestChipItemAssetMetadata:
         # The overlay draws from these hints, with the background left transparent.
         hints = {c["name"]: c.get("color_hint") for c in boundary["classification:classes"]}
         assert hints == {"background": None, "boundary": "D55E00"}
-        assert item.properties["renders"]["decode_boundary"]["nodata"] == 0
+        assert item.properties["renders"]["decode_boundary"]["colormap"] == {
+            "0": [0, 0, 0, 0],
+            "1": [213, 94, 0, 255],
+        }
+        assert "nodata" not in item.properties["renders"]["decode_boundary"]
 
         distance = item.assets["decode_distance_mask"].extra_fields["raster:bands"][0]
         assert distance["data_type"] == "float32"
@@ -1895,8 +1899,11 @@ class TestRendersOnCatalog:
         renders = item["properties"]["renders"]
         assert set(renders) == {"semantic_2class"}
         assert renders["semantic_2class"]["assets"] == ["semantic_2class_mask"]
-        assert renders["semantic_2class"]["nodata"] == 0
-        assert "colormap" not in renders["semantic_2class"]
+        assert "nodata" not in renders["semantic_2class"]
+        assert renders["semantic_2class"]["colormap"] == {
+            "0": [0, 0, 0, 0],
+            "1": [0, 158, 115, 255],
+        }
         assert item["stac_extensions"].count(RENDER_SCHEMA_URI) == 1
         assert result.total_items == 1
 
@@ -1926,13 +1933,15 @@ class TestRendersOnCatalog:
         item_path = tmp_path / "chips" / "33UXP" / CHIP_ID / f"{CHIP_ID}.json"
 
         item = json.loads(item_path.read_text())
-        assert item["properties"]["renders"]["semantic_2class"]["nodata"] == 3
+        assert item["properties"]["renders"]["semantic_2class"]["colormap"]["3"] == [0, 0, 0, 0]
+        assert "nodata" not in item["properties"]["renders"]["semantic_2class"]
         coll = json.loads(result.collection_path.read_text())
-        assert coll["renders"]["semantic_2class_mask"]["nodata"] == 3
+        assert coll["renders"]["semantic_2class_mask"]["colormap"]["3"] == [0, 0, 0, 0]
+        assert "nodata" not in coll["renders"]["semantic_2class_mask"]
         assert coll["renders"]["instance_mask"]["nodata"] == 0
 
     def test_label_extent_classes_and_renders(self, tmp_path: Path) -> None:
-        """With a label extent the 2-class mask lists unknown; the render still hides 0."""
+        """With a label extent the 2-class mask lists unknown; the render draws it grey, 0 transparent."""
         import json
 
         from ftw_dataset_tools.api.config import DatasetConfig
@@ -1950,11 +1959,13 @@ class TestRendersOnCatalog:
             (1, "field"),
             (3, "unknown"),
         ]
-        assert item["properties"]["renders"]["semantic_2class"]["nodata"] == 0
+        grey = [153, 153, 153, 255]
+        assert item["properties"]["renders"]["semantic_2class"]["colormap"]["0"] == [0, 0, 0, 0]
+        assert item["properties"]["renders"]["semantic_2class"]["colormap"]["3"] == grey
         coll = json.loads(result.collection_path.read_text())
         assert coll["ftw:label_extent"] is True
         assert coll["ftw:presence_only"] is False
-        assert coll["renders"]["semantic_2class_mask"]["nodata"] == 0
+        assert coll["renders"]["semantic_2class_mask"]["colormap"]["3"] == grey
 
     def test_collection_renders_keyed_by_asset_name(self, tmp_path: Path) -> None:
         import json
@@ -2088,7 +2099,8 @@ class TestRenderOrderOnCatalog:
         item = self._item(tmp_path)
         overlay_key = item["properties"]["portolan:render_order"][1]
         overlay = item["properties"]["renders"][overlay_key]
-        assert overlay["nodata"] == 0
+        assert "nodata" not in overlay
+        assert overlay["colormap"]["0"] == [0, 0, 0, 0]
         classes = item["assets"][overlay["assets"][0]]["raster:bands"][0]["classification:classes"]
         by_name = {entry["name"]: entry for entry in classes}
         assert by_name["field"]["color_hint"] == "009E73"

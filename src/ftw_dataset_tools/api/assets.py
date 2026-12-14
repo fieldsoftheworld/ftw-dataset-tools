@@ -46,7 +46,7 @@ METRES_PER_DEGREE = 111000.0
 # extension's ``color_hint`` requires. api/renders.py reads the same table so a
 # render and a class hint can never disagree. The hues are Okabe-Ito
 # colour-blind-safe: bluish green for field interiors, vermillion for boundaries.
-# Background is deliberately absent: it is rendered transparent, not coloured.
+# Background is deliberately absent: the renders' colormap draws it transparent.
 LABEL_COLORS: dict[str, str] = {
     "field": "009E73",
     "boundary": "D55E00",
@@ -92,8 +92,9 @@ LABEL_EXTENT_UNKNOWN_DESCRIPTION = (
     "Unknown: outside the label extent and not labelled, may or may not be a field"
 )
 # Colour hint for that unknown class, given only in label-extent datasets: there the
-# render hides background 0, so the unknown area outside the extent is drawn and needs
-# a defined colour. Presence-only renders hide 3 instead and keep no hint. Okabe-Ito grey.
+# render draws background 0 transparent, so the unknown area outside the extent is drawn
+# and needs a defined colour. Presence-only renders draw 3 (most of the chip)
+# transparent and keep no hint. Okabe-Ito grey.
 LABEL_EXTENT_UNKNOWN_COLOR = "999999"
 LABEL_EXTENT_BACKGROUND_DESCRIPTION = {
     "semantic_2class": "Not a field (inside the label extent), or a field boundary line",

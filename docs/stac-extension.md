@@ -437,31 +437,33 @@ for a client that scores candidate assets by role. The downloaded, chip-clipped
 `classification:classes[].color_hint` (6-digit hex, no `#`) — this is the primary
 rendering mechanism for those rasters. Field interiors are `009E73` and boundaries
 `D55E00` (Okabe-Ito, colour-blind safe); background carries no hint, because it is meant
-to be transparent rather than coloured.
+to be transparent rather than coloured (the renders' `colormap` makes it so).
 
 **Renders.** Items carry `renders` under `properties` and the collection carries it at the
 top level, as the [render extension](https://github.com/stac-extensions/render) v2.0.0
-schema requires for each type. The categorical masks get an entry with only `assets`,
-`title` and `nodata`, so a viewer that ignores `classification:classes` still hides the
-background — deliberately no `colormap`, so the class hints stay the single source of
-colour. Only the continuous rasters get a ramp, and a chip that has season imagery also
+schema requires for each type. The categorical masks get a `colormap` (value → RGBA, the v2.0.0
+form) built from their `classification:classes`: a class with a `color_hint` is drawn in
+it with alpha 255, every other class is `[0, 0, 0, 0]` (transparent). There is no `nodata`
+on them: 0 is a real class, and viewers show a render's `nodata` as the asset's nodata value.
+Only the continuous rasters get a ramp, and a chip that has season imagery also
 gets a true-colour render per season:
 
 | Render | Assets | Definition |
 |--------|--------|------------|
-| `semantic_2class` | `semantic_2class_mask` | `nodata`: the background value |
-| `semantic_3class` | `semantic_3class_mask` | `nodata`: the background value |
-| `decode_boundary` | `decode_boundary_mask` | `nodata: 0` |
-| `decode_distance` | `decode_distance_mask` | `rescale: [[0, 1]]`, `nodata` from the band, else 0 |
-| `instance` | `instance_mask` | `rescale: [[band minimum, band maximum]]`, `nodata: 0`, `colormap_name: viridis` |
+| `semantic_2class` | `semantic_2class_mask` | `colormap` from the classes |
+| `semantic_3class` | `semantic_3class_mask` | `colormap` from the classes |
+| `decode_boundary` | `decode_boundary_mask` | `colormap`: `0` transparent, `1` boundary colour |
+| `decode_distance` | `decode_distance_mask` | `rescale: [[0, 1]]`, `colormap_name: viridis`; no `nodata`, 0 is a boundary pixel |
+| `instance` | `instance_mask` | `rescale: [[band minimum, band maximum]]`, `nodata: 0` (the file declares it too), `colormap_name: viridis` |
 | `planting_rgb` | `planting_image`, else `planting_visual` | `bidx` + `rescale` — see below |
 | `harvest_rgb` | `harvest_image`, else `harvest_visual` | `bidx` + `rescale` — see below |
 
-`nodata` is the dataset's background pixel value — 0 normally, **3** when
-`presence_only` is set — for the semantic masks (`semantic_2class`, `semantic_3class`).
-The DECODE layers and the instance mask always use 0. With `label_extent` it stays 0, so
-the `unknown` area outside the extent is drawn, in the grey `color_hint` its class carries
-only in label-extent datasets.
+The semantic colormap follows the dataset's class list. Normally it is `0` transparent,
+`1` field green, and for the 3-class mask `2` boundary orange. With `presence_only` set
+background is 3 and is the `unknown` class: it covers most of a chip, so it stays
+transparent like background, and the 2-class mask's `0` (boundary lines) is transparent too.
+With `label_extent`, `0` is transparent and the `unknown` area outside the extent (3) is
+drawn in the grey `color_hint` its class carries.
 
 Instance ids are global rather than per-chip, so the instance mask's background is excluded
 from its embedded statistics: the render then stretches from the chip's smallest field id

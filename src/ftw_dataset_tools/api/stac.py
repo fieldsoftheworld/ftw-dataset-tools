@@ -1051,7 +1051,7 @@ def _create_collection(
         filtered_fields_file: Optional path to the class-filtered fields parquet file
         checksums: Compute file:checksum (multihash sha256) for every asset.
         background_class_value: Pixel value used for background in masks
-            (3 for presence-only); the collection renders hide it.
+            (3 for presence-only); the collection renders draw it transparent.
         background: A background collection (``stages.chips.background_cells``): its
             chips hold no field, so the fields files (the whole source register, which
             the field collection of the same dataset publishes) are not its assets.
@@ -1093,7 +1093,7 @@ def _create_collection(
         ClassificationExtension.add_to(collection)
     # A Collection carries renders at its top level (the schema's Collection branch).
     collection.extra_fields["renders"] = build_collection_renders(
-        background_value=background_class_value, mask_types=mask_types
+        background_value=background_class_value, mask_types=mask_types, label_extent=label_extent
     )
     add_render_schema(collection)
 
@@ -1230,7 +1230,9 @@ def _create_chip_item(
 
     # The render extension's Feature branch requires properties.renders, not a
     # top-level key, so this must not go through extra_fields.
-    renders = build_item_renders(item, background_value=background_class_value)
+    renders = build_item_renders(
+        item, background_value=background_class_value, label_extent=label_extent
+    )
     if renders:
         item.properties["renders"] = renders
         add_render_schema(item)
