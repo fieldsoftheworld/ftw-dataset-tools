@@ -180,7 +180,7 @@ class TestRanks:
         ):
             fields = ordered(ranked, column)
             fields = fields[~fields["background"]].reset_index(drop=True)
-            fields[stratum] = fields[stratum].fillna("(null)")
+            fields = fields[fields[stratum].notna()].reset_index(drop=True)
             first_round = fields[~fields.duplicated("id")]
             totals = first_round[stratum].value_counts()
             # the first stratum to run out of locations: balanced until then
@@ -197,15 +197,77 @@ class TestRanks:
     def test_landcover_strata_are_crops_quartiles(self, ranked: pd.DataFrame) -> None:
         rows = ordered(ranked, "subset_landcover_open_rank")
         rows = rows[~rows["background"] & ~rows.duplicated("id")]
-        pct = rows["landcover_crops_pct"]
-        stratum = pd.cut(pct, [-1, 25, 50, 75, 101], right=False, labels=False).fillna(-1)
+        pct = rows["landcover_crops_pct"].dropna()  # null is not a stratum
+        stratum = pd.cut(pct, [-1, 25, 50, 75, 101], right=False, labels=False)
         counts = pd.get_dummies(stratum).cumsum().iloc[:200]
         assert (counts.max(axis=1) - counts.min(axis=1)).max() <= 1
 
-    def test_a_null_stratum_is_its_own_stratum(self, ranked: pd.DataFrame) -> None:
-        rows = ordered(ranked, "subset_climate_all_rank")
-        rows = rows[~rows["background"] & ~rows.duplicated("id")].head(400)
-        assert rows["climate_zone"].isna().sum() == 100
+    @pytest.mark.parametrize(
+        ("column", "key"),
+        [
+            ("subset_country_open_rank", "admin0_iso3"),
+            ("subset_country_all_rank", "admin0_iso3"),
+            ("subset_climate_open_rank", "climate_zone"),
+            ("subset_climate_all_rank", "climate_zone"),
+            ("subset_landcover_open_rank", "landcover_crops_pct"),
+        ],
+    )
+    def test_null_key_rows_follow_the_keyed_rows_of_their_stream_and_round(
+        self, chips: pd.DataFrame, column: str, key: str
+    ) -> None:
+        chips = chips.copy()
+        if key == "admin0_iso3":
+            chips.loc[chips["id"].str[-2:].isin(["07", "42", "93"]), key] = None
+        ranked = rank_table(chips)
+        rows = ordered(ranked, column).copy()
+        rows["round"] = rows.groupby("id").cumcount()  # rank order: first row of an id is round 1
+        assert rows[key].isna().sum() > 20
+        checked = 0
+        for _, group in rows.groupby(["round", "background"]):
+            nulls = group[group[key].isna()][column]
+            keyed = group[group[key].notna()][column]
+            if len(nulls) and len(keyed):
+                assert nulls.min() > keyed.max()
+                checked += 1
+        assert checked >= 2
+
+    def test_null_rows_are_ordered_by_hash_after_the_keyed_ones(self) -> None:
+        chips = make_exact(n_locations=400, years=1)
+        chips = chips[~chips["background"]].copy()
+        chips["admin0_iso3"] = chips["admin0_iso3"].astype(object)
+        chips.loc[chips["id"].str[-1].isin(["0", "5"]), "admin0_iso3"] = None
+        ranked = rank_table(chips)
+
+        rows = ordered(ranked, "subset_country_all_rank")
+        null = rows["admin0_iso3"].isna().to_numpy()
+        assert null.sum() > 50
+        assert not null[: (~null).sum()].any()  # every keyed row comes first
+        digests = [
+            hashlib.sha256(f"country_all:{r.dataset}:{r.id}".encode()).hexdigest()[:16]
+            for r in rows[null].itertuples()
+        ]
+        assert digests == sorted(digests)
+
+    def test_null_key_rows_keep_the_background_quota(self) -> None:
+        chips = make_exact(n_locations=2000, years=1)
+        chips["admin0_iso3"] = chips["admin0_iso3"].astype(object)
+        chips.loc[chips["id"].str[-1].isin(["1", "2", "3"]), "admin0_iso3"] = None
+        rows = ordered(rank_table(chips), "subset_country_all_rank")
+
+        for n in (100, 500, 1000, len(rows)):
+            assert abs(rows["background"].iloc[:n].sum() - 0.11 * n) <= 0.5
+        assert rows["subset_country_all_rank"].tolist() == list(range(len(rows)))
+
+    def test_a_stream_of_null_keys_is_still_ranked(self) -> None:
+        chips = make_exact(n_locations=300, years=1)
+        chips["admin0_iso3"] = None
+        chips["climate_zone"] = None
+        ranked = rank_table(chips)
+
+        for column in ("subset_country_all_rank", "subset_climate_all_rank"):
+            rows = ordered(ranked, column)
+            assert rows[column].tolist() == list(range(len(chips)))
+            assert abs(rows["background"].iloc[:100].sum() - 11) <= 0.5
 
     def test_splits_are_ranked_independently(
         self, chips: pd.DataFrame, ranked: pd.DataFrame

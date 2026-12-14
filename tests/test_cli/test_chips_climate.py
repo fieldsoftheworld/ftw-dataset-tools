@@ -56,3 +56,20 @@ def test_bad_chips_table_is_a_click_error(tmp_path: Path) -> None:
 
     assert result.exit_code != 0
     assert "no 'x' column" in result.output
+
+
+def test_coast_pixels_option(tmp_path: Path) -> None:
+    grid = np.zeros((30, 60))
+    grid[:, 30:] = 15
+    raster = write_raster(tmp_path / "r.tif", grid)
+    chips = write_chips(tmp_path / "c.parquet", {"a": pixel_box(5, 6, 19, 20)})
+    default, narrow = tmp_path / "d.parquet", tmp_path / "n.parquet"
+
+    for out, extra in ((default, []), (narrow, ["--coast-pixels", "5"])):
+        result = CliRunner().invoke(
+            cli, ["chips-climate", str(chips), str(out), "--raster", str(raster), *extra]
+        )
+        assert result.exit_code == 0, result.output
+
+    assert duckdb.sql(f"SELECT climate_zone FROM '{default}'").fetchall() == [("Cfb",)]
+    assert duckdb.sql(f"SELECT climate_zone FROM '{narrow}'").fetchall() == [(None,)]

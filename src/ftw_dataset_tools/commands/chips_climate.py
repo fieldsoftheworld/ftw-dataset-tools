@@ -34,6 +34,16 @@ from ftw_dataset_tools.api import chips_climate as api
         "the chips it has a zone for are skipped."
     ),
 )
+@click.option(
+    "--coast-pixels",
+    type=click.IntRange(min=0),
+    default=api.COAST_PIXELS,
+    show_default=True,
+    help=(
+        "How far (in pixels of about 1 km) from its box a chip with no land pixel may be from "
+        "the nearest land and still take its class; 0 turns it off."
+    ),
+)
 def chips_climate_cmd(
     chips_file: str,
     output_file: str,
@@ -41,6 +51,7 @@ def chips_climate_cmd(
     raster: str | None,
     cache_dir: str,
     known: str | None,
+    coast_pixels: int,
 ) -> None:
     """Write the Koppen-Geiger climate zone of every chip in a chips table.
 
@@ -48,8 +59,8 @@ def chips_climate_cmd(
     table, takes the majority Koppen-Geiger class (Beck et al. 2023, CC BY 4.0,
     1991-2020, 1 km) of the land pixels the chip touches, and writes climate_zone
     (e.g. Cfb), climate_zone_code and climate_zone_name to OUTPUT_FILE. A chip on the
-    coast with no land pixel gets the nearest one within 2 pixels; a chip farther out
-    at sea gets nulls.
+    coast with no land pixel gets the nearest one within --coast-pixels (default 10,
+    about 10 km); a chip farther out at sea gets nulls.
 
     \b
     CHIPS_FILE: Chips (Geo)Parquet in EPSG:4326 with id and geometry
@@ -68,6 +79,7 @@ def chips_climate_cmd(
             cache_dir=cache_dir,
             id_col=id_col,
             known_file=known,
+            coast_pixels=coast_pixels,
         )
     except (api.ClimateError, OSError) as err:
         raise click.ClickException(str(err)) from err
