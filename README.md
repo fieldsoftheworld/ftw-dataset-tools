@@ -792,6 +792,29 @@ skips chips a published table already has a `field_count` for, and finished data
 synthetic dataset of 2M fields and 100k chips: 19 s on 8 cores; DuckDB spills to disk when
 the fields that meet the chips don't fit in memory.
 
+### chips-embeddings
+
+Write one AlphaEarth embedding per chip, for the diversity subset and as a sidecar to publish:
+
+```bash
+ftwd chips-embeddings staging/chips/chips.parquet work/chips_aef.parquet --workers 64
+```
+
+By default one row per location: the round-1 row `chips-subsets` ranks first for the diversity
+strategy (open licenses; needs `split_admin2_v1` and `license_category`). `--all-rows` embeds
+every row. Per (dataset, id), sorted by both:
+
+| column | meaning |
+|---|---|
+| `aef_year` | year of the AEF embedding (the `year` column, else `_YYYY` of the dataset name) |
+| `aef_pixels` | valid 10 m pixels whose centre is inside the chip's 2 km footprint (0, with null vectors, when none) |
+| `aef_mean`, `aef_std` | `list<float32>` of 64: per-dimension mean and population std over those pixels, dequantised (`sign(q) * (|q| / 127.5)^2`). The mean is not unit length |
+
+The footprint is the chips table's polygon, read in the UTM zone of its centre. COGs are read
+once per group of chips (`--workers` threads), finished datasets wait in `<output>.parts/` so an
+interrupted run resumes, and reads are retried. AlphaEarth Foundations is by Google and Google
+DeepMind, CC BY 4.0; the attribution is in the file's metadata (`ftw:chips_embeddings`).
+
 ### chips-land-cover
 
 Write the Impact Observatory land cover of every (id, year) in a chips table, such as the
