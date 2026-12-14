@@ -815,6 +815,26 @@ once per group of chips (`--workers` threads), finished datasets wait in `<outpu
 interrupted run resumes, and reads are retried. AlphaEarth Foundations is by Google and Google
 DeepMind, CC BY 4.0; the attribution is in the file's metadata (`ftw:chips_embeddings`).
 
+### chips-clusters
+
+Cluster the chip embeddings into the strata of the diversity subset:
+
+```bash
+ftwd chips-clusters work/chips_aef.parquet chips.parquet work/chips_clusters.parquet
+ftwd chips-subsets chips.parquet work/chips_subsets.parquet --clusters work/chips_clusters.parquet
+```
+
+`aef_mean` is scaled to unit length (AEF pixels are unit vectors, a chip's mean of them is
+not), then k-means (FAISS, `--k` 10,000, `--seed` 1234, 20 iterations) runs on the round-1 rows
+of the open (public-domain, attribution) `train` split. Every embedded row, val, test, other
+licenses and background included, gets the nearest centroid as `aef_cluster`; a row without an
+embedding gets null. The centroids go to `<output>_centroids.parquet` (`aef_cluster`,
+`centroid`); `--use-centroids` assigns to them without training, which reproduces the clusters
+exactly. With the clusters, `chips-subsets` adds `subset_diversity_open_rank`: equal numbers of
+chips per cluster in every prefix, nested, with the same 11% background, open pool and one
+chip per location first. A location's other years take the cluster of its round-1 row. Without
+`--clusters` (or an `aef_cluster` column) the output is unchanged.
+
 ### chips-land-cover
 
 Write the Impact Observatory land cover of every (id, year) in a chips table, such as the

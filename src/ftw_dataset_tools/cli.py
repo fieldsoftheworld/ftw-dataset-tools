@@ -13,6 +13,7 @@ COMMAND_MODULES = (
     "add_land_cover",
     "background_candidates",
     "chips_climate",
+    "chips_clusters",
     "chips_embeddings",
     "chips_land_cover",
     "chips_field_stats",
