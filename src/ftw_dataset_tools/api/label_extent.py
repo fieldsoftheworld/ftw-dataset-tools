@@ -50,6 +50,8 @@ LABEL_EXTENT_SHA_COLUMN = "label_extent_sha256"
 #: Semantic mask value for an unlabelled pixel outside the extent: the same
 #: "unknown" class presence-only labels use.
 OUTSIDE_EXTENT_VALUE = 3
+# Unknown pixels of an instance mask (uint32 max, which no field id takes); 0 stays "not a field".
+INSTANCE_UNKNOWN_VALUE = 0xFFFFFFFF
 
 _POLYGON_TYPES = frozenset({"POLYGON", "MULTIPOLYGON"})
 _WGS84 = "EPSG:4326"

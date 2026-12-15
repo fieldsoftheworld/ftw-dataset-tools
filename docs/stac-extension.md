@@ -393,11 +393,11 @@ asset, as Portolan v0.3 reads it for a single-band asset, with a copy on
 |------|---------|
 | `semantic_2class_mask` | 0 background, 1 field. With `presence_only`, 3 `unknown` marks unlabelled pixels; the field boundary lines stay 0 |
 | `semantic_3class_mask` | 0 background, 1 field, 2 boundary. With `presence_only`, 3 `unknown` replaces 0 (unlabelled pixels) |
-| | With `label_extent`, both semantic masks keep 0 background inside the extent and add 3 `unknown` for unlabelled pixels outside it (`color_hint` `999999`); fields, boundaries (and the 2-class mask's 0 lines) are burned as usual everywhere. The instance mask and the DECODE layers have no unknown class: outside the extent their unlabelled pixels are 0, indistinguishable from background, so use the semantic mask's 3 to mask them |
-| `instance_mask` | no class list; 0 marks non-field pixels (also when `presence_only` or `label_extent` is set, including unlabelled pixels outside the extent) and is the band's `nodata`; other values are instance ids |
+| | With `label_extent`, both semantic masks keep 0 background inside the extent and add 3 `unknown` for unlabelled pixels outside it (`color_hint` `999999`); fields, boundaries (and the 2-class mask's 0 lines) are burned as usual everywhere. The instance mask, `decode_boundary` and `decode_distance` mark the same pixels unknown too (see below) |
+| `instance_mask` | no class list; 0 marks non-field pixels and is the band's `nodata`; other values are instance ids. With `presence_only` or `label_extent`, 4294967295 (uint32 max, which no id takes) marks the pixels that are 3 in the 2-class mask; they are left out of the band statistics and the raster carries `FTW_UNKNOWN_VALUE=4294967295` |
 | | Field ids that are float-like (e.g. `'111205887.0'`) or otherwise non-numeric are coerced to integers, or replaced with sequential ids (1..n) for that chip when any id in it can't be coerced. |
-| `decode_boundary_mask` | 0 background, 1 boundary |
-| `decode_distance_mask` | no class list; float32 normalized distance in [0, 1], with a `decode_distance_max_px` dataset tag |
+| `decode_boundary_mask` | 0 background, 1 boundary. With `presence_only` or `label_extent`, 3 `unknown` where the 2-class mask is unknown |
+| `decode_distance_mask` | no class list; float32 in [0, 1] with a `decode_distance_max_px` dataset tag. With `presence_only` or `label_extent`, NaN (the band's `nodata`) where the 2-class mask is unknown; distances count to the nearest non-field pixel, 0 or unknown, as for any field |
 
 The `items` asset on the chips collection is the stac-geoparquet mirror of the items,
 with media type `application/vnd.apache.parquet` and role `collection-mirror`.
@@ -452,8 +452,8 @@ gets a true-colour render per season:
 |--------|--------|------------|
 | `semantic_2class` | `semantic_2class_mask` | `colormap` from the classes |
 | `semantic_3class` | `semantic_3class_mask` | `colormap` from the classes |
-| `decode_boundary` | `decode_boundary_mask` | `colormap`: `0` transparent, `1` boundary colour |
-| `decode_distance` | `decode_distance_mask` | `rescale: [[0, 1]]`, `colormap_name: viridis`; no `nodata`, 0 is a boundary pixel |
+| `decode_boundary` | `decode_boundary_mask` | `colormap`: `0` transparent, `1` boundary colour; with `presence_only` or `label_extent`, `3` (unknown) transparent too |
+| `decode_distance` | `decode_distance_mask` | `rescale: [[0, 1]]`, `colormap_name: viridis`; 0 is a boundary pixel, so no `nodata`, except `nodata: "nan"` when the dataset has unknown pixels (the file stores them as NaN) |
 | `instance` | `instance_mask` | `rescale: [[band minimum, band maximum]]`, `nodata: 0` (the file declares it too), `colormap_name: viridis` |
 | `planting_rgb` | `planting_image`, else `planting_visual` | `bidx` + `rescale` — see below |
 | `harvest_rgb` | `harvest_image`, else `harvest_visual` | `bidx` + `rescale` — see below |
@@ -470,6 +470,10 @@ from its embedded statistics: the render then stretches from the chip's smallest
 to its largest instead of from zero, and a chip whose ids all sit in the hundreds of
 thousands still shows its fields apart. Where those statistics are missing or degenerate
 the render falls back to `[[0, 1]]`.
+
+The unknown value of the instance mask (4294967295) is left out of those statistics too, but a
+viewer still draws it: above the stretch, so in the ramp's top colour. Read the band's
+`FTW_UNKNOWN_VALUE` tag, or use the semantic mask, to tell unknown pixels from the highest id.
 
 Masks written before this behaviour existed carry statistics that include the background
 and so still yield a `[[0, maximum]]` stretch, and presence-only instance masks from then

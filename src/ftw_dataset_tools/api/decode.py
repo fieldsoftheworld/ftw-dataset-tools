@@ -26,49 +26,48 @@ import numpy as np
 # from every `ftwd` invocation via masks.py -> commands, and an eager import
 # adds ~0.5s to CLI startup for commands that never touch masks.
 
-# Presence-only labels use 3 for "background, but unlabelled" rather than 0.
-# Both derivations treat it as plain background.
-PRESENCE_ONLY_CLASS = 3
-
-
-def _without_presence_only(mask: np.ndarray) -> np.ndarray:
-    """Return a copy of ``mask`` with the presence-only class folded into background."""
-    result = mask.astype(np.int32, copy=True)
-    result[result == PRESENCE_ONLY_CLASS] = 0
-    return result
+# Value 3 in the 2-class mask is unknown: outside the label extent, or unlabelled in
+# a presence-only dataset. Fields are burned over it, so a field pixel next to a 3 is on
+# the field's own drawn outline, as next to a 0: both derivations read 3 as non-field.
+# Only their output on the unknown pixels themselves differs.
+UNKNOWN_CLASS = 3
+# The boundary layer marks unknown pixels with the same value.
+BOUNDARY_UNKNOWN_VALUE = UNKNOWN_CLASS
 
 
 def boundary_from_mask(mask: np.ndarray) -> np.ndarray:
     """
     Derive the DECODE field-boundary layer from a semantic mask.
 
-    A pixel is a boundary when it is a field pixel whose 3x3 neighbourhood is not
-    uniform, which marks the inner one-pixel ring of every field.
+    A pixel is a boundary when it is a field pixel with a non-field pixel (0 or the
+    unknown 3) in its 3x3 neighbourhood, which marks the inner one-pixel ring of every
+    field.
 
-    ``maximum_filter``/``minimum_filter`` use scipy's default ``reflect`` mode, so
-    a field running off the edge of the chip gets no boundary along that edge -
-    the chip border is not a field border.
+    The filter uses scipy's default ``reflect`` mode, so a field running off the
+    edge of the chip gets no boundary along that edge - the chip border is not a
+    field border. Unknown pixels themselves come out as ``BOUNDARY_UNKNOWN_VALUE``.
 
     Args:
-        mask: 2D label array (0 background, >0 field, 3 presence-only background)
+        mask: 2D label array (0 background, >0 field except 3 unknown)
 
     Returns:
-        2D uint8 array, 1 on field boundaries and 0 elsewhere
+        2D uint8 array, 1 on field boundaries, 0 elsewhere, 3 where ``mask`` is unknown
     """
     from scipy import ndimage
 
-    values = _without_presence_only(mask)
-    local_max = ndimage.maximum_filter(values, size=3)
-    local_min = ndimage.minimum_filter(values, size=3)
-    return ((local_max != local_min) & (values > 0)).astype(np.uint8)
+    field = (mask > 0) & (mask != UNKNOWN_CLASS)
+    near_non_field = ndimage.maximum_filter((~field).astype(np.uint8), size=3)
+    result = (field & (near_non_field > 0)).astype(np.uint8)
+    result[mask == UNKNOWN_CLASS] = BOUNDARY_UNKNOWN_VALUE
+    return result
 
 
 def distance_from_mask(mask: np.ndarray) -> tuple[np.ndarray, float]:
     """
     Derive the DECODE distance-to-boundary layer from a semantic mask.
 
-    Each field pixel gets its Euclidean distance to the nearest background pixel,
-    normalized by the largest such distance in the chip so values land in [0, 1].
+    Each field pixel gets its Euclidean distance to the nearest non-field pixel (0 or
+    the unknown 3), normalized by the largest such distance in the chip so values land in [0, 1].
 
     That normalization is per chip, which is what DECODE trains against - the loss
     and the downstream watershed only compare values within a single chip. It does
@@ -76,21 +75,25 @@ def distance_from_mask(mask: np.ndarray) -> tuple[np.ndarray, float]:
     maximum is returned as well and gets written into the raster tags, making the
     scaling invertible.
 
+    Unknown pixels (3) are NaN in the result; the maximum is taken over field pixels.
+
     Args:
-        mask: 2D label array (0 background, >0 field, 3 presence-only background)
+        mask: 2D label array (0 background, >0 field except 3 unknown)
 
     Returns:
-        Tuple of (2D float32 array in [0, 1], maximum distance in pixels before
-        normalization; 0.0 when the chip contains no field pixels)
+        Tuple of (2D float32 array in [0, 1], NaN where unknown; maximum distance in
+        pixels before normalization; 0.0 when the chip contains no
+        field pixels)
     """
     from scipy import ndimage
 
-    values = _without_presence_only(mask)
-    binary = (values > 0).astype(np.uint8)
-    distance = ndimage.distance_transform_edt(binary)
+    unknown = mask == UNKNOWN_CLASS
+    distance = ndimage.distance_transform_edt((mask > 0) & ~unknown)
 
     max_distance = float(distance.max())
     if max_distance > 0:
         distance = distance / max_distance
 
-    return distance.astype(np.float32), max_distance
+    distance = distance.astype(np.float32)
+    distance[unknown] = np.nan
+    return distance, max_distance

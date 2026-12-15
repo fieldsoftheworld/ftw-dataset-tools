@@ -913,16 +913,23 @@ _LINES_AND_LOSS = (
     "fall. Leave 3 out of losses and metrics rather than reading it as background."
 )
 
+_OTHER_LAYERS = (
+    ' The instance mask marks the same pixels 4294967295 (0 stays "not a field"), the DECODE '
+    "boundary marks them 3 and the DECODE distance NaN."
+)
+
 _UNKNOWN_NOTES = {
     "label_extent": (
         "In the semantic masks, value 3 (`unknown`) marks pixels outside the label extent "
         "that are not a labelled field or boundary line: they may or may not be fields. "
-        "Inside the extent, such pixels are background (0). " + _LINES_AND_LOSS
+        "Inside the extent, such pixels are background (0). " + _LINES_AND_LOSS + _OTHER_LAYERS
     ),
     "presence_only": (
         "The labels are presence-only: they mark fields that exist, not where fields are "
         "absent. In the semantic masks, value 3 (`unknown`) marks every pixel that is not a "
-        "labelled field or boundary line: it may or may not be a field. " + _LINES_AND_LOSS
+        "labelled field or boundary line: it may or may not be a field. "
+        + _LINES_AND_LOSS
+        + _OTHER_LAYERS
     ),
 }
 

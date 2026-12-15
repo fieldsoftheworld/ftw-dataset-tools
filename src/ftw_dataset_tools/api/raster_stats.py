@@ -37,10 +37,13 @@ class BandStats:
     valid_percent: float | None
 
 
-def compute_band_stats(data: np.ndarray, nodata: float | int | None = None) -> BandStats:
+def compute_band_stats(
+    data: np.ndarray, nodata: float | int | None = None, *, exclude: int | None = None
+) -> BandStats:
     """Compute exact statistics over a 2-D band array, excluding nodata pixels.
 
-    ``valid_percent`` is None when no nodata value is defined.
+    ``valid_percent`` is None when no nodata value is defined. ``exclude`` leaves one
+    more value out of the figures, for a marker (unknown) that is not the declared nodata.
     """
     values = np.asarray(data)
     if nodata is None:
@@ -52,6 +55,8 @@ def compute_band_stats(data: np.ndarray, nodata: float | int | None = None) -> B
             mask = ~np.isnan(values)
         else:
             mask = values != nodata
+        if exclude is not None:
+            mask &= values != exclude
         valid = values[mask]
         valid_percent = float(100.0 * valid.size / values.size) if values.size else 0.0
 

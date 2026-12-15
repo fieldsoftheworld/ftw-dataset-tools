@@ -833,8 +833,8 @@ class TestDecodeMaskTypes:
                 # Neither layer may light up outside the field extent.
                 assert not (src.read(1) > 0)[~field].any()
 
-    def test_presence_only_background_excluded(self, tmp_path) -> None:
-        """Background value 3 is treated as background, not as a field."""
+    def test_presence_only_distance_is_nan_where_unknown(self, tmp_path) -> None:
+        """Presence-only: unlabelled pixels are NaN (nodata); fields keep their distance."""
         import rasterio
 
         from ftw_dataset_tools.api.masks import MaskType
@@ -843,10 +843,112 @@ class TestDecodeMaskTypes:
 
         with rasterio.open(path) as src:
             data = src.read(1)
+            assert np.isnan(src.nodata)
+            assert src.tags()["FTW_UNKNOWN_VALUE"] == "nan"
 
-        # Only the two fields carry distance; the rest of the chip stays at zero.
-        assert data.max() == 1.0
-        assert (data == 0).sum() > (data > 0).sum()
+        # Two fields with distance 1.0 at their centres, their burned edge lines at 0,
+        # everything else unlabelled.
+        assert np.nanmax(data) == 1.0
+        assert (data == 0).sum() > 0
+        assert np.isnan(data).sum() > (data > 0).sum()
+
+    def test_presence_only_boundary_marks_unknown_and_keeps_rings(self, tmp_path) -> None:
+        """The fields' rings against their 0 edge lines stay; unlabelled pixels are 3."""
+        import rasterio
+
+        from ftw_dataset_tools.api.masks import MaskType
+
+        path = self._create(tmp_path, MaskType.DECODE_BOUNDARY, background_class_value=3)
+        with rasterio.open(path) as src:
+            data = src.read(1)
+            assert src.tags()["FTW_UNKNOWN_VALUE"] == "3"
+
+        assert data.dtype == np.uint8
+        assert set(np.unique(data)) == {0, 1, 3}
+        assert (data == 1).sum() > 0
+        # Away from the fields everything is unknown, nothing is a boundary.
+        assert data[0, 0] == 3
+
+    @pytest.mark.parametrize("background", [0, 3])
+    def test_decode_ring_sits_on_the_3_class_boundary(self, tmp_path, background) -> None:
+        """The ring is the field pixels touching the 3-class boundary class, normal or presence-only."""
+        import rasterio
+        from scipy import ndimage
+
+        from ftw_dataset_tools.api.masks import MaskType
+
+        arrays = {}
+        for mask_type in (MaskType.SEMANTIC_3_CLASS, MaskType.DECODE_BOUNDARY):
+            (tmp_path / mask_type.value).mkdir()
+            path = self._create(
+                tmp_path / mask_type.value, mask_type, background_class_value=background
+            )
+            with rasterio.open(path) as src:
+                arrays[mask_type] = src.read(1)
+        three = arrays[MaskType.SEMANTIC_3_CLASS]
+        ring = arrays[MaskType.DECODE_BOUNDARY] == 1
+
+        near_line = ndimage.maximum_filter((three == 2).astype(np.uint8), size=3) > 0
+        assert ring.any()
+        # Every ring pixel is a field pixel beside the boundary line, and every field
+        # pixel beside the line is on the ring.
+        assert (three[ring] == 1).all()
+        np.testing.assert_array_equal(ring, (three == 1) & near_line)
+
+    def test_presence_only_instance_marks_unlabelled_as_unknown(self, tmp_path) -> None:
+        """Instance ids stay, the labelled edge lines are 0, everything else is unknown."""
+        import rasterio
+
+        from ftw_dataset_tools.api.masks import INSTANCE_UNKNOWN_VALUE, MaskType
+
+        path = self._create(tmp_path, MaskType.INSTANCE, background_class_value=3)
+        (tmp_path / "sem").mkdir()
+        semantic = self._create(
+            tmp_path / "sem", MaskType.SEMANTIC_2_CLASS, background_class_value=3
+        )
+        with rasterio.open(path) as src:
+            data = src.read(1)
+            assert src.nodata == 0
+            assert src.tags()["FTW_UNKNOWN_VALUE"] == "4294967295"
+        with rasterio.open(semantic) as src:
+            two_class = src.read(1)
+
+        assert data.dtype == np.uint32
+        assert set(np.unique(data)) == {0, 1, 2, INSTANCE_UNKNOWN_VALUE}
+        # Unknown exactly where the 2-class mask is; fields exactly where it has fields.
+        np.testing.assert_array_equal(data == INSTANCE_UNKNOWN_VALUE, two_class == 3)
+        is_field = (data > 0) & (data != INSTANCE_UNKNOWN_VALUE)
+        np.testing.assert_array_equal(is_field, two_class == 1)
+
+    def test_normal_dataset_has_no_unknown_anywhere(self, tmp_path) -> None:
+        """Without presence-only or an extent: no unknown values, no unknown tag, NaN-free."""
+        import rasterio
+
+        from ftw_dataset_tools.api.masks import MaskType
+
+        for mask_type in (MaskType.INSTANCE, MaskType.DECODE_BOUNDARY, MaskType.DECODE_DISTANCE):
+            (tmp_path / mask_type.value).mkdir()
+            path = self._create(tmp_path / mask_type.value, mask_type)
+            with rasterio.open(path) as src:
+                data = src.read(1)
+                assert "FTW_UNKNOWN_VALUE" not in src.tags()
+                assert src.nodata == (0 if mask_type == MaskType.INSTANCE else None)
+            assert not np.isnan(data.astype(float)).any()
+            if mask_type == MaskType.DECODE_BOUNDARY:
+                assert data.max() == 1
+            assert data.max() < 4294967295
+
+    def test_instance_id_equal_to_the_unknown_value_is_renumbered(self) -> None:
+        """A field id of 4294967295 would read as unknown, so it is not burned as is."""
+        from ftw_dataset_tools.api.masks import INSTANCE_UNKNOWN_VALUE, _instance_shapes
+
+        field = box(0, 0, 10, 10)
+        for field_id, renumbered in (
+            (INSTANCE_UNKNOWN_VALUE, True),
+            (INSTANCE_UNKNOWN_VALUE - 1, False),
+        ):
+            _, _, did = _instance_shapes([(field_id, "x")], [field], None, box(-5, -5, 20, 20))
+            assert did is renumbered
 
     def test_presence_only_2_class_keeps_lines_as_background(self, tmp_path) -> None:
         """Presence-only: unlabelled pixels are 3, but the labelled field edges stay 0."""
@@ -1584,11 +1686,11 @@ class TestRasterizeMaskInstanceIds:
 
     def test_presence_only_keeps_a_field_with_id_3(self, tmp_path) -> None:
         mask = self._rasterize(tmp_path, ["3", "5", "7"], background_class_value=3)
-        assert set(np.unique(mask).tolist()) == {0, 3, 5, 7}
+        assert set(np.unique(mask).tolist()) == {3, 5, 7, 4294967295}
 
     def test_presence_only_fallback_ids_start_at_1(self, tmp_path) -> None:
         mask = self._rasterize(tmp_path, ["abc", "abc", "abc"], background_class_value=3)
-        assert set(np.unique(mask).tolist()) == {0, 1, 2, 3}
+        assert set(np.unique(mask).tolist()) == {1, 2, 3, 4294967295}
 
 
 class TestMgrsSquare:

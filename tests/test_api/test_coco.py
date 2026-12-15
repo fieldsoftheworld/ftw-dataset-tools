@@ -103,6 +103,17 @@ class TestMaskAnnotations:
         mask[2:4, 2:4] = 2
         assert [a["area"] for a in mask_annotations(mask, min_area=2)] == [4]
 
+    def test_unknown_region_is_not_an_annotation(self) -> None:
+        from ftw_dataset_tools.api.label_extent import INSTANCE_UNKNOWN_VALUE
+
+        mask = np.full((4, 4), INSTANCE_UNKNOWN_VALUE, dtype=np.uint32)
+        mask[0:2, 0:2] = 5
+        mask[2, 2] = 0
+
+        annotations = mask_annotations(mask)
+
+        assert [a["area"] for a in annotations] == [4]
+
     def test_background_only(self) -> None:
         assert mask_annotations(np.zeros((3, 3), dtype=np.uint32)) == []
 

@@ -62,7 +62,7 @@ CLASS_TITLES = {
 
 # (value, name, description) per classified mask kind. The background value is
 # substituted at call time ONLY for the semantic kinds: presence-only masks use
-# background=3 there, while the DECODE layers fold presence-only into 0.
+# background=3 there, while the DECODE boundary keeps background 0 and adds an unknown 3.
 MASK_CLASSES: dict[str, list[tuple[int, str, str]]] = {
     "semantic_2class": [
         (0, "background", "Not a field"),
@@ -112,6 +112,27 @@ MASK_DESCRIPTIONS: dict[str, str] = {
     ),
 }
 
+# Instance and DECODE masks of a dataset with unknown pixels (label extent or presence-only).
+# The instance value is the uint32 maximum, which no field id takes
+# (masks.INSTANCE_UNKNOWN_VALUE); the boundary layer uses the semantic masks' 3; the
+# distance layer is NaN, its declared nodata.
+DECODE_BOUNDARY_UNKNOWN_DESCRIPTION = (
+    "Unknown: unknown in the 2-class mask (outside the label extent, or unlabelled "
+    "in presence-only labels)"
+)
+MASK_DESCRIPTIONS_WITH_UNKNOWN: dict[str, str] = {
+    "instance": (
+        "Instance mask: 0 marks non-field pixels (the band's nodata); 4294967295 marks "
+        "unknown pixels (outside the label extent, or unlabelled in presence-only labels), "
+        "left out of the statistics; other values are per-field instance ids"
+    ),
+    "decode_distance": (
+        "DECODE normalized Euclidean distance to the nearest non-field pixel in "
+        "[0, 1]; NaN (the band's nodata) marks unknown pixels (outside the label extent, "
+        "or unlabelled in presence-only labels); multiply by the decode_distance_max_px dataset tag to recover pixels"
+    ),
+}
+
 _BACKGROUND_SUBSTITUTED_KINDS = frozenset({"semantic_2class", "semantic_3class"})
 
 
@@ -140,6 +161,11 @@ def _class_spec(
     the field boundary lines it still burns as 0. With a label extent the semantic
     masks hold both: background 0 inside the extent and ``unknown`` outside it.
     """
+    if mask_kind == "decode_boundary":
+        if label_extent or background_value == PRESENCE_ONLY_VALUE:
+            unknown = (PRESENCE_ONLY_VALUE, "unknown", DECODE_BOUNDARY_UNKNOWN_DESCRIPTION)
+            return [*spec, unknown]
+        return spec
     if mask_kind not in _BACKGROUND_SUBSTITUTED_KINDS:
         return spec
     if label_extent:
@@ -375,7 +401,10 @@ def add_mask_classification(
 
     ``mask_kind`` is a key of ``MASK_CLASSES`` or ``MASK_DESCRIPTIONS``.
     ``label_extent`` marks a dataset built with a label extent, whose semantic masks
-    hold an ``unknown`` class (3) outside it alongside background 0.
+    hold an ``unknown`` class (3) outside it alongside background 0; so does a
+    presence-only ``background_value`` (3). The instance, DECODE boundary and DECODE
+    distance masks of such a dataset carry an unknown value too (see
+    ``MASK_DESCRIPTIONS_WITH_UNKNOWN``).
     Requires ``add_raster_bands`` to have run first.
     """
     raster = RasterExtension.ext(asset)
@@ -386,7 +415,9 @@ def add_mask_classification(
 
     classes = mask_class_list(mask_kind, background_value, label_extent=label_extent)
     if classes is None:
-        band.properties["description"] = MASK_DESCRIPTIONS[mask_kind]
+        unknown = label_extent or background_value == PRESENCE_ONLY_VALUE
+        descriptions = MASK_DESCRIPTIONS_WITH_UNKNOWN if unknown else MASK_DESCRIPTIONS
+        band.properties["description"] = descriptions[mask_kind]
         raster.bands = bands
         return
 

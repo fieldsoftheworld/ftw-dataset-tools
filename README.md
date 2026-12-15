@@ -294,11 +294,16 @@ in the chips stage; the rest get a `label_extent_pct` column (share of the chip 
 `ftw:label_extent: true`. It cannot be combined with `presence_only: true`. `min_coverage`
 still applies, so set it to 0 to keep chips inside the extent that hold no fields.
 
-Only the semantic masks (`semantic_2_class`, `semantic_3_class`) carry the unknown class.
-The instance mask and the DECODE layers have no unknown value: outside the extent their
-unlabelled pixels are 0, the same as background, so they cannot tell "no field" from
-"not labelled" there (as with `presence_only`). Mask those pixels with the semantic mask's
-3 when training on them.
+All five mask types mark the unknown pixels, the same pixels the 2-class mask marks 3:
+the semantic masks with 3, the instance mask with 4294967295 (the largest uint32; no field
+id takes it, an id of exactly that is renumbered; 0 stays "not a field" and the band's
+nodata, and the unknown pixels are left out of the band statistics), the DECODE boundary
+with 3 and the DECODE distance with NaN (its declared nodata). The same holds for
+`presence_only: true`, where every unlabelled pixel is unknown. Each such layer carries an
+`FTW_UNKNOWN_VALUE` tag with its value. Fields are burned over the unknown area, so the DECODE
+layers read unknown as non-field: a field next to unknown pixels has its ring there and its
+distance counts to them, exactly as next to background. Only the unknown pixels themselves
+differ (boundary 3, distance NaN).
 
 Changing `label_extent` (or rewriting the extent file) changes the chips, so rerun from the
 `chips` stage: the chips file records the extent file's sha256 (`label_extent_sha256`), and
@@ -431,7 +436,7 @@ ftwd create-dataset fields.parquet --split-type block3x3 --km-size 0.5 --resolut
 - `--split-type` - Assign a per-chip split (default: none; see "Splits are off by default" under [run](#run-config-driven-workflow)). Strategy: `random-uniform` (random assignment of chips), `block3x3` (3x3 blocks of chips assigned together for spatial coherence), `block3x3-hash` (3x3 blocks assigned by a stable hash, so a block keeps its split across scales) or `predefined`
 - `--split-percents` - Train/val/test split percentages as three integers that sum to 100 (default: 80 10 10)
 - `--mask-types` - Comma-separated list of mask types to generate: `instance`, `semantic_2_class`, `semantic_3_class` (default: all three)
-- `--presence-only` - Flag indicating labels are presence-only; semantic mask background will be 3 instead of 0 (instance masks keep 0)
+- `--presence-only` - Flag indicating labels are presence-only; semantic mask background will be 3 instead of 0 (instance masks keep 0 for not a field, and mark unlabelled pixels 4294967295; DECODE layers mark them 3 / NaN)
 - `-o, --output-dir` - Output directory (defaults to `{input_stem}-dataset/`)
 - `--field-dataset` - Dataset name for output filenames (defaults to input filename stem)
 - `--year` - Year for temporal extent (only required if fields lack `determination_datetime` column)

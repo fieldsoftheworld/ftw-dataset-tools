@@ -338,8 +338,8 @@ class TestAddMaskClassification:
             (3, "unknown"),
         ]
 
-    def test_label_extent_leaves_decode_boundary_alone(self, tmp_path: Path) -> None:
-        """DECODE layers fold unknown into 0, so they keep their own two classes."""
+    def test_label_extent_adds_unknown_to_decode_boundary(self, tmp_path: Path) -> None:
+        """The DECODE boundary marks unknown with 3, like the semantic masks."""
         from ftw_dataset_tools.api.assets import add_mask_classification, add_raster_bands
 
         p = tmp_path / "d.tif"
@@ -350,10 +350,14 @@ class TestAddMaskClassification:
         add_mask_classification(asset, "decode_boundary", label_extent=True)
 
         classes = asset.extra_fields["raster:bands"][0]["classification:classes"]
-        assert [(c["value"], c["name"]) for c in classes] == [(0, "background"), (1, "boundary")]
+        assert [(c["value"], c["name"]) for c in classes] == [
+            (0, "background"),
+            (1, "boundary"),
+            (3, "unknown"),
+        ]
 
     def test_presence_only_decode_boundary_keeps_background(self, tmp_path: Path) -> None:
-        """DECODE layers fold presence-only into 0, so 0 stays named background there."""
+        """0 stays named background in the DECODE boundary; unknown 3 is added."""
         from ftw_dataset_tools.api.assets import add_mask_classification, add_raster_bands
 
         p = tmp_path / "d.tif"
@@ -364,7 +368,30 @@ class TestAddMaskClassification:
         add_mask_classification(asset, "decode_boundary", background_value=3)
 
         classes = asset.extra_fields["raster:bands"][0]["classification:classes"]
-        assert [(c["value"], c["name"]) for c in classes] == [(0, "background"), (1, "boundary")]
+        assert [(c["value"], c["name"]) for c in classes] == [
+            (0, "background"),
+            (1, "boundary"),
+            (3, "unknown"),
+        ]
+
+    @pytest.mark.parametrize("kind", ["instance", "decode_distance"])
+    def test_unknown_value_is_described_where_there_is_one(self, tmp_path: Path, kind: str) -> None:
+        """Instance and distance masks name their unknown value only when the dataset has one."""
+        from ftw_dataset_tools.api.assets import add_mask_classification, add_raster_bands
+
+        p = tmp_path / "x.tif"
+        _write_cog(p, np.array([[0, 5], [7, 0]], dtype=np.uint32))
+        descriptions = []
+        for kwargs in ({}, {"label_extent": True}, {"background_value": 3}):
+            _, asset = _item_with_asset(p, ["labels"])
+            add_raster_bands(asset, p)
+            add_mask_classification(asset, kind, **kwargs)
+            descriptions.append(asset.extra_fields["raster:bands"][0]["description"])
+
+        assert "nknown" not in descriptions[0]
+        assert descriptions[1] == descriptions[2]
+        assert "nknown" in descriptions[1]
+        assert ("4294967295" in descriptions[1]) == (kind == "instance")
 
     def test_instance_gets_description_not_classes(self, tmp_path: Path) -> None:
         from ftw_dataset_tools.api.assets import add_mask_classification, add_raster_bands
@@ -382,7 +409,9 @@ class TestAddMaskClassification:
 
 
 class TestDecodeMaskClassification:
-    def test_decode_boundary_classes_ignore_background_value(self, tmp_path: Path) -> None:
+    def test_decode_boundary_classes_follow_presence_only_background_value(
+        self, tmp_path: Path
+    ) -> None:
         from ftw_dataset_tools.api.assets import add_mask_classification, add_raster_bands
 
         p = tmp_path / "b.tif"
@@ -393,7 +422,11 @@ class TestDecodeMaskClassification:
         add_mask_classification(asset, "decode_boundary", background_value=3)
 
         classes = asset.extra_fields["raster:bands"][0]["classification:classes"]
-        assert [(c["value"], c["name"]) for c in classes] == [(0, "background"), (1, "boundary")]
+        assert [(c["value"], c["name"]) for c in classes] == [
+            (0, "background"),
+            (1, "boundary"),
+            (3, "unknown"),
+        ]
 
     def test_decode_distance_gets_description_not_classes(self, tmp_path: Path) -> None:
         from ftw_dataset_tools.api.assets import add_mask_classification, add_raster_bands
