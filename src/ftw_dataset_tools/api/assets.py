@@ -118,7 +118,7 @@ MASK_DESCRIPTIONS: dict[str, str] = {
 # distance layer is NaN, its declared nodata.
 DECODE_BOUNDARY_UNKNOWN_DESCRIPTION = (
     "Unknown: unknown in the 2-class mask (outside the label extent, or unlabelled "
-    "in presence-only labels); no boundary is drawn along its edge"
+    "in presence-only labels)"
 )
 MASK_DESCRIPTIONS_WITH_UNKNOWN: dict[str, str] = {
     "instance": (
@@ -127,10 +127,9 @@ MASK_DESCRIPTIONS_WITH_UNKNOWN: dict[str, str] = {
         "left out of the statistics; other values are per-field instance ids"
     ),
     "decode_distance": (
-        "DECODE normalized Euclidean distance to the nearest known background pixel in "
+        "DECODE normalized Euclidean distance to the nearest non-field pixel in "
         "[0, 1]; NaN (the band's nodata) marks unknown pixels (outside the label extent, "
-        "or unlabelled in presence-only labels), whose edge does not count as a field "
-        "edge; multiply by the decode_distance_max_px dataset tag to recover pixels"
+        "or unlabelled in presence-only labels); multiply by the decode_distance_max_px dataset tag to recover pixels"
     ),
 }
 

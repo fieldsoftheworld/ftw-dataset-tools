@@ -63,28 +63,29 @@ class TestBoundaryFromMask:
         assert boundary[2, 0] == 1
         assert boundary[0, 2] == 1
 
-    def test_unknown_stays_unknown_and_is_not_a_boundary_edge(self) -> None:
-        """Class 3 is unknown: it comes out as 3, and a field next to it has no boundary there."""
+    def test_field_next_to_unknown_gets_a_ring_and_unknown_is_3(self) -> None:
+        """Class 3 reads as non-field: the ring is what class 0 would give; 3 stays 3."""
         mask = np.full((6, 6), 3, dtype=np.uint8)
         mask[1:5, 1:5] = 1
+        plain = np.zeros((6, 6), dtype=np.uint8)
+        plain[1:5, 1:5] = 1
 
         boundary = boundary_from_mask(mask)
 
         assert (boundary[mask == 3] == 3).all()
-        assert (boundary[mask == 1] == 0).all()
+        np.testing.assert_array_equal(boundary[mask == 1], boundary_from_mask(plain)[mask == 1])
+        assert boundary[1, 1] == 1
+        assert boundary[2, 2] == 0
 
-    def test_unknown_edge_is_no_boundary_but_background_edge_is(self) -> None:
-        """A field with unknown on one side and background on the other is bounded only by the latter."""
-        mask = np.ones((7, 7), dtype=np.uint8)
-        mask[:, 0:2] = 3
-        mask[:, 5:] = 0
+    def test_chip_edge_is_no_boundary_next_to_unknown_either(self) -> None:
+        mask = np.full((6, 6), 3, dtype=np.uint8)
+        mask[0:3, 0:3] = 1
 
         boundary = boundary_from_mask(mask)
 
-        assert (boundary[:, 2] == 0).all()
-        assert (boundary[:, 4] == 1).all()
-        assert (boundary[:, 0:2] == 3).all()
-        assert (boundary[:, 5:] == 0).all()
+        assert boundary[0, 0] == 0
+        assert boundary[2, 0] == 1
+        assert boundary[0, 2] == 1
 
     def test_without_unknown_matches_the_neighbourhood_rule(self) -> None:
         """No class 3: the same layer the 3x3 min/max rule gave before unknown was carried."""
@@ -166,32 +167,19 @@ class TestDistanceFromMask:
         assert distance.max() == 0.0
         assert np.isfinite(distance).all()
 
-    def test_unknown_is_nan_and_not_a_field_edge(self) -> None:
-        """Class 3 is NaN, and the distance is to known background only."""
-        mask = np.ones((9, 9), dtype=np.uint8)
-        mask[:, 0:3] = 3
-        mask[:, 8] = 0
+    def test_unknown_is_nan_and_counts_as_non_field(self) -> None:
+        """Class 3 is NaN; distance is to the nearest non-field pixel, 0 or 3."""
+        mask = np.full((9, 9), 3, dtype=np.uint8)
+        mask[2:7, 2:7] = 1
+        plain = np.zeros((9, 9), dtype=np.uint8)
+        plain[2:7, 2:7] = 1
 
         distance, max_px = distance_from_mask(mask)
+        expected, expected_max = distance_from_mask(plain)
 
-        assert np.isnan(distance[:, 0:3]).all()
-        assert not np.isnan(distance[:, 3:]).any()
-        # Distances count from the background column, so the field pixel next to the
-        # unknown area is the farthest, not a field edge.
-        assert max_px == 5.0
-        assert distance[4, 3] == 1.0
-        assert abs(distance[4, 7] - 0.2) < 1e-6
-
-    def test_unknown_without_any_background_is_all_ones_on_fields(self) -> None:
-        """Presence-only chips often hold no 0 at all: fields are as far as it gets."""
-        mask = np.full((8, 8), 3, dtype=np.uint8)
-        mask[2:6, 2:6] = 1
-
-        distance, max_px = distance_from_mask(mask)
-
-        assert max_px == 1.0
-        assert (distance[2:6, 2:6] == 1.0).all()
         assert np.isnan(distance[mask == 3]).all()
+        np.testing.assert_array_equal(distance[mask == 1], expected[mask == 1])
+        assert max_px == expected_max
 
     def test_without_unknown_matches_the_distance_transform(self) -> None:
         """No class 3: bit-identical to the plain transform normalized by its maximum."""

@@ -869,6 +869,32 @@ class TestDecodeMaskTypes:
         # Away from the fields everything is unknown, nothing is a boundary.
         assert data[0, 0] == 3
 
+    @pytest.mark.parametrize("background", [0, 3])
+    def test_decode_ring_sits_on_the_3_class_boundary(self, tmp_path, background) -> None:
+        """The ring is the field pixels touching the 3-class boundary class, normal or presence-only."""
+        import rasterio
+        from scipy import ndimage
+
+        from ftw_dataset_tools.api.masks import MaskType
+
+        arrays = {}
+        for mask_type in (MaskType.SEMANTIC_3_CLASS, MaskType.DECODE_BOUNDARY):
+            (tmp_path / mask_type.value).mkdir()
+            path = self._create(
+                tmp_path / mask_type.value, mask_type, background_class_value=background
+            )
+            with rasterio.open(path) as src:
+                arrays[mask_type] = src.read(1)
+        three = arrays[MaskType.SEMANTIC_3_CLASS]
+        ring = arrays[MaskType.DECODE_BOUNDARY] == 1
+
+        near_line = ndimage.maximum_filter((three == 2).astype(np.uint8), size=3) > 0
+        assert ring.any()
+        # Every ring pixel is a field pixel beside the boundary line, and every field
+        # pixel beside the line is on the ring.
+        assert (three[ring] == 1).all()
+        np.testing.assert_array_equal(ring, (three == 1) & near_line)
+
     def test_presence_only_instance_marks_unlabelled_as_unknown(self, tmp_path) -> None:
         """Instance ids stay, the labelled edge lines are 0, everything else is unknown."""
         import rasterio

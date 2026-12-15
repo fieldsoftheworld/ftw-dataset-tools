@@ -396,8 +396,8 @@ asset, as Portolan v0.3 reads it for a single-band asset, with a copy on
 | | With `label_extent`, both semantic masks keep 0 background inside the extent and add 3 `unknown` for unlabelled pixels outside it (`color_hint` `999999`); fields, boundaries (and the 2-class mask's 0 lines) are burned as usual everywhere. The instance mask, `decode_boundary` and `decode_distance` mark the same pixels unknown too (see below) |
 | `instance_mask` | no class list; 0 marks non-field pixels and is the band's `nodata`; other values are instance ids. With `presence_only` or `label_extent`, 4294967295 (uint32 max, which no id takes) marks the pixels that are 3 in the 2-class mask; they are left out of the band statistics and the raster carries `FTW_UNKNOWN_VALUE=4294967295` |
 | | Field ids that are float-like (e.g. `'111205887.0'`) or otherwise non-numeric are coerced to integers, or replaced with sequential ids (1..n) for that chip when any id in it can't be coerced. |
-| `decode_boundary_mask` | 0 background, 1 boundary. With `presence_only` or `label_extent`, 3 `unknown` where the 2-class mask is unknown; no boundary is drawn along the edge of an unknown area |
-| `decode_distance_mask` | no class list; float32 in [0, 1] with a `decode_distance_max_px` dataset tag. With `presence_only` or `label_extent`, NaN (the band's `nodata`) where the 2-class mask is unknown; distances count from known background only, so the edge of an unknown area is no field edge |
+| `decode_boundary_mask` | 0 background, 1 boundary. With `presence_only` or `label_extent`, 3 `unknown` where the 2-class mask is unknown |
+| `decode_distance_mask` | no class list; float32 in [0, 1] with a `decode_distance_max_px` dataset tag. With `presence_only` or `label_extent`, NaN (the band's `nodata`) where the 2-class mask is unknown; distances count to the nearest non-field pixel, 0 or unknown, as for any field |
 
 The `items` asset on the chips collection is the stac-geoparquet mirror of the items,
 with media type `application/vnd.apache.parquet` and role `collection-mirror`.

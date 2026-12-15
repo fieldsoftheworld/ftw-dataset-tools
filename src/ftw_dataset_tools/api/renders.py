@@ -158,17 +158,22 @@ def _categorical_render(
     }
 
 
-def _decode_distance_render(asset_key: str) -> dict:
+def _decode_distance_render(asset_key: str, has_unknown: bool) -> dict:
     """The normalized [0, 1] distance map, drawn as a continuous ramp.
 
-    No ``nodata``: 0 is a boundary pixel here, and the file declares none.
+    No ``nodata`` normally: 0 is a boundary pixel here, and the file declares none. A
+    dataset with unknown pixels stores them as NaN, declared nodata, so the render
+    names NaN as nodata and the viewer leaves them transparent.
     """
-    return {
+    render = {
         "title": _RENDER_TITLES["decode_distance"],
         "assets": [asset_key],
         "rescale": [[0, 1]],
-        "colormap_name": _CONTINUOUS_COLORMAP,
     }
+    if has_unknown:
+        render["nodata"] = "nan"
+    render["colormap_name"] = _CONTINUOUS_COLORMAP
+    return render
 
 
 def _instance_rescale(band: dict) -> list[list[float]]:
@@ -216,7 +221,7 @@ def _render_for(
     if render_key in _CATEGORICAL:
         return _categorical_render(render_key, asset_key, background_value, label_extent)
     if render_key == "decode_distance":
-        return _decode_distance_render(asset_key)
+        return _decode_distance_render(asset_key, label_extent or background_value == 3)
     band = _first_band(asset) if asset is not None else None
     return _instance_render(asset_key, band)
 

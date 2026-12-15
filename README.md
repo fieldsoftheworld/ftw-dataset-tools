@@ -300,11 +300,10 @@ id takes it, an id of exactly that is renumbered; 0 stays "not a field" and the 
 nodata, and the unknown pixels are left out of the band statistics), the DECODE boundary
 with 3 and the DECODE distance with NaN (its declared nodata). The same holds for
 `presence_only: true`, where every unlabelled pixel is unknown. Each such layer carries an
-`FTW_UNKNOWN_VALUE` tag with its value. The DECODE layers do not treat the edge of an unknown
-area as a field edge: a field next to unknown pixels has no boundary pixel there, and its
-distance counts only from known background (the labelled boundary lines). In presence-only
-chips that leaves little background, so fields in them often have no ring and a distance of
-1.0 throughout.
+`FTW_UNKNOWN_VALUE` tag with its value. Fields are burned over the unknown area, so the DECODE
+layers read unknown as non-field: a field next to unknown pixels has its ring there and its
+distance counts to them, exactly as next to background. Only the unknown pixels themselves
+differ (boundary 3, distance NaN).
 
 Changing `label_extent` (or rewriting the extent file) changes the chips, so rerun from the
 `chips` stage: the chips file records the extent file's sha256 (`label_extent_sha256`), and

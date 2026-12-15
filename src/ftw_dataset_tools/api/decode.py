@@ -27,8 +27,9 @@ import numpy as np
 # adds ~0.5s to CLI startup for commands that never touch masks.
 
 # Value 3 in the 2-class mask is unknown: outside the label extent, or unlabelled in
-# a presence-only dataset. It is neither field nor background, so the derivations
-# carry it through instead of reading it as background.
+# a presence-only dataset. Fields are burned over it, so a field pixel next to a 3 is on
+# the field's own drawn outline, as next to a 0: both derivations read 3 as non-field.
+# Only their output on the unknown pixels themselves differs.
 UNKNOWN_CLASS = 3
 # The boundary layer marks unknown pixels with the same value.
 BOUNDARY_UNKNOWN_VALUE = UNKNOWN_CLASS
@@ -38,14 +39,13 @@ def boundary_from_mask(mask: np.ndarray) -> np.ndarray:
     """
     Derive the DECODE field-boundary layer from a semantic mask.
 
-    A pixel is a boundary when it is a field pixel with a background pixel in its 3x3
-    neighbourhood, which marks the inner one-pixel ring of every field.
+    A pixel is a boundary when it is a field pixel with a non-field pixel (0 or the
+    unknown 3) in its 3x3 neighbourhood, which marks the inner one-pixel ring of every
+    field.
 
     The filter uses scipy's default ``reflect`` mode, so a field running off the
     edge of the chip gets no boundary along that edge - the chip border is not a
-    field border. The same holds for unknown pixels: a field next to unknown (3) is
-    not on a boundary there, since nothing says the field ends. Unknown pixels
-    themselves come out as ``BOUNDARY_UNKNOWN_VALUE``.
+    field border. Unknown pixels themselves come out as ``BOUNDARY_UNKNOWN_VALUE``.
 
     Args:
         mask: 2D label array (0 background, >0 field except 3 unknown)
@@ -56,8 +56,8 @@ def boundary_from_mask(mask: np.ndarray) -> np.ndarray:
     from scipy import ndimage
 
     field = (mask > 0) & (mask != UNKNOWN_CLASS)
-    near_background = ndimage.maximum_filter((mask == 0).astype(np.uint8), size=3)
-    result = (field & (near_background > 0)).astype(np.uint8)
+    near_non_field = ndimage.maximum_filter((~field).astype(np.uint8), size=3)
+    result = (field & (near_non_field > 0)).astype(np.uint8)
     result[mask == UNKNOWN_CLASS] = BOUNDARY_UNKNOWN_VALUE
     return result
 
@@ -66,8 +66,8 @@ def distance_from_mask(mask: np.ndarray) -> tuple[np.ndarray, float]:
     """
     Derive the DECODE distance-to-boundary layer from a semantic mask.
 
-    Each field pixel gets its Euclidean distance to the nearest background pixel,
-    normalized by the largest such distance in the chip so values land in [0, 1].
+    Each field pixel gets its Euclidean distance to the nearest non-field pixel (0 or
+    the unknown 3), normalized by the largest such distance in the chip so values land in [0, 1].
 
     That normalization is per chip, which is what DECODE trains against - the loss
     and the downstream watershed only compare values within a single chip. It does
@@ -75,29 +75,20 @@ def distance_from_mask(mask: np.ndarray) -> tuple[np.ndarray, float]:
     maximum is returned as well and gets written into the raster tags, making the
     scaling invertible.
 
-    Unknown pixels (3) are NaN in the result and are not background: the distance is
-    to the nearest known background pixel, so the edge of an unknown area does not
-    count as a field edge. In a chip with unknown pixels but no background at all (as
-    in most presence-only chips) every field pixel gets 1.0.
+    Unknown pixels (3) are NaN in the result; the maximum is taken over field pixels.
 
     Args:
         mask: 2D label array (0 background, >0 field except 3 unknown)
 
     Returns:
         Tuple of (2D float32 array in [0, 1], NaN where unknown; maximum distance in
-        pixels before normalization, over known pixels; 0.0 when the chip contains no
+        pixels before normalization; 0.0 when the chip contains no
         field pixels)
     """
     from scipy import ndimage
 
     unknown = mask == UNKNOWN_CLASS
-    # Everything but known background is "foreground" for the transform.
-    distance = ndimage.distance_transform_edt(mask != 0)
-    if unknown.any() and not (mask == 0).any():
-        # No background to measure from (scipy then measures from the array corner):
-        # every field pixel is as far from one as it gets.
-        distance = (mask > 0).astype(np.float64)
-    distance[unknown] = 0.0
+    distance = ndimage.distance_transform_edt((mask > 0) & ~unknown)
 
     max_distance = float(distance.max())
     if max_distance > 0:

@@ -207,7 +207,12 @@ class TestBackgroundValue:
             "1": BOUNDARY,
             "3": TRANSPARENT,
         }
-        assert "nodata" not in renders["decode_distance"]
+        # Unknown pixels are NaN in the distance layer, so the render leaves them out.
+        assert renders["decode_distance"]["nodata"] == "nan"
+        plain = build_item_renders(_item({"decode_distance_mask": None}))
+        assert "nodata" not in plain["decode_distance"]
+        extent = build_item_renders(_item({"decode_distance_mask": None}), label_extent=True)
+        assert extent["decode_distance"]["nodata"] == "nan"
 
     def test_collection_renders_take_the_background_too(self) -> None:
         from ftw_dataset_tools.api.renders import build_collection_renders
