@@ -29,6 +29,7 @@ from ftw_dataset_tools.api import decode, field_stats
 from ftw_dataset_tools.api.chip_grid import reprojector, utm_grid_for_cell
 from ftw_dataset_tools.api.geo import detect_geometry_column, ensure_spatial_loaded, sql_path
 from ftw_dataset_tools.api.label_extent import (
+    INSTANCE_UNKNOWN_VALUE,
     OUTSIDE_EXTENT_VALUE,
     LabelExtent,
     extent_pieces,
@@ -684,13 +685,11 @@ INSTANCE_VALUES_TAG = "ftw_instance_values"
 INSTANCE_IDS = "piece-id"
 INSTANCE_WITH_LOOKUP = "piece-lookup"
 
-# Instance masks are stored as uint32. The largest value is kept for unknown pixels
-# (see INSTANCE_UNKNOWN_VALUE), so a raw id has to be below it to be burned in directly;
-# an id of exactly 4294967295 is renumbered like any other unusable one.
-_UINT32_MAX = 0xFFFFFFFF
-# Unknown pixels of an instance mask, in a dataset with a label extent or presence-only
-# labels: wherever the 2-class mask is unknown (3) and no field is. 0 stays "not a field".
-INSTANCE_UNKNOWN_VALUE = _UINT32_MAX
+# Instance masks are stored as uint32. The largest value, INSTANCE_UNKNOWN_VALUE (see
+# api/label_extent.py), marks unknown pixels in a dataset with a label extent or
+# presence-only labels, wherever the 2-class mask is unknown (3) and no field is, so a raw
+# id has to be below it to be burned in directly; an id of exactly 4294967295 is
+# renumbered like any other unusable one. 0 stays "not a field".
 
 
 _PLAIN_INTEGER = re.compile(r"([0-9]+)(?:\.0+)?")

@@ -926,6 +926,42 @@ class TestLabelExtentSkipExisting:
         reused, _, _ = self._run(tmp_path, extent)
         assert reused[MaskType.SEMANTIC_3_CLASS] == 1
 
+    @pytest.mark.parametrize("presence_only", [False, True])
+    def test_layers_without_the_unknown_tag_are_rebuilt(
+        self, tmp_path: Path, presence_only: bool
+    ) -> None:
+        from ftw_dataset_tools.api.masks import MaskType, create_masks
+
+        chips, boundaries, lines = TestLabelExtentMasks()._build_inputs(tmp_path)
+        extent = None if presence_only else self._extent(tmp_path, "e.parquet", 4000500)
+        types = [MaskType.INSTANCE, MaskType.DECODE_BOUNDARY, MaskType.DECODE_DISTANCE]
+
+        def run():
+            results = create_masks(
+                chips_file=chips,
+                boundaries_file=boundaries,
+                boundary_lines_file=lines,
+                output_dir=tmp_path / "out",
+                field_dataset="test",
+                mask_types=types,
+                num_workers=1,
+                skip_existing=True,
+                label_extent_file=extent,
+                background_class_value=3 if presence_only else 0,
+            )
+            return {t: results[t].masks_existing for t in types}
+
+        assert run() == dict.fromkeys(types, 0)
+        assert run() == dict.fromkeys(types, 1)
+
+        # A layer from before unknown pixels were marked has no tag.
+        for path in (tmp_path / "out").rglob("*.tif"):
+            with rasterio.open(path, "r+", IGNORE_COG_LAYOUT_BREAK="YES") as dst:
+                dst.update_tags(FTW_UNKNOWN_VALUE="")
+                tags = dst.tags()
+            assert tags["FTW_UNKNOWN_VALUE"] == ""
+        assert run() == dict.fromkeys(types, 0)
+
     def test_changed_or_removed_extent_rebuilds(self, tmp_path: Path) -> None:
         from ftw_dataset_tools.api.masks import MaskType
 

@@ -16,6 +16,7 @@ from ftw_dataset_tools.api.assets import MaskReadError
 from ftw_dataset_tools.api.geo import sql_path
 from ftw_dataset_tools.api.imagery.catalog_ops import find_collection_dir
 from ftw_dataset_tools.api.imagery.selection_workflow import find_chip_items
+from ftw_dataset_tools.api.label_extent import INSTANCE_UNKNOWN_VALUE
 
 if TYPE_CHECKING:
     import pystac
@@ -50,10 +51,10 @@ def encode_rle(mask: np.ndarray) -> dict:
 
 
 def mask_annotations(instance: np.ndarray, min_area: int = 0) -> list[dict]:
-    """One annotation (without ids) per non-zero instance value."""
+    """One annotation (without ids) per instance value, leaving out 0 and the unknown value."""
     annotations = []
     for value in np.unique(instance):
-        if value == 0:
+        if value in (0, INSTANCE_UNKNOWN_VALUE):
             continue
         mask = instance == value
         area = int(mask.sum())

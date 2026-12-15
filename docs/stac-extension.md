@@ -453,7 +453,7 @@ gets a true-colour render per season:
 | `semantic_2class` | `semantic_2class_mask` | `colormap` from the classes |
 | `semantic_3class` | `semantic_3class_mask` | `colormap` from the classes |
 | `decode_boundary` | `decode_boundary_mask` | `colormap`: `0` transparent, `1` boundary colour; with `presence_only` or `label_extent`, `3` (unknown) transparent too |
-| `decode_distance` | `decode_distance_mask` | `rescale: [[0, 1]]`, `colormap_name: viridis`; no `nodata` in the render, 0 is a boundary pixel; the file declares NaN as nodata when the dataset has unknown pixels |
+| `decode_distance` | `decode_distance_mask` | `rescale: [[0, 1]]`, `colormap_name: viridis`; 0 is a boundary pixel, so no `nodata`, except `nodata: "nan"` when the dataset has unknown pixels (the file stores them as NaN) |
 | `instance` | `instance_mask` | `rescale: [[band minimum, band maximum]]`, `nodata: 0` (the file declares it too), `colormap_name: viridis` |
 | `planting_rgb` | `planting_image`, else `planting_visual` | `bidx` + `rescale` — see below |
 | `harvest_rgb` | `harvest_image`, else `harvest_visual` | `bidx` + `rescale` — see below |
