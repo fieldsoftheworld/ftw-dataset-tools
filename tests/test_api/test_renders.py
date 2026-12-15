@@ -194,7 +194,7 @@ class TestBackgroundValue:
         }
 
     def test_decode_layers_ignore_the_dataset_background(self) -> None:
-        """The DECODE layers fold presence-only background into 0, so 0 it stays."""
+        """The DECODE boundary keeps 0 as background and draws its unknown 3 transparent."""
         from ftw_dataset_tools.api.renders import build_item_renders
 
         renders = build_item_renders(
@@ -202,7 +202,11 @@ class TestBackgroundValue:
             background_value=3,
         )
 
-        assert renders["decode_boundary"]["colormap"] == {"0": TRANSPARENT, "1": BOUNDARY}
+        assert renders["decode_boundary"]["colormap"] == {
+            "0": TRANSPARENT,
+            "1": BOUNDARY,
+            "3": TRANSPARENT,
+        }
         assert "nodata" not in renders["decode_distance"]
 
     def test_collection_renders_take_the_background_too(self) -> None:
@@ -213,7 +217,11 @@ class TestBackgroundValue:
         assert renders["semantic_2class_mask"]["colormap"]["3"] == TRANSPARENT
         assert "nodata" not in renders["semantic_2class_mask"]
         assert renders["instance_mask"]["nodata"] == 0
-        assert renders["decode_boundary_mask"]["colormap"] == {"0": TRANSPARENT, "1": BOUNDARY}
+        assert renders["decode_boundary_mask"]["colormap"] == {
+            "0": TRANSPARENT,
+            "1": BOUNDARY,
+            "3": TRANSPARENT,
+        }
 
     def test_collection_renders_take_the_label_extent(self) -> None:
         from ftw_dataset_tools.api.renders import build_collection_renders

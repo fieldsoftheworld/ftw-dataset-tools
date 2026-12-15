@@ -684,9 +684,13 @@ INSTANCE_VALUES_TAG = "ftw_instance_values"
 INSTANCE_IDS = "piece-id"
 INSTANCE_WITH_LOOKUP = "piece-lookup"
 
-# Instance masks are stored as uint32; a raw id outside this range can't be
-# burned in directly.
+# Instance masks are stored as uint32. The largest value is kept for unknown pixels
+# (see INSTANCE_UNKNOWN_VALUE), so a raw id has to be below it to be burned in directly;
+# an id of exactly 4294967295 is renumbered like any other unusable one.
 _UINT32_MAX = 0xFFFFFFFF
+# Unknown pixels of an instance mask, in a dataset with a label extent or presence-only
+# labels: wherever the 2-class mask is unknown (3) and no field is. 0 stays "not a field".
+INSTANCE_UNKNOWN_VALUE = _UINT32_MAX
 
 
 _PLAIN_INTEGER = re.compile(r"([0-9]+)(?:\.0+)?")
@@ -761,7 +765,7 @@ def _instance_shapes(
     pieces = [_connected_pieces(geometry, extent) for geometry in geometries]
     shown = [(row, parts) for row, parts in zip(boundaries, pieces, strict=True) if parts]
     ids = [_instance_value(row[0]) for row, _ in shown]
-    usable = all(v is not None and 0 < v <= _UINT32_MAX for v in ids)
+    usable = all(v is not None and 0 < v < INSTANCE_UNKNOWN_VALUE for v in ids)
     renumber = not usable or len(set(ids)) != len(ids) or any(len(p) > 1 for _, p in shown)
     burned: list[tuple] = []  # (shape, value, boundary row)
     for (row, parts), field_value in zip(shown, ids, strict=True):
@@ -934,8 +938,14 @@ def _rasterize_mask(
     source files' CRS into the raster's, for masks on a grid in another CRS.
 
     With a ``label_extent``, the semantic masks start as unknown outside it, before
-    fields and lines are burned over it; the instance mask ignores it.
+    fields and lines are burned over it. The instance mask takes ``INSTANCE_UNKNOWN_VALUE``
+    wherever the 2-class mask is unknown (outside the extent, or every unlabelled pixel
+    of a presence-only ``background_class_value`` of 3) and no field is.
     """
+    original_background = background_class_value
+    unknown_source = mask_type == MaskType.INSTANCE and _has_unknown(
+        label_extent, background_class_value
+    )
 
     def shapes_of(wkts: list[str]) -> list:
         geometries = [_wkt_to_geometry(wkt) for wkt in wkts]
@@ -1014,6 +1024,27 @@ def _rasterize_mask(
         instance_labels[:] = [r for r in instance_labels if r["instance_value"] in visible]
         if renumbered:
             mask = _compact_instances(mask, instance_labels)
+    if unknown_source:
+        semantic = _rasterize_mask(
+            conn,
+            boundaries_path,
+            boundary_lines_path,
+            boundaries_geom_col,
+            boundary_lines_geom_col,
+            bounds,
+            transform,
+            width,
+            height,
+            MaskType.SEMANTIC_2_CLASS,
+            id_col,
+            original_background,
+            to_raster_crs=to_raster_crs,
+            label_extent=label_extent,
+            boundary_width=boundary_width,
+            line_bounds=line_bounds,
+            boundaries_order_col=boundaries_order_col,
+        )
+        mask[(semantic == OUTSIDE_EXTENT_VALUE) & (mask == 0)] = INSTANCE_UNKNOWN_VALUE
     return mask
 
 
@@ -1029,7 +1060,7 @@ def _blank_mask(
 ) -> np.ndarray:
     """The label array before any field is burned: background, and unknown outside the extent.
 
-    Instance masks are uint32 ids on 0 and never take the unknown value.
+    Instance masks are uint32 ids on 0; their unknown pixels are set after burning.
     """
     if mask_type == MaskType.INSTANCE:
         return np.zeros(shape, dtype=np.uint32)
@@ -1118,26 +1149,64 @@ def _width_tag(boundary_width: float | None) -> str | None:
     return None if boundary_width is None else f"{boundary_width:g}"
 
 
-# The masks the label extent changes; the instance and DECODE layers come out the same.
-_EXTENT_TAGGED_TYPES = frozenset({MaskType.SEMANTIC_2_CLASS, MaskType.SEMANTIC_3_CLASS})
+# On the instance and DECODE layers of a dataset with unknown pixels (label extent or
+# presence-only): the value that marks them, so a rerun with skip_existing rebuilds
+# layers written before they had one.
+UNKNOWN_VALUE_TAG = "FTW_UNKNOWN_VALUE"
 
 
-def _extent_tag(mask_type: MaskType, label_extent: LabelExtent | None) -> str | None:
-    """The ``LABEL_EXTENT_TAG`` value a ``mask_type`` raster carries, or None for none."""
-    if label_extent is None or mask_type not in _EXTENT_TAGGED_TYPES:
+def _has_unknown(label_extent: LabelExtent | None, background_class_value: int) -> bool:
+    """Whether the dataset's 2-class mask has unknown pixels (label extent or presence-only)."""
+    return label_extent is not None or background_class_value == OUTSIDE_EXTENT_VALUE
+
+
+def _unknown_value(mask_type: MaskType) -> float | None:
+    """The value ``mask_type`` marks unknown pixels with, or None for the semantic masks."""
+    return {
+        MaskType.INSTANCE: INSTANCE_UNKNOWN_VALUE,
+        MaskType.DECODE_BOUNDARY: decode.BOUNDARY_UNKNOWN_VALUE,
+        MaskType.DECODE_DISTANCE: float("nan"),
+    }.get(mask_type)
+
+
+def _unknown_tag(mask_type: MaskType, has_unknown: bool) -> str | None:
+    """The ``UNKNOWN_VALUE_TAG`` value a ``mask_type`` raster carries, or None for none."""
+    value = _unknown_value(mask_type)
+    if not has_unknown or value is None:
+        return None
+    return "nan" if value != value else str(int(value))
+
+
+def _extent_tag(label_extent: LabelExtent | None) -> str | None:
+    """The ``LABEL_EXTENT_TAG`` value a mask raster carries, or None for none.
+
+    Every mask type of an extent build carries it: the semantic masks are burned with it,
+    the instance and DECODE layers take their unknown pixels from it.
+    """
+    if label_extent is None:
         return None
     return label_extent.fingerprint
 
 
 def _output_layer(
-    mask_type: MaskType, source: np.ndarray, label_extent: LabelExtent | None
+    mask_type: MaskType,
+    source: np.ndarray,
+    label_extent: LabelExtent | None,
+    background_class_value: int = 0,
 ) -> tuple[np.ndarray, dict[str, str]]:
     """The array to write for ``mask_type`` from the burned ``source``, and its raster tags."""
     if mask_type in _DERIVED_MASK_TYPES:
         # Both derivations copy before mutating, so `source` stays reusable.
-        return _derive_decode_layer(mask_type, source)
-    tag = _extent_tag(mask_type, label_extent)
-    return source, ({LABEL_EXTENT_TAG: tag} if tag is not None else {})
+        array, tags = _derive_decode_layer(mask_type, source)
+    else:
+        array, tags = source, {}
+    extent_tag = _extent_tag(label_extent)
+    if extent_tag is not None:
+        tags[LABEL_EXTENT_TAG] = extent_tag
+    unknown_tag = _unknown_tag(mask_type, _has_unknown(label_extent, background_class_value))
+    if unknown_tag is not None:
+        tags[UNKNOWN_VALUE_TAG] = unknown_tag
+    return array, tags
 
 
 def _derive_decode_layer(
@@ -1165,7 +1234,8 @@ def _write_mask_raster(
     crs: CRS,
     transform: Affine,
     tags: dict[str, str] | None = None,
-    nodata: int | None = None,
+    nodata: float | None = None,
+    stats_exclude: int | None = None,
 ) -> None:
     """Write a label array to disk as a Cloud Optimized GeoTIFF with embedded band statistics.
 
@@ -1177,10 +1247,11 @@ def _write_mask_raster(
 
     ``nodata``, when given, is declared on the band and excluded from the
     statistics, so the embedded minimum/maximum describe the labelled pixels only.
-    The class-valued masks pass none -- their background is a class.
+    ``stats_exclude`` leaves one more value out of the statistics (the instance mask's
+    unknown). The class-valued masks pass no nodata -- their background is a class.
     """
     height, width = mask.shape
-    stats = compute_band_stats(mask, nodata=nodata)
+    stats = compute_band_stats(mask, nodata=nodata, exclude=stats_exclude)
 
     # Build the file somewhere else and rename it into place. The destination is
     # created the moment it is opened for writing, so a worker killed mid-write
@@ -1219,6 +1290,19 @@ def _write_mask_raster(
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _nodata(mask_type: MaskType, has_unknown: bool) -> float | None:
+    """The nodata a ``mask_type`` raster declares.
+
+    0 for instance masks (not a field), NaN for the DECODE distance of a dataset with
+    unknown pixels, none for the class-valued masks.
+    """
+    if mask_type == MaskType.INSTANCE:
+        return 0
+    if mask_type == MaskType.DECODE_DISTANCE and has_unknown:
+        return float("nan")
+    return None
 
 
 def instance_labels_path(mask_path: Path) -> Path:
@@ -1344,7 +1428,8 @@ def _create_masks_for_cell(
     results: list[tuple[MaskType, MaskResult]] = []
     for mask_type, output_path in outputs:
         try:
-            mask, tags = _output_layer(mask_type, source, label_extent)
+            mask, tags = _output_layer(mask_type, source, label_extent, background_class_value)
+            has_unknown = _has_unknown(label_extent, background_class_value)
             if boundary_width is not None:
                 tags = {**tags, BOUNDARY_WIDTH_TAG: _width_tag(boundary_width)}
             if filter_tags:
@@ -1365,7 +1450,10 @@ def _create_masks_for_cell(
                 raster_crs,
                 transform,
                 tags=tags,
-                nodata=0 if mask_type == MaskType.INSTANCE else None,
+                nodata=_nodata(mask_type, has_unknown),
+                stats_exclude=INSTANCE_UNKNOWN_VALUE
+                if mask_type == MaskType.INSTANCE and has_unknown
+                else None,
             )
             if mask_type == MaskType.INSTANCE and write_lookup:
                 # Instance masks always use 0 as background, whatever the semantic masks use.
@@ -1752,6 +1840,7 @@ def _outputs_to_write(
     crop_column: str | None = None,
     grid: Callable[[], tuple[CRS, Affine, int, int]] | None = None,
     label_extent: LabelExtent | None = None,
+    background_class_value: int = 0,
     boundary_width: float | None = None,
     filter_tags: dict[str, str] | None = None,
 ) -> list[tuple[MaskType, str]]:
@@ -1779,9 +1868,10 @@ def _outputs_to_write(
             and _reusable(
                 mask_path,
                 grid,
-                _extent_tag(mask_type, label_extent),
+                _extent_tag(label_extent),
                 _width_tag(boundary_width),
                 filter_tags,
+                _unknown_tag(mask_type, _has_unknown(label_extent, background_class_value)),
             )
         ):
             existing[mask_type] += 1
@@ -1797,6 +1887,7 @@ def _reusable(
     extent_tag: str | None,
     width_tag: str | None = None,
     filter_tags: dict[str, str] | None = None,
+    unknown_tag: str | None = None,
 ) -> bool:
     """Whether a mask already on disk can stand for the one this run would write.
 
@@ -1812,6 +1903,7 @@ def _reusable(
             if (
                 tags.get(LABEL_EXTENT_TAG) != extent_tag
                 or tags.get(BOUNDARY_WIDTH_TAG) != width_tag
+                or tags.get(UNKNOWN_VALUE_TAG) != unknown_tag
                 or any(
                     tags.get(name) != (filter_tags or {}).get(name)
                     for name in (HIDDEN_FIELDS_TAG, NARROW_FIELDS_TAG)
@@ -2089,6 +2181,7 @@ def create_masks(
         existing=existing,
         crop_column=crop_column,
         label_extent=extent,
+        background_class_value=background_class_value,
         boundary_width=boundary_width,
         filter_tags=filter_tags,
     )

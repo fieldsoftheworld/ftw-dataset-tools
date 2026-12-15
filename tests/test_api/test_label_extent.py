@@ -250,22 +250,110 @@ class TestLabelExtentMasks:
         # The labelled field's edge is known, so it stays 0 even outside the extent.
         assert data[self._pixel(grid, 4000700, 3000200)] == 0
 
-    def test_instance_ignores_extent(self, tmp_path: Path) -> None:
-        from ftw_dataset_tools.api.masks import MaskType
+    def test_instance_marks_unknown_outside_extent(self, tmp_path: Path) -> None:
+        from ftw_dataset_tools.api.masks import INSTANCE_UNKNOWN_VALUE, MaskType
 
-        with_extent, _ = self._create(
-            tmp_path, MaskType.INSTANCE, self._west_extent(tmp_path), "with"
-        )
+        data, grid = self._create(tmp_path, MaskType.INSTANCE, self._west_extent(tmp_path), "with")
         without, _ = self._create(tmp_path, MaskType.INSTANCE, None, "without")
-        np.testing.assert_array_equal(with_extent, without)
 
-    def test_decode_folds_unknown_into_background(self, tmp_path: Path) -> None:
+        assert INSTANCE_UNKNOWN_VALUE == 4294967295
+        assert data.dtype == np.uint32
+        assert set(np.unique(data)) == {0, 1, 2, INSTANCE_UNKNOWN_VALUE}
+        # Unlabelled inside the extent: not a field.
+        assert data[self._pixel(grid, 4000050, 3000800)] == 0
+        # Unlabelled outside it: unknown.
+        assert data[self._pixel(grid, 4000950, 3000800)] == INSTANCE_UNKNOWN_VALUE
+        # A field outside the extent keeps its id; so does the labelled line around it (0).
+        assert data[self._pixel(grid, 4000800, 3000200)] == 2
+        assert data[self._pixel(grid, 4000700, 3000200)] == 0
+        # Fields are where they were without an extent.
+        np.testing.assert_array_equal(data[without > 0], without[without > 0])
+
+    def test_instance_file_tags_nodata_and_statistics(self, tmp_path: Path) -> None:
+        from ftw_dataset_tools.api.label_extent import extent_fingerprint
+        from ftw_dataset_tools.api.masks import MaskType, create_masks
+
+        chips, boundaries, lines = self._build_inputs(tmp_path)
+        extent = self._west_extent(tmp_path)
+        result = create_masks(
+            chips_file=chips,
+            boundaries_file=boundaries,
+            boundary_lines_file=lines,
+            output_dir=tmp_path / "out",
+            field_dataset="test",
+            mask_types=[MaskType.INSTANCE],
+            num_workers=1,
+            label_extent_file=extent,
+        )[MaskType.INSTANCE]
+        with rasterio.open(result.masks_created[0].output_path) as src:
+            tags = src.tags()
+            band_tags = src.tags(1)
+            assert src.nodata == 0
+        assert tags["FTW_UNKNOWN_VALUE"] == "4294967295"
+        assert tags["FTW_LABEL_EXTENT"] == extent_fingerprint(extent)
+        # The unknown value must not stretch the id range the renders read.
+        assert float(band_tags["STATISTICS_MAXIMUM"]) == 2.0
+        assert float(band_tags["STATISTICS_MINIMUM"]) == 1.0
+
+    def test_decode_boundary_marks_unknown_without_inventing_edges(self, tmp_path: Path) -> None:
         from ftw_dataset_tools.api.masks import MaskType
 
-        with_extent, _ = self._create(
+        data, grid = self._create(
             tmp_path, MaskType.DECODE_BOUNDARY, self._west_extent(tmp_path), "with"
         )
         without, _ = self._create(tmp_path, MaskType.DECODE_BOUNDARY, None, "without")
+
+        assert data.dtype == np.uint8
+        assert set(np.unique(data)) == {0, 1, 3}
+        assert data[self._pixel(grid, 4000950, 3000800)] == 3
+        assert data[self._pixel(grid, 4000050, 3000800)] == 0
+        # The fields' own rings are boundaries on both sides of the extent edge.
+        edge_col = self._pixel(grid, 4000500, 3000500)[1]
+        assert (data[:, :edge_col] == 1).any()
+        assert (data[:, edge_col:] == 1).any()
+        # Nothing but the fields' rings is a boundary: the extent edge adds none.
+        np.testing.assert_array_equal(data == 1, without == 1)
+
+    def test_decode_distance_is_nan_outside_extent(self, tmp_path: Path) -> None:
+        from ftw_dataset_tools.api.masks import MaskType, create_masks
+
+        chips, boundaries, lines = self._build_inputs(tmp_path)
+        result = create_masks(
+            chips_file=chips,
+            boundaries_file=boundaries,
+            boundary_lines_file=lines,
+            output_dir=tmp_path / "out",
+            field_dataset="test",
+            mask_types=[MaskType.DECODE_DISTANCE],
+            num_workers=1,
+            label_extent_file=self._west_extent(tmp_path),
+        )[MaskType.DECODE_DISTANCE]
+        with rasterio.open(result.masks_created[0].output_path) as src:
+            data = src.read(1)
+            grid = (src.transform, src.crs)
+            assert np.isnan(src.nodata)
+            assert src.tags()["FTW_UNKNOWN_VALUE"] == "nan"
+        without, _ = self._create(tmp_path, MaskType.DECODE_DISTANCE, None, "without")
+
+        assert np.isnan(data[self._pixel(grid, 4000950, 3000800)])
+        assert data[self._pixel(grid, 4000050, 3000800)] == 0
+        # Known pixels are what they are without an extent: its edge is no field edge.
+        known = ~np.isnan(data)
+        np.testing.assert_array_equal(data[known], without[known])
+        assert data[known].max() == 1.0
+
+    @pytest.mark.parametrize("mask_type", ["instance", "decode_boundary", "decode_distance"])
+    def test_extent_covering_the_chip_changes_only_the_tags(
+        self, tmp_path: Path, mask_type: str
+    ) -> None:
+        from ftw_dataset_tools.api.masks import MaskType
+
+        kind = MaskType(mask_type)
+        extent = _write_extent(
+            tmp_path / "all.parquet", [box(3999000, 2999000, 4002000, 3002000)], crs=self.CRS
+        )
+        with_extent, _ = self._create(tmp_path, kind, extent, "with")
+        without, _ = self._create(tmp_path, kind, None, "without")
         np.testing.assert_array_equal(with_extent, without)
 
     def test_extent_covering_the_chip_matches_no_extent(self, tmp_path: Path) -> None:
@@ -830,8 +918,8 @@ class TestLabelExtentSkipExisting:
         reused, tag, data = self._run(tmp_path, extent)
 
         assert reused[MaskType.SEMANTIC_2_CLASS] == reused[MaskType.SEMANTIC_3_CLASS] == 0
-        # The instance mask does not depend on the extent, so it is kept.
-        assert reused[MaskType.INSTANCE] == 1
+        # The instance mask marks unknown pixels from the extent too, so it is rebuilt.
+        assert reused[MaskType.INSTANCE] == 0
         assert tag == extent_fingerprint(extent)
         assert 3 in data
 

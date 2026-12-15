@@ -63,15 +63,41 @@ class TestBoundaryFromMask:
         assert boundary[2, 0] == 1
         assert boundary[0, 2] == 1
 
-    def test_presence_only_class_treated_as_background(self) -> None:
-        """Class 3 is background, so it produces a boundary like class 0 does."""
-        presence_only = np.full((6, 6), 3, dtype=np.uint8)
-        presence_only[1:5, 1:5] = 1
+    def test_unknown_stays_unknown_and_is_not_a_boundary_edge(self) -> None:
+        """Class 3 is unknown: it comes out as 3, and a field next to it has no boundary there."""
+        mask = np.full((6, 6), 3, dtype=np.uint8)
+        mask[1:5, 1:5] = 1
 
-        plain = np.zeros((6, 6), dtype=np.uint8)
-        plain[1:5, 1:5] = 1
+        boundary = boundary_from_mask(mask)
 
-        np.testing.assert_array_equal(boundary_from_mask(presence_only), boundary_from_mask(plain))
+        assert (boundary[mask == 3] == 3).all()
+        assert (boundary[mask == 1] == 0).all()
+
+    def test_unknown_edge_is_no_boundary_but_background_edge_is(self) -> None:
+        """A field with unknown on one side and background on the other is bounded only by the latter."""
+        mask = np.ones((7, 7), dtype=np.uint8)
+        mask[:, 0:2] = 3
+        mask[:, 5:] = 0
+
+        boundary = boundary_from_mask(mask)
+
+        assert (boundary[:, 2] == 0).all()
+        assert (boundary[:, 4] == 1).all()
+        assert (boundary[:, 0:2] == 3).all()
+        assert (boundary[:, 5:] == 0).all()
+
+    def test_without_unknown_matches_the_neighbourhood_rule(self) -> None:
+        """No class 3: the same layer the 3x3 min/max rule gave before unknown was carried."""
+        from scipy import ndimage
+
+        rng = np.random.default_rng(0)
+        mask = (rng.random((40, 40)) > 0.5).astype(np.uint8)
+        expected = (
+            (ndimage.maximum_filter(mask, size=3) != ndimage.minimum_filter(mask, size=3))
+            & (mask > 0)
+        ).astype(np.uint8)
+
+        np.testing.assert_array_equal(boundary_from_mask(mask), expected)
 
     def test_empty_mask_has_no_boundary(self) -> None:
         """A chip with no fields produces an all-zero boundary layer."""
@@ -140,17 +166,43 @@ class TestDistanceFromMask:
         assert distance.max() == 0.0
         assert np.isfinite(distance).all()
 
-    def test_presence_only_class_treated_as_background(self) -> None:
-        """Class 3 is background for the distance transform too."""
-        presence_only = np.full((9, 9), 3, dtype=np.uint8)
-        presence_only[2:7, 2:7] = 1
+    def test_unknown_is_nan_and_not_a_field_edge(self) -> None:
+        """Class 3 is NaN, and the distance is to known background only."""
+        mask = np.ones((9, 9), dtype=np.uint8)
+        mask[:, 0:3] = 3
+        mask[:, 8] = 0
 
-        plain = np.zeros((9, 9), dtype=np.uint8)
-        plain[2:7, 2:7] = 1
+        distance, max_px = distance_from_mask(mask)
 
-        np.testing.assert_array_equal(
-            distance_from_mask(presence_only)[0], distance_from_mask(plain)[0]
-        )
+        assert np.isnan(distance[:, 0:3]).all()
+        assert not np.isnan(distance[:, 3:]).any()
+        # Distances count from the background column, so the field pixel next to the
+        # unknown area is the farthest, not a field edge.
+        assert max_px == 5.0
+        assert distance[4, 3] == 1.0
+        assert abs(distance[4, 7] - 0.2) < 1e-6
+
+    def test_unknown_without_any_background_is_all_ones_on_fields(self) -> None:
+        """Presence-only chips often hold no 0 at all: fields are as far as it gets."""
+        mask = np.full((8, 8), 3, dtype=np.uint8)
+        mask[2:6, 2:6] = 1
+
+        distance, max_px = distance_from_mask(mask)
+
+        assert max_px == 1.0
+        assert (distance[2:6, 2:6] == 1.0).all()
+        assert np.isnan(distance[mask == 3]).all()
+
+    def test_without_unknown_matches_the_distance_transform(self) -> None:
+        """No class 3: bit-identical to the plain transform normalized by its maximum."""
+        from scipy import ndimage
+
+        rng = np.random.default_rng(1)
+        mask = (rng.random((40, 40)) > 0.3).astype(np.uint8)
+        expected = ndimage.distance_transform_edt(mask > 0)
+        expected = (expected / expected.max()).astype(np.float32)
+
+        np.testing.assert_array_equal(distance_from_mask(mask)[0], expected)
 
     def test_normalization_is_per_chip(self) -> None:
         """The same field normalizes differently depending on the rest of the chip."""
@@ -186,13 +238,12 @@ class TestDistanceFromMask:
         assert max_px > 0
         assert distance.max() == 1.0
 
-    def test_chip_that_is_entirely_presence_only_is_all_zero(self) -> None:
-        """An all-class-3 chip is all background, so there is nothing to measure."""
+    def test_chip_that_is_entirely_unknown_is_all_nan(self) -> None:
+        """An all-class-3 chip has nothing to measure."""
         distance, max_px = distance_from_mask(np.full((8, 8), 3, dtype=np.uint8))
 
         assert max_px == 0.0
-        assert distance.max() == 0.0
-        assert np.isfinite(distance).all()
+        assert np.isnan(distance).all()
 
     def test_single_pixel_field(self) -> None:
         """A one-pixel field is entirely boundary, at distance 1 from background."""

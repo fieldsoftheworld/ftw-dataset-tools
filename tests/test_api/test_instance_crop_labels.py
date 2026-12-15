@@ -86,7 +86,7 @@ def test_labels_match_pixels_with_arbitrary_ids(tmp_path, ids, background):
     assert labels["background_value"] == 0
     with rasterio.open(path) as src:
         raster = src.read(1)
-        values = set(np.unique(raster)) - {0}
+        values = set(np.unique(raster)) - {0, masks.INSTANCE_UNKNOWN_VALUE}
         by_value = {row["instance_value"]: row for row in labels["instances"]}
         assert set(by_value) == values
         assert len(by_value) == 2
