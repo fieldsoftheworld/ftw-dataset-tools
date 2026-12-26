@@ -862,7 +862,7 @@ class TestDropHiddenFields:
     """stages.masks.drop_hidden_fields: fields the instance mask can't show get no lines."""
 
     HOST = box(18.002, 40.002, 18.006, 40.006)
-    # Nested inside HOST and burned before it, so HOST paints over it.
+    # Nested inside HOST: burned after it (larger fields go first), so it shows and stays.
     SLIVER = box(18.0035, 40.0035, 18.0045, 40.0045)
     DUPLICATE = box(18.007, 40.002, 18.009, 40.004)
 
@@ -931,8 +931,8 @@ class TestDropHiddenFields:
         pipeline.run_pipeline(ctx, ["reproject", "filter"])
 
         assert ctx.hidden_result is not None
-        assert ctx.hidden_result.dropped == 2
-        assert gpd.read_parquet(ctx.field_polygons_path)["id"].tolist() == [2, 4]
+        assert ctx.hidden_result.dropped == 1
+        assert gpd.read_parquet(ctx.field_polygons_path)["id"].tolist() == [1, 2, 4]
         assert gpd.read_parquet(ctx.output_fields_path)["id"].tolist() == [1, 2, 3, 4]
 
     def test_later_stages_refuse_fields_filtered_with_another_setting(self, tmp_path: Path) -> None:
@@ -962,7 +962,7 @@ class TestDropHiddenFields:
         ctx.config.class_filter = ClassFilter("crop", ["wheat", "maize"], ["rye"])
         pipeline.run_pipeline(ctx, ["reproject", "filter"])
         # Without "rye" (id 4) over it, the duplicate with id 3 shows and stays.
-        assert gpd.read_parquet(ctx.field_polygons_path)["id"].tolist() == [2, 3]
+        assert gpd.read_parquet(ctx.field_polygons_path)["id"].tolist() == [1, 2, 3]
 
     def test_hidden_fields_get_no_lines_and_visible_pixels_stay(self, tmp_path: Path) -> None:
         stages = ["reproject", "filter", "boundaries", "masks"]
@@ -973,17 +973,18 @@ class TestDropHiddenFields:
         before, after = self._masks(off), self._masks(on)
 
         host = self._inside(after, self.HOST)
-        # Off, the sliver's outline is burned inside the field that shows.
-        assert (before["semantic_3_class"][host] == 2).any()
-        assert not (after["semantic_3_class"][host] == 2).any()
-        assert (after["instance"][host] == 2).all()
+        # The sliver is burned over its host, so it shows with its outline, off or on.
+        sliver = self._inside(after, self.SLIVER, inset_m=3.0)
+        assert (after["instance"][sliver] == 1).all()
+        assert (after["semantic_3_class"][host] == 2).any()
+        assert (after["semantic_3_class"] == before["semantic_3_class"]).all()
         # The duplicate that shows keeps every pixel it had.
         dup = self._inside(after, self.DUPLICATE, inset_m=0.0)
         assert (before["instance"][dup] == 4).sum() > 100
         assert (after["instance"][dup] == before["instance"][dup]).all()
         # And the dropped fields are not among the chip's outlines.
         outlines = next(after["dir"].glob("*_fields.parquet"))
-        assert sorted(gpd.read_parquet(outlines)["id"]) == [2, 4]
+        assert sorted(gpd.read_parquet(outlines)["id"]) == [1, 2, 4]
 
     def test_skip_existing_rebuilds_masks_when_the_setting_changes(self, tmp_path: Path) -> None:
         import rasterio
@@ -993,8 +994,8 @@ class TestDropHiddenFields:
         off = self._ctx(tmp_path, "run", skip_existing=True)
         pipeline.run_pipeline(off, ["reproject", "boundaries", "masks"])
         before = self._masks(off)
-        host = self._inside(before, self.HOST)
-        assert (before["semantic_3_class"][host] == 2).any()
+        outlines = next(before["dir"].glob("*_fields.parquet"))
+        assert sorted(gpd.read_parquet(outlines)["id"]) == [1, 2, 3, 4]
 
         config = off.config
         config.stages.masks.drop_hidden_fields = True
@@ -1002,7 +1003,8 @@ class TestDropHiddenFields:
         pipeline.run_pipeline(on, ["filter", "boundaries", "masks"])
         after = self._masks(on)
 
-        assert not (after["semantic_3_class"][host] == 2).any()
+        outlines = next(after["dir"].glob("*_fields.parquet"))
+        assert sorted(gpd.read_parquet(outlines)["id"]) == [1, 2, 4]
         tif = next(after["dir"].glob("*_instance.tif"))
         with rasterio.open(tif) as src:
             tag = src.tags()[masks_module.HIDDEN_FIELDS_TAG]
@@ -1029,7 +1031,7 @@ class TestDropHiddenFields:
         assert (after["instance"][dup] == before["instance"][dup]).all()
         labels = json.loads(next(after["dir"].glob("*_instance_labels.json")).read_text())
         shown = {row["field_id"] for row in labels["instances"]}
-        assert shown == {"2", "4"}
+        assert shown == {"1", "2", "4"}
 
 
 class TestMinFieldWidth:

@@ -57,20 +57,19 @@ class TestSpatiallySortedCopy:
         assert len(spans) == 8
         assert max(spans) < 0.6
 
-    def test_copy_records_each_rows_source_position(self, tmp_path) -> None:
+    def test_copy_keeps_every_row_in_another_order(self, tmp_path) -> None:
         ids = _shuffled_grid(tmp_path / "fields.parquet")
 
         copy = masks._spatially_sorted_copy(
             tmp_path / "fields.parquet", "geometry", tmp_path / "copy.parquet", 1024
         )
 
-        table = pq.read_table(copy, columns=["id", masks._SOURCE_ROW_COL]).to_pylist()
-        assert sorted(r[masks._SOURCE_ROW_COL] for r in table) == list(range(len(ids)))
-        assert all(ids[r[masks._SOURCE_ROW_COL]] == r["id"] for r in table)
-        assert [r["id"] for r in table] != ids
+        copied = pq.read_table(copy, columns=["id"]).column("id").to_pylist()
+        assert sorted(copied) == sorted(ids)
+        assert copied != ids
 
-    def test_query_restores_source_order(self, tmp_path) -> None:
-        ids = _shuffled_grid(tmp_path / "fields.parquet")
+    def test_query_order_is_the_same_on_the_copy(self, tmp_path) -> None:
+        _shuffled_grid(tmp_path / "fields.parquet")
         copy = masks._spatially_sorted_copy(
             tmp_path / "fields.parquet", "geometry", tmp_path / "copy.parquet", 1024
         )
@@ -78,15 +77,12 @@ class TestSpatiallySortedCopy:
         ensure_spatial_loaded(conn)
         bounds = (10.0, 50.0, 10.5, 50.5)
 
-        rows = masks._get_geometries_in_bounds(
-            conn, copy, "geometry", bounds, id_col="id", order_col=masks._SOURCE_ROW_COL
-        )
+        rows = masks._get_geometries_in_bounds(conn, copy, "geometry", bounds, id_col="id")
         original = masks._get_geometries_in_bounds(
             conn, tmp_path / "fields.parquet", "geometry", bounds, id_col="id"
         )
 
-        assert [r[0] for r in rows] == [r[0] for r in original]
-        assert [r[0] for r in rows] == [i for i in ids if i in {r[0] for r in rows}]
+        assert rows == original
 
     def test_no_bbox_column_keeps_the_original(self, tmp_path) -> None:
         path = tmp_path / "fields.parquet"
@@ -133,12 +129,13 @@ class TestSpatiallySortedCopy:
 
     def test_failed_copy_keeps_the_original(self, tmp_path) -> None:
         path = tmp_path / "fields.parquet"
-        gpd.GeoDataFrame(
-            {"file_row_number": [1]}, geometry=[box(10, 50, 11, 51)], crs=CRS
-        ).to_parquet(path, write_covering_bbox=True)
+        gpd.GeoDataFrame({"id": [1]}, geometry=[box(10, 50, 11, 51)], crs=CRS).to_parquet(
+            path, write_covering_bbox=True
+        )
+        dest = tmp_path / "missing" / "c.parquet"  # its folder doesn't exist
 
-        assert masks._spatially_sorted_copy(path, "geometry", tmp_path / "c.parquet", 1024) is None
-        assert not (tmp_path / "c.parquet").exists()
+        assert masks._spatially_sorted_copy(path, "geometry", dest, 1024) is None
+        assert not dest.exists()
 
 
 def _overlapping_inputs(tmp_path: Path, write_covering_bbox: bool) -> tuple[Path, Path, Path]:
@@ -202,14 +199,14 @@ class TestCreateMasksOnSortedCopies:
         original = masks._run_work_items
 
         def spy(work_items, *args, **kwargs):
-            seen.extend((Path(t.boundaries_path), t.boundaries_order_col) for t in work_items)
+            seen.extend(Path(t.boundaries_path) for t in work_items)
             return original(work_items, *args, **kwargs)
 
         monkeypatch.setattr(masks, "_run_work_items", spy)
         _instance_mask(tmp_path)
 
-        assert [(p.name, col) for p, col in seen] == [("fields.parquet", masks._SOURCE_ROW_COL)]
-        assert ".sorted-inputs-" in str(seen[0][0])
+        assert [p.name for p in seen] == ["fields.parquet"]
+        assert ".sorted-inputs-" in str(seen[0])
 
     def test_copies_are_removed_afterwards(self, tmp_path) -> None:
         _instance_mask(tmp_path)
@@ -221,13 +218,13 @@ class TestCreateMasksOnSortedCopies:
         original = masks._run_work_items
 
         def spy(work_items, *args, **kwargs):
-            seen.extend((Path(t.boundaries_path), t.boundaries_order_col) for t in work_items)
+            seen.extend(Path(t.boundaries_path) for t in work_items)
             return original(work_items, *args, **kwargs)
 
         monkeypatch.setattr(masks, "_run_work_items", spy)
         _instance_mask(tmp_path, write_covering_bbox=False)
 
-        assert seen == [(tmp_path / "fields.parquet", None)]
+        assert seen == [tmp_path / "fields.parquet"]
 
     def test_a_killed_runs_copies_are_removed(self, tmp_path) -> None:
         stale = tmp_path / "masks" / ".sorted-inputs-old"

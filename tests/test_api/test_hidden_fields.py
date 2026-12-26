@@ -36,7 +36,7 @@ def _ids(path: Path) -> list[str]:
 
 class TestFindHiddenFields:
     def test_duplicate_pair_keeps_the_one_burned_last(self, tmp_path: Path) -> None:
-        # File order: the second copy paints over the first, so the first can't show.
+        # Equal areas tie on id: "b" paints over "a", so "a" can't show.
         path = _write(tmp_path, [("a", HOST), ("b", HOST), ("c", box(20, 0, 30, 10))])
         assert hidden_fields.find_hidden_fields(path) == [0]
 
@@ -44,21 +44,28 @@ class TestFindHiddenFields:
         path = _write(tmp_path, [("a", HOST), ("b", HOST), ("c", HOST)])
         assert hidden_fields.find_hidden_fields(path) == [0, 1]
 
-    def test_with_a_crop_column_the_masks_order_decides(self, tmp_path: Path) -> None:
-        """With a crop column the masks burn by id, so the higher id shows."""
-        path = _write(tmp_path, [("b", HOST), ("a", HOST)], crop=["wheat", "maize"])
-        assert hidden_fields.find_hidden_fields(path) == [0]  # file order: "a" shows
+    def test_duplicates_keep_the_higher_id_whatever_the_row_order(self, tmp_path: Path) -> None:
+        """Ties go by id, with or without a crop column; the rows' order never counts."""
+        for ids in (["a", "b"], ["b", "a"]):
+            path = _write(tmp_path, [(ids[0], HOST), (ids[1], HOST)], crop=["wheat", "maize"])
+            expected = [ids.index("a")]
+            assert hidden_fields.find_hidden_fields(path) == expected
+            assert hidden_fields.find_hidden_fields(path, crop_column="crop") == expected
+
+    def test_without_ids_duplicates_tie_on_the_crop(self, tmp_path: Path) -> None:
+        path = tmp_path / "fields.parquet"
+        gpd.GeoDataFrame(
+            {"crop": ["wheat", "maize"]}, geometry=[HOST, HOST], crs="EPSG:4326"
+        ).to_parquet(path)
         assert hidden_fields.find_hidden_fields(path, crop_column="crop") == [1]
-        path = _write(tmp_path, [("a", HOST), ("b", HOST)], crop=["wheat", "maize"])
-        assert hidden_fields.find_hidden_fields(path, crop_column="crop") == [0]
 
-    def test_nested_sliver_under_its_host_is_dropped(self, tmp_path: Path) -> None:
-        path = _write(tmp_path, [("sliver", SLIVER), ("host", HOST)])
-        assert hidden_fields.find_hidden_fields(path) == [0]
-
-    def test_sliver_burned_over_its_host_shows_and_stays(self, tmp_path: Path) -> None:
-        """The host is only partly covered; the sliver paints over it and shows."""
-        path = _write(tmp_path, [("host", HOST), ("sliver", SLIVER)])
+    @pytest.mark.parametrize("sliver_first", [True, False])
+    def test_nested_sliver_shows_over_its_host_whatever_the_row_order(
+        self, tmp_path: Path, sliver_first: bool
+    ) -> None:
+        """Larger fields are burned first, so the sliver paints over the host and stays."""
+        rows = [("sliver", SLIVER), ("host", HOST)]
+        path = _write(tmp_path, rows if sliver_first else rows[::-1])
         assert hidden_fields.find_hidden_fields(path) == []
 
     def test_partial_overlap_stays(self, tmp_path: Path) -> None:
@@ -109,8 +116,9 @@ class TestFindHiddenFields:
 
     def test_invalid_field_is_judged_by_its_valid_shape(self, tmp_path: Path) -> None:
         bow_tie = shapely.from_wkt("POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))")
-        path = _write(tmp_path, [("bow", bow_tie), ("host", HOST)])
-        assert hidden_fields.find_hidden_fields(path) == [0]
+        # Its repaired shape has half the host's area, so it is burned last and shows.
+        for rows in ([("bow", bow_tie), ("host", HOST)], [("host", HOST), ("bow", bow_tie)]):
+            assert hidden_fields.find_hidden_fields(_write(tmp_path, rows)) == []
 
     def test_many_chunks_and_row_groups(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -146,19 +154,19 @@ class TestDropHiddenFields:
 
         result = hidden_fields.drop_hidden_fields(src, dst)
 
-        assert (result.rows_in, result.dropped) == (4, 2)
-        assert result.dropped_ids == ["sliver", "a"]
-        assert _ids(dst) == ["b", "far"]
+        assert (result.rows_in, result.dropped) == (4, 1)
+        assert result.dropped_ids == ["a"]
+        assert _ids(dst) == ["sliver", "b", "far"]
         assert pq.read_schema(dst).metadata[b"geo"] == pq.read_schema(src).metadata[b"geo"]
         assert hidden_fields.recorded(dst) == {
-            "dropped": 2,
+            "dropped": 1,
             "share": 0.95,
             "crop_column": None,
             "rows_in": 4,
         }
         assert hidden_fields.recorded(src) is None
         # pandas' range index follows the rows left.
-        assert gpd.read_parquet(dst)["crop"].tolist() == ["z", "w"]
+        assert gpd.read_parquet(dst)["crop"].tolist() == ["x", "z", "w"]
 
     def test_in_place_and_nothing_hidden(self, tmp_path: Path) -> None:
         path = _write(tmp_path, [("a", HOST), ("b", box(20, 0, 30, 10))])
