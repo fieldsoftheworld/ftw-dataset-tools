@@ -156,7 +156,7 @@ independently of imagery:
 |----------|------|-------------|
 | `ftw:split` | string | Train/val/test split assignment: "train", "val", or "test". Only on datasets built with `stages.splits.split_type`, which is off by default: the benchmark's splits live in its root chips table (`ftwd chips-table`) |
 | `ftw:field_coverage_pct` | number | Percentage of the chip covered by field polygons |
-| `ftw:label_extent_pct` | number | Percentage of the chip inside the label extent (present only for datasets built with `label_extent`) |
+| `ftw:label_extent_pct` | number | Percentage of the chip inside the label extent (present only for datasets built with `label_extent` or `admin_extent`) |
 | `ftw:hcat_dominant_code` | integer | HCAT code with the largest area share in the chip |
 | `ftw:hcat_dominant_name_en` | string | English name of the dominant HCAT code |
 | `ftw:hcat_dominant_pct` | number | Area share (0-100) of the dominant HCAT code |
@@ -247,7 +247,7 @@ describing how the whole dataset was built:
 | `ftw:mask_resolution_m` | number | Mask pixel resolution in meters |
 | `ftw:mask_boundary_width_m` | number | Width in meters boundary lines are burned at; absent when they are one pixel wide |
 | `ftw:presence_only` | boolean | Whether labels are presence-only (semantic mask background is 3 instead of 0) |
-| `ftw:label_extent` | boolean | `true` when the labels are complete only inside a label extent: semantic masks use 0 inside it and 3 (unknown) outside it. Absent otherwise |
+| `ftw:label_extent` | boolean | `true` when the labels are complete only inside a label or administrative extent: semantic masks use 0 inside it and 3 (unknown) outside it. Absent otherwise |
 | `ftw:min_coverage_pct` | number | Minimum field-coverage percentage required to keep a grid cell |
 | `ftw:background` | boolean | `true` for a collection of background chips (`stages.chips.background_cells`); absent otherwise |
 | `ftw:scale_percent` | number | Percent of 3x3 chip blocks kept (present only for scaled datasets) |

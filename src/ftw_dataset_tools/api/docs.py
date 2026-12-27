@@ -405,7 +405,11 @@ def _declared_asset_keys(collection: dict) -> set[str]:
 
 def _unknown_label_kind(collection: dict, masks_cfg: dict) -> str | None:
     """Why masks hold value 3 (unknown): ``label_extent``, ``presence_only`` or None."""
-    if collection.get("ftw:label_extent") or masks_cfg.get("label_extent"):
+    if (
+        collection.get("ftw:label_extent")
+        or masks_cfg.get("label_extent")
+        or masks_cfg.get("admin_extent")
+    ):
         return "label_extent"
     if collection.get("ftw:presence_only") or masks_cfg.get("presence_only"):
         return "presence_only"
