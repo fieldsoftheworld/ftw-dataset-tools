@@ -187,3 +187,52 @@ class TestHiddenFields:
             masks.append(_output_layer(mask_type, source, None)[0])
         for mask in masks[1:]:
             np.testing.assert_array_equal(mask, masks[0])
+
+
+def _write_rows(tmp_path: Path, rows: list[tuple[str, object]]) -> Path:
+    path = tmp_path / "fields.parquet"
+    gpd.GeoDataFrame(
+        {"id": [r[0] for r in rows]}, geometry=[r[1] for r in rows], crs=CRS_M
+    ).to_parquet(path, write_covering_bbox=True)
+    return path
+
+
+# A 200 m square tiled by four quarters, plus the square itself under id "99".
+TILED = [
+    ("99", _rect(0, 0, 200, 200)),
+    ("1", _rect(0, 0, 100, 100)),
+    ("2", _rect(100, 0, 100, 100)),
+    ("3", _rect(0, 100, 100, 100)),
+    ("4", _rect(100, 100, 100, 100)),
+]
+
+
+class TestCoveredAndNearDuplicate:
+    @pytest.mark.parametrize("rows", [TILED, TILED[::-1]])
+    def test_quarters_show_and_the_covered_field_is_dropped(
+        self, tmp_path: Path, rows: list
+    ) -> None:
+        fields = _write_rows(tmp_path, rows)
+        mask = _burn(fields, _lines(fields, tmp_path), MaskType.INSTANCE)
+        assert set(np.unique(mask[mask > 0])) == {1, 2, 3, 4}
+        dst = tmp_path / "kept.parquet"
+        result = hidden_fields.drop_hidden_fields(fields, dst, share=0.9)
+        assert result.dropped == 1
+        assert set(gpd.read_parquet(dst)["id"]) == {"1", "2", "3", "4"}
+
+    def test_near_duplicates_do_not_depend_on_row_order(self, tmp_path: Path) -> None:
+        # Same outline, areas apart by float noise only: the id decides, not the noise.
+        a = _rect(250, 0, 100, 100)
+        b = box(X0 + 250, Y0, X0 + 350, Y0 + 100 + 1e-9)
+        outputs = []
+        for k, rows in enumerate([[("5", a), ("6", b)], [("6", b), ("5", a)]]):
+            work = tmp_path / str(k)
+            work.mkdir()
+            fields = _write_rows(work, rows)
+            mask = _burn(fields, _lines(fields, work), MaskType.INSTANCE)
+            dst = work / "kept.parquet"
+            hidden_fields.drop_hidden_fields(fields, dst, share=0.9)
+            outputs.append((mask, set(gpd.read_parquet(dst)["id"])))
+        np.testing.assert_array_equal(outputs[0][0], outputs[1][0])
+        assert outputs[0][1] == outputs[1][1]
+        assert outputs[0][1] == {"6"}

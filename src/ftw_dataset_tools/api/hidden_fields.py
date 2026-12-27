@@ -1,7 +1,8 @@
 """Drop the fields the instance mask cannot show.
 
 Some sources hold fields that lie (almost) entirely under other fields: the same parcel
-declared twice under two ids, or a sliver nested inside a field. The instance mask
+declared twice under two ids, or a field covered by smaller ones (a smaller field
+nested inside a larger one is burned on top and stays). The instance mask
 burns fields in one order (:func:`~ftw_dataset_tools.api.masks.instance_paint_order`:
 larger fields first, ties by id, geometry and crop, never by row order), and a
 later field paints over an earlier one, so such a field gets few or no pixels while its

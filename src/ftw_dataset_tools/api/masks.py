@@ -555,7 +555,8 @@ def _with_sorted_inputs(
     """The tasks, reading Hilbert-sorted copies of their fields and lines in ``tmp_dir``.
 
     Every task shares the same two files. The order of the lines doesn't matter (they
-    are all burned with one value),
+    are all burned with one value), and the order of the fields is rebuilt by
+    ``instance_paint_order`` in every query, so the sort doesn't change any mask.
     """
     if not work_items:
         return work_items
@@ -648,23 +649,36 @@ def _get_geometries_in_bounds(
     return conn.execute(query).fetchall()
 
 
+def _rounded_area_sql(g: str) -> str:
+    """SQL for a field's area to 9 significant digits, so float noise ties and ids decide.
+
+    9 digits is the 1e-9 relative slack hidden_fields uses, far below any real parcel
+    difference (1 m² in 10 km² is 1e-7), and it works in metres or degrees alike.
+    An invalid field counts by the area of its repaired shape, as hidden_fields judges it.
+    """
+    area = (
+        f"coalesce(CASE WHEN ST_IsValid({g}) THEN ST_Area({g}) "
+        f"ELSE ST_Area(ST_MakeValid({g})) END, 0)"
+    )
+    return (
+        f"CASE WHEN {area} > 0 THEN round({area}, 8 - CAST(floor(log10({area})) AS INTEGER)) "
+        f"ELSE 0 END"
+    )
+
+
 def instance_paint_order(id_col: str | None, geom_col: str, crop_column: str | None) -> str:
     """The ORDER BY in which the instance mask burns fields, a function of the fields only.
 
     Rows are burned in this order and a later row paints over an earlier one, so it
     decides which of two stacked fields shows. Larger fields come first, so a small
     field inside a large one (or a sliver in a parcel) ends up on top and keeps its
-    pixels. Ties (exact duplicates, equal areas) go by id, then geometry, then crop, so
+    pixels. Areas are rounded (see ``_rounded_area_sql``), and ties (duplicates, equal areas) go by id, then geometry, then crop, so
     the higher id of a duplicate pair shows. The row order of the file never enters, so
     reordering the fields leaves the masks alone. ``api/hidden_fields.py`` ranks the
     fields by it too.
     """
     g = f'"{geom_col}"'
-    # An invalid field counts by the area of its repaired shape, as hidden_fields judges it.
-    area = (
-        f"coalesce(CASE WHEN ST_IsValid({g}) THEN ST_Area({g}) "
-        f"ELSE ST_Area(ST_MakeValid({g})) END, 0) DESC"
-    )
+    area = f"{_rounded_area_sql(g)} DESC"
     order = [area]
     if id_col:
         order.append(f'"{id_col}"')
