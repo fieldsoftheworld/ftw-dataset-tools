@@ -672,9 +672,10 @@ def instance_paint_order(id_col: str | None, geom_col: str, crop_column: str | N
     Rows are burned in this order and a later row paints over an earlier one, so it
     decides which of two stacked fields shows. Larger fields come first, so a small
     field inside a large one (or a sliver in a parcel) ends up on top and keeps its
-    pixels. Areas are rounded (see ``_rounded_area_sql``), and ties (duplicates, equal areas) go by id, then geometry, then crop, so
-    the higher id of a duplicate pair shows. The row order of the file never enters, so
-    reordering the fields leaves the masks alone. ``api/hidden_fields.py`` ranks the
+    pixels. Areas are rounded (see ``_rounded_area_sql``), and ties (duplicates, equal
+    areas) go by id, then geometry, then crop, so the higher id of a duplicate pair
+    shows. The row order of the file never enters, so reordering the fields leaves the
+    masks alone. ``api/hidden_fields.py`` ranks the
     fields by it too.
     """
     g = f'"{geom_col}"'
@@ -774,7 +775,7 @@ def _instance_shapes(
     Each field's id is its value, so the mask joins back to the fields file. When a
     chip's ids cannot stand for one instance each (a repeated id, a field in parts
     that don't touch, or an id that isn't a usable uint32), every connected piece is
-    numbered from 1 in row order instead, and the lookup rows give each value's field
+    numbered from 1 in paint order instead, and the lookup rows give each value's field
     id. Lookup rows are also returned whenever ``crop_column`` is set; otherwise None.
     ``extent`` is the raster's footprint, in the raster CRS the geometries are already in.
     """

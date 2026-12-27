@@ -366,9 +366,9 @@ class MasksConfig:
     # Drop the fields the instance mask cannot show: those with at least
     # hidden_field_share of their area under fields burned over them (duplicates, or
     # a field covered by smaller ones; a smaller field inside a larger one is burned
-    # on top and kept). Which shows never depends on the file's row order. They then get no boundary lines, outlines, chip field counts or
-    # crop shares either: every stage from chips on reads a filtered fields file. Off
-    # by default.
+    # on top and kept). Which shows never depends on the file's row order. They then
+    # get no boundary lines, outlines, chip field counts or crop shares either: every
+    # stage from chips on reads a filtered fields file. Off by default.
     drop_hidden_fields: bool = False
     hidden_field_share: float = DEFAULT_HIDDEN_FIELD_SHARE
     # Drop the fields narrower than this many metres (twice the area over the
