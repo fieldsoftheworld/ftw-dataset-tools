@@ -249,6 +249,20 @@ class TestFromDict:
                 {"fields_file": "f.parquet", "stages": {"chips": {"land_cover": "yes"}}}
             )
 
+    @pytest.mark.parametrize("value", ["ESP", [], ["Spain"], [724]])
+    def test_countries_must_be_iso3_codes(self, value: object) -> None:
+        chips = {"admin_names": True, "countries": value}
+        with pytest.raises(ConfigError, match=r"stages\.chips\.countries must be a list"):
+            DatasetConfig.from_dict({"fields_file": "f.parquet", "stages": {"chips": chips}})
+
+    def test_countries_need_admin_names(self) -> None:
+        chips: dict = {"countries": ["ESP"]}
+        with pytest.raises(ConfigError, match=r"needs stages\.chips\.admin_names"):
+            DatasetConfig.from_dict({"fields_file": "f.parquet", "stages": {"chips": chips}})
+        chips["admin_names"] = True
+        config = DatasetConfig.from_dict({"fields_file": "f.parquet", "stages": {"chips": chips}})
+        assert config.stages.chips.countries == ["ESP"]
+
     def test_admin_names_defaults_false(self) -> None:
         config = DatasetConfig.from_dict({"fields_file": "f.parquet"})
 

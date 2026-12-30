@@ -971,6 +971,23 @@ def _add_admin_names(ctx: PipelineContext) -> None:
     # the admin2 split place them.
     nearest = ctx.config.stages.chips.background_cells is not None
     admin_names.add_admin_names(ctx.chips_path, nearest=nearest)
+    if countries := ctx.config.stages.chips.countries:
+        try:
+            dropped = admin_names.keep_countries(ctx.chips_path, countries)
+        except admin_names.AdminNamesError as err:
+            # Later stages would build the unfiltered chips.
+            ctx.chips_path.unlink()
+            raise StageInputError(f"stages.chips.countries: {err}") from err
+        if dropped and ctx.chips_result:
+            import pyarrow.parquet as pq
+
+            table = pq.read_table(ctx.chips_path, columns=["field_coverage_pct"])
+            coverage = table["field_coverage_pct"].to_pylist()
+            ctx.chips_result = replace(
+                ctx.chips_result,
+                total_cells=len(coverage),
+                cells_with_coverage=sum(1 for pct in coverage if pct),
+            )
 
 
 def _add_land_cover(ctx: PipelineContext) -> None:

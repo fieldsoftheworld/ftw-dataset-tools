@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 import duckdb
 import geopandas as gpd
@@ -18,6 +18,7 @@ from ftw_dataset_tools.api.admin_names import (
     admin_names_summary,
     connect,
     drop_admin_names,
+    keep_countries,
     name_chips,
 )
 from ftw_dataset_tools.api.geo import ensure_spatial_loaded, write_geoparquet
@@ -352,3 +353,44 @@ class TestNearestFallback:
         assert km["dk"] == pytest.approx(1.6, abs=0.1)
         assert km["jp"] == pytest.approx(2.03, abs=0.1)
         assert read_names(chips)["jp"][3] == "Far"
+
+
+class TestKeepCountries:
+    CHIPS: ClassVar = {
+        "a": box(1, 1, 2, 2),
+        # Reaches into A, but its centre is in B.
+        "border": box(9.5, 1.5, 12.5, 2.5),
+        "b": box(15, 1, 16, 2),
+        "sea": box(30, 30, 31, 31),
+    }
+
+    def _chips(self, tmp_path: Path) -> Path:
+        chips = write_chips(tmp_path / "chips.parquet", self.CHIPS)
+        add_admin_names(chips, source=str(write_gaul(tmp_path / "gaul.parquet")))
+        return chips
+
+    def test_drops_chips_centred_elsewhere_and_keeps_unnamed_ones(self, tmp_path: Path) -> None:
+        chips = self._chips(tmp_path)
+        before = gpd.read_parquet(chips)
+
+        assert keep_countries(chips, ["AAA"]) == 2
+
+        kept = gpd.read_parquet(chips)
+        assert list(kept["id"]) == ["a", "sea"]
+        assert list(kept.columns) == list(before.columns)
+        assert kept.crs == before.crs
+
+    def test_changes_nothing_when_all_are_listed(self, tmp_path: Path) -> None:
+        chips = self._chips(tmp_path)
+        before = chips.read_bytes()
+
+        assert keep_countries(chips, ["AAA", "BBB"]) == 0
+        assert chips.read_bytes() == before
+
+    def test_a_country_without_chips_is_an_error(self, tmp_path: Path) -> None:
+        chips = self._chips(tmp_path)
+        before = chips.read_bytes()
+
+        with pytest.raises(AdminNamesError, match=r"in ESP \(countries found: AAA, BBB\)"):
+            keep_countries(chips, ["AAA", "ESP"])
+        assert chips.read_bytes() == before

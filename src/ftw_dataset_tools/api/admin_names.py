@@ -135,6 +135,46 @@ def drop_admin_names(chips_file: Path | str) -> bool:
     return drop_columns(chips_file, (*OUTPUT_COLUMNS, NEAREST_COLUMN))
 
 
+def keep_countries(chips_file: Path | str, countries: Sequence[str]) -> int:
+    """Drop the chips named after a country not in ``countries``, in place; returns how many.
+
+    ``countries`` are ``admin0_iso3`` codes. A chip without a country is kept.
+
+    Raises:
+        AdminNamesError: If a country names no chip, so a mistyped code never drops chips.
+    """
+    chips_path = Path(chips_file).resolve()
+    con = connect(str(chips_path))
+    try:
+        con.execute(f"CREATE TABLE chips_table AS {select_excluding(chips_path, ())}")
+        counts = dict(
+            con.execute("SELECT admin0_iso3, count(*) FROM chips_table GROUP BY 1").fetchall()
+        )
+        found = ", ".join(sorted(c for c in counts if c)) or "none"
+        if missing := [c for c in countries if c not in counts]:
+            raise AdminNamesError(
+                chips_path, f"no chip is in {', '.join(missing)} (countries found: {found})"
+            )
+        others = {c: n for c, n in counts.items() if c and c not in countries}
+        if others:
+            con.execute("CREATE TABLE kept_countries AS SELECT unnest(?) AS iso3", [[*countries]])
+            write_chips(
+                chips_path,
+                con,
+                "SELECT * FROM chips_table WHERE coalesce(admin0_iso3, '') = '' "
+                "OR admin0_iso3 IN (SELECT iso3 FROM kept_countries)",
+            )
+    finally:
+        con.close()
+    dropped = sum(others.values())
+    listed = ", ".join(f"{c} {n:,}" for c, n in sorted(others.items()))
+    logger.info(
+        f"Countries: dropped {dropped:,} of {sum(counts.values()):,} chips centred outside "
+        f"{', '.join(countries)}" + (f" ({listed})" if listed else "")
+    )
+    return dropped
+
+
 def _check_chips(chips_path: Path, id_col: str) -> str:
     """The chips' geometry column, after checking they are lon/lat and have ids."""
     geom_col = detect_geometry_column(chips_path)

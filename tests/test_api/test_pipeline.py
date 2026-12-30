@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import duckdb
 import geopandas as gpd
+import pandas as pd
 import pytest
 from shapely.geometry import box
 
@@ -2283,6 +2284,36 @@ class TestChipsStageAdminNames:
         pipeline.stage_chips(ctx)
 
         assert calls == [ctx.chips_path]
+
+    @pytest.mark.parametrize("country", ["ESP", "FRA"])
+    def test_countries_filter_the_named_chips(
+        self, tmp_path: Path, monkeypatch, country: str
+    ) -> None:
+        from ftw_dataset_tools.api import admin_names
+
+        ctx = _admin_ctx(tmp_path, monkeypatch, on=True)
+        ctx.config.stages.chips.countries = [country]
+
+        def name(path: Path, **_kwargs) -> None:
+            chip = gpd.read_parquet(path).assign(admin0_iso3="ESP")
+            other = chip.assign(id="ftw-33UXP0002", admin0_iso3="PRT")
+            empty = chip.assign(id="ftw-33UXP0003", field_coverage_pct=0.0)
+            pd.concat([chip, other, empty]).to_parquet(path)
+
+        monkeypatch.setattr(admin_names, "add_admin_names", name)
+
+        if country == "ESP":
+            pipeline.stage_chips(ctx)
+            assert list(gpd.read_parquet(ctx.chips_path)["admin0_iso3"]) == ["ESP", "ESP"]
+            assert ctx.chips_result.total_cells == 2
+            assert ctx.chips_result.cells_with_coverage == 1
+        else:
+            with pytest.raises(
+                pipeline.StageInputError, match=r"stages\.chips\.countries: no chip"
+            ):
+                pipeline.stage_chips(ctx)
+            # Later stages must not build the unfiltered chips.
+            assert not ctx.chips_path.exists()
 
     def test_disabled_drops_stale_columns(self, tmp_path: Path, monkeypatch) -> None:
         from ftw_dataset_tools.api import admin_names
