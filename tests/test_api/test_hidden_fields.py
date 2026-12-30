@@ -12,6 +12,7 @@ import shapely
 from shapely.geometry import box
 
 from ftw_dataset_tools.api import hidden_fields
+from ftw_dataset_tools.api.masks import PAINT_ORDER
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -163,6 +164,7 @@ class TestDropHiddenFields:
             "share": 0.95,
             "crop_column": None,
             "rows_in": 4,
+            "paint_order": PAINT_ORDER,
         }
         assert hidden_fields.recorded(src) is None
         # pandas' range index follows the rows left.
@@ -178,6 +180,7 @@ class TestDropHiddenFields:
             "share": 0.95,
             "crop_column": None,
             "rows_in": 2,
+            "paint_order": PAINT_ORDER,
         }
 
     def test_logs_the_summary(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:

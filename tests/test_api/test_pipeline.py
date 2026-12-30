@@ -1008,13 +1008,77 @@ class TestDropHiddenFields:
         tif = next(after["dir"].glob("*_instance.tif"))
         with rasterio.open(tif) as src:
             tag = src.tags()[masks_module.HIDDEN_FIELDS_TAG]
-        assert json.loads(tag) == {"crop_column": None, "share": 0.95}
+        assert json.loads(tag) == {
+            "crop_column": None,
+            "paint_order": masks_module.PAINT_ORDER,
+            "share": 0.95,
+        }
         assert on.masks_results["instance"].masks_existing == 0
 
         # Rerun unchanged: every mask is kept.
         pipeline.run_pipeline(on, ["masks"])
         assert on.masks_results["instance"].total_created == 0
         assert on.masks_results["instance"].masks_existing == 1
+
+    def test_fields_dropped_in_an_older_paint_order_are_refused(self, tmp_path: Path) -> None:
+        """A rebuild from a later stage must not reuse what an older ftwd dropped."""
+        import pyarrow.parquet as pq
+
+        from ftw_dataset_tools.api import hidden_fields
+
+        ctx = self._ctx(tmp_path, "old", drop_hidden_fields=True)
+        pipeline.run_pipeline(ctx, ["reproject", "filter", "boundaries"])
+        path = ctx.field_polygons_path
+        table = pq.read_table(path)
+        record = hidden_fields.recorded(path)
+        del record["paint_order"]  # as written before the order had a version
+        metadata = {
+            **table.schema.metadata,
+            hidden_fields.METADATA_KEY.encode(): json.dumps(record),
+        }
+        pq.write_table(table.replace_schema_metadata(metadata), path)
+
+        for stage in (pipeline.stage_chips, pipeline.stage_boundaries, pipeline.stage_masks):
+            with pytest.raises(StageInputError, match=r"another order\. Rerun from the 'filter'"):
+                stage(ctx)
+        # Stages that only describe the outputs still run on an older build.
+        for name in ("splits", "stac", "docs"):
+            pipeline._require_hidden_fields_match(ctx, stage=name)
+
+        pipeline.run_pipeline(ctx, ["filter", "boundaries", "masks"])
+        assert ctx.masks_results["instance"].total_created == 1
+
+    @pytest.mark.parametrize("drop_hidden", [False, True])
+    def test_skip_existing_rebuilds_masks_of_an_older_paint_order(
+        self, tmp_path: Path, drop_hidden: bool
+    ) -> None:
+        import rasterio
+
+        from ftw_dataset_tools.api import masks as masks_module
+
+        ctx = self._ctx(tmp_path, "run", skip_existing=True, drop_hidden_fields=drop_hidden)
+        stages = ["reproject", *(["filter"] if drop_hidden else []), "boundaries", "masks"]
+        pipeline.run_pipeline(ctx, stages)
+
+        # Tag the masks as a build from before the order had a version.
+        chip = self._masks(ctx)["dir"]
+        for kind in ("instance", "semantic_3_class"):
+            with rasterio.open(
+                next(chip.glob(f"*_{kind}.tif")), "r+", IGNORE_COG_LAYOUT_BREAK="YES"
+            ) as dst:
+                if kind == "instance":
+                    assert dst.tags()[masks_module.PAINT_ORDER_TAG] == str(masks_module.PAINT_ORDER)
+                    dst.update_tags(**{masks_module.PAINT_ORDER_TAG: ""})
+                else:
+                    assert masks_module.PAINT_ORDER_TAG not in dst.tags()
+                if drop_hidden:
+                    old = json.dumps({"crop_column": None, "share": 0.95})
+                    dst.update_tags(**{masks_module.HIDDEN_FIELDS_TAG: old})
+        pipeline.run_pipeline(ctx, ["masks"])
+
+        assert ctx.masks_results["instance"].masks_existing == 0
+        # The semantic masks only depend on the order through the fields that were dropped.
+        assert ctx.masks_results["semantic_3class"].masks_existing == (0 if drop_hidden else 1)
 
     def test_with_a_crop_column_the_field_that_shows_stays(self, tmp_path: Path) -> None:
         """With a crop column the masks burn by id; the kept duplicate is the one shown."""

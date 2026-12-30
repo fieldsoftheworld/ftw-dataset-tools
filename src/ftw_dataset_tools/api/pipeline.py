@@ -607,6 +607,11 @@ def _hidden_fields_setting(ctx: PipelineContext) -> dict | None:
     return {"share": masks_cfg.hidden_field_share, "crop_column": masks_cfg.crop_column}
 
 
+# The stages that build on which fields were dropped. The later ones only describe the
+# outputs there are, so they still run on a dataset built with an older paint order.
+_PAINT_ORDER_STAGES = {"chips", "boundaries", "masks"}
+
+
 def _require_hidden_fields_match(ctx: PipelineContext, *, stage: str) -> None:
     """Ensure the filtered fields were written with this run's hidden- and narrow-field settings.
 
@@ -625,6 +630,15 @@ def _require_hidden_fields_match(ctx: PipelineContext, *, stage: str) -> None:
             f"Stage '{stage}': {path.name} was written {how}, which doesn't match "
             "stages.masks.drop_hidden_fields, hidden_field_share and crop_column. "
             "Rerun from the 'filter' stage."
+        )
+    if (
+        record is not None
+        and stage in _PAINT_ORDER_STAGES
+        and record.get("paint_order") != masks.PAINT_ORDER
+    ):
+        raise StageInputError(
+            f"Stage '{stage}': the hidden fields of {path.name} were dropped by a version of "
+            "ftwd that burns overlapping fields in another order. Rerun from the 'filter' stage."
         )
     narrow = field_width.recorded(path)
     width = None if narrow is None else narrow.get("min_width")

@@ -675,8 +675,8 @@ def instance_paint_order(id_col: str | None, geom_col: str, crop_column: str | N
     pixels. Areas are rounded (see ``_rounded_area_sql``), and ties (duplicates, equal
     areas) go by id, then geometry, then crop, so the higher id of a duplicate pair
     shows. The row order of the file never enters, so reordering the fields leaves the
-    masks alone. ``api/hidden_fields.py`` ranks the
-    fields by it too.
+    masks alone. ``api/hidden_fields.py`` ranks the fields by it too. Raise
+    ``PAINT_ORDER`` when changing it, so reruns rebuild what the old order made.
     """
     g = f'"{geom_col}"'
     area = f"{_rounded_area_sql(g)} DESC"
@@ -1113,8 +1113,13 @@ def _burn_label_extent(
 LABEL_EXTENT_TAG = "FTW_LABEL_EXTENT"
 # Set on masks whose boundary lines were buffered to a width in metres.
 BOUNDARY_WIDTH_TAG = "FTW_BOUNDARY_WIDTH_M"
-# On masks burned from fields without their hidden fields: the share and crop column
-# they were dropped with (see api/hidden_fields.py), so a changed setting rebuilds them.
+# Version of ``instance_paint_order``; raise it whenever that order changes. Instance masks
+# and filtered fields files record it, so a rerun never mixes outputs of two orders. None
+# recorded means the order before versions: file order, or by id with a crop column.
+PAINT_ORDER = 2
+PAINT_ORDER_TAG = "FTW_PAINT_ORDER"
+# On masks burned from fields without their hidden fields: the share, crop column and
+# paint order they were dropped with (see api/hidden_fields.py), so a change rebuilds them.
 HIDDEN_FIELDS_TAG = "FTW_HIDDEN_FIELDS"
 # The fields file's Parquet metadata key api/hidden_fields.py records the drop under.
 HIDDEN_FIELDS_METADATA_KEY = "ftw:hidden_fields"
@@ -1134,7 +1139,7 @@ def hidden_fields_tag(fields_file: str | Path) -> str | None:
         return None
     record = json.loads(raw)
     return json.dumps(
-        {"share": record.get("share"), "crop_column": record.get("crop_column")},
+        {key: record.get(key) for key in ("share", "crop_column", "paint_order")},
         sort_keys=True,
     )
 
@@ -1181,6 +1186,11 @@ def _unknown_value(mask_type: MaskType) -> float | None:
     }.get(mask_type)
 
 
+def _paint_order_tag(mask_type: MaskType) -> str | None:
+    """The ``PAINT_ORDER_TAG`` value; only the instance mask shows which field is on top."""
+    return str(PAINT_ORDER) if mask_type == MaskType.INSTANCE else None
+
+
 def _unknown_tag(mask_type: MaskType, has_unknown: bool) -> str | None:
     """The ``UNKNOWN_VALUE_TAG`` value a ``mask_type`` raster carries, or None for none."""
     value = _unknown_value(mask_type)
@@ -1218,6 +1228,9 @@ def _output_layer(
     unknown_tag = _unknown_tag(mask_type, _has_unknown(label_extent, background_class_value))
     if unknown_tag is not None:
         tags[UNKNOWN_VALUE_TAG] = unknown_tag
+    paint_order_tag = _paint_order_tag(mask_type)
+    if paint_order_tag is not None:
+        tags[PAINT_ORDER_TAG] = paint_order_tag
     return array, tags
 
 
@@ -1881,6 +1894,7 @@ def _outputs_to_write(
                 _width_tag(boundary_width),
                 filter_tags,
                 _unknown_tag(mask_type, _has_unknown(label_extent, background_class_value)),
+                _paint_order_tag(mask_type),
             )
         ):
             existing[mask_type] += 1
@@ -1897,6 +1911,7 @@ def _reusable(
     width_tag: str | None = None,
     filter_tags: dict[str, str] | None = None,
     unknown_tag: str | None = None,
+    paint_order_tag: str | None = None,
 ) -> bool:
     """Whether a mask already on disk can stand for the one this run would write.
 
@@ -1904,7 +1919,7 @@ def _reusable(
     (lon/lat instead of UTM or the reverse, another resolution, another origin), nor
     one burned with another label extent, or with one where this run has none, nor
     one burned from fields with hidden or narrow fields dropped another way (or not at
-    all).
+    all), nor an instance mask burned in another paint order.
     """
     try:
         with rasterio.open(mask_path) as src:
@@ -1913,6 +1928,7 @@ def _reusable(
                 tags.get(LABEL_EXTENT_TAG) != extent_tag
                 or tags.get(BOUNDARY_WIDTH_TAG) != width_tag
                 or tags.get(UNKNOWN_VALUE_TAG) != unknown_tag
+                or tags.get(PAINT_ORDER_TAG) != paint_order_tag
                 or any(
                     tags.get(name) != (filter_tags or {}).get(name)
                     for name in (HIDDEN_FIELDS_TAG, NARROW_FIELDS_TAG)

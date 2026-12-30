@@ -43,6 +43,7 @@ from ftw_dataset_tools.api.geo import detect_geometry_column, ensure_spatial_loa
 from ftw_dataset_tools.api.logging_config import get_logger
 from ftw_dataset_tools.api.masks import (
     HIDDEN_FIELDS_METADATA_KEY,
+    PAINT_ORDER,
     _instance_id_column,
     _total_ram_bytes,
     instance_paint_order,
@@ -103,6 +104,7 @@ class HiddenFieldsResult:
             "share": self.share,
             "crop_column": self.crop_column,
             "rows_in": self.rows_in,
+            "paint_order": PAINT_ORDER,
         }
 
 
