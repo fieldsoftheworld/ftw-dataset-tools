@@ -34,6 +34,7 @@ COMMAND_MODULES = (
     "export_coco",
     "get_grid",
     "inspect_fields",
+    "redraw_masks",
     "redraw_previews",
     "run",
     "select_background",

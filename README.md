@@ -311,6 +311,11 @@ the `masks` and `stac` stages refuse a chips file built from another extent or n
 Semantic masks built with an extent carry the same sha256 in an `FTW_LABEL_EXTENT` GeoTIFF
 tag, so `skip_existing` rebuilds any whose extent differs from the current one.
 
+Instance masks record the order overlapping fields are burned in as an `FTW_PAINT_ORDER` tag,
+and a `{name}_fields_filtered.parquet` written with `drop_hidden_fields` records it too. When a
+version of ftwd changes that order, `skip_existing` rebuilds the older masks, and the `chips`,
+`boundaries` and `masks` stages refuse the older filtered fields: rerun from the `filter` stage.
+
 See [`configs/examples/config.yaml`](configs/examples/config.yaml) for a fully documented config.
 A minimal config:
 
@@ -826,8 +831,12 @@ every row. Per (dataset, id), sorted by both:
 | `aef_mean`, `aef_std` | `list<float32>` of 64: per-dimension mean and population std over those pixels, dequantised (`sign(q) * (|q| / 127.5)^2`). The mean is not unit length |
 
 The footprint is the chips table's polygon, read in the UTM zone of its centre. COGs are read
-once per group of chips (`--workers` threads), finished datasets wait in `<output>.parts/` so an
-interrupted run resumes, and reads are retried. AlphaEarth Foundations is by Google and Google
+once per group of chips, finished datasets wait in `<output>.parts/` so an interrupted run
+resumes, and reads are retried. `--workers` is the number of reading threads for the whole run:
+datasets run concurrently and share them, so one process is enough for many small datasets. Most
+of the memory is GDAL's cache of decoded blocks, limited to 1 GB per worker and half of the
+machine's memory (with less than 1 GB per worker, blocks may be downloaded more than once); set
+`GDAL_CACHEMAX` to choose another limit. AlphaEarth Foundations is by Google and Google
 DeepMind, CC BY 4.0; the attribution is in the file's metadata (`ftw:chips_embeddings`).
 
 ### chips-clusters
@@ -1052,6 +1061,50 @@ overlays are redrawn at one fixed stretch (reflectance 0 to 0.3,
 gamma 0.7, nodata black) instead of each chip's own percentiles, so open water looks like
 water rather than coloured noise; each redrawn `thumbnail` asset gets
 `ftw:preview_stretch: fixed`, and a rerun skips those.
+
+### redraw-masks
+
+Redraw a chip's masks without the fields you don't want, from the chip's own files: its masks
+and its field outlines (`{item_id}_fields.parquet`). `PATH` is a chip folder or a dataset
+folder; the dataset's fields and boundary files aren't needed.
+
+```bash
+# Drop fields under 100 m2 and strips narrower than about 5 m, beside the originals
+ftwd redraw-masks nl_2023/chips/31UFU/ftw-31UFU8488_2023 --min-area 100 --min-width 5
+
+# Leave out one crop in a whole dataset, into a new folder with the original names
+ftwd redraw-masks nl_2023/ --crop-column hcat:code --exclude-crop 3302000000 -o nl_2023_arable/
+
+# Finer instance masks
+ftwd redraw-masks nl_2023/ --mask-type instance --resolution 1.25 -o nl_2023_fine/
+```
+
+**Options:**
+- `--min-area` - Drop fields whose `metrics:area` (the whole field's, in m²) is lower. Fields without it stay
+- `--min-width` - Drop fields narrower than this many metres, as twice the area over the perimeter (like `stages.masks.min_field_width`). A field the chip edge cuts is judged by its `metrics:area` and `metrics:perimeter`; without them by the part in the chip, and it stays when too little of that shows
+- `--include-crop` / `--exclude-crop` - Keep only, or drop, these values of `--crop-column` (default: `crop:code`); repeatable
+- `--mask-type` - Masks to draw; repeatable (default: the ones the chip has)
+- `--resolution` - Finer pixel size in metres; must divide the masks' own
+- `-o, --output-dir` - Write here instead of beside the originals as `{item_id}_{mask_type}_redrawn.tif` (`--suffix`)
+- `--overwrite` - Replace the originals. STAC items (sizes, checksums) and overlays aren't updated. Refused when no field has an `--include-crop`
+- `--label-extent` - The dataset's label extent file (see below)
+- `--workers` - Number of parallel workers (default: CPU count, capped at 8)
+
+The masks follow `create-masks`' rules on the same grid, so without a filter they match the
+originals, and a chip left without fields gets empty masks. An instance mask whose values
+aren't field ids gets its `_labels.json`. Each mask records the filter in its `FTW_REDRAWN`
+tag. Some things the cut outlines can't tell, and the command reports when they matter:
+
+- **Unknown pixels.** A dropped field's pixels become background, or unknown in a
+  presence-only dataset (as `collection.json` says, else the masks). With a label extent they
+  become unknown outside it, but the masks don't show the extent under fields and lines: those
+  pixels take the nearest visible pixel's value unless `--label-extent` is given or the item's
+  `ftw:label_extent_pct` is 100.
+- **Which field is on top.** Larger fields are drawn first, by their whole area. A field cut by
+  the chip edge needs `metrics:area` for that. Masks made before the paint order was recorded
+  (`FTW_PAINT_ORDER`) can show another of two overlapping fields.
+- **The chip edge.** Masks with a boundary width can differ within half that width of the edge,
+  where lines of fields outside the chip reach in. A field boundary exactly on the edge isn't drawn.
 
 ### redraw-previews
 

@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import gc
 import json
+import random
+import threading
+import time
+import weakref
 from typing import TYPE_CHECKING
 
 import duckdb
@@ -328,6 +333,243 @@ class TestRunning:
             )
 
 
+class TestConcurrentDatasets:
+    def many(self, tmp_path: Path, n: int = 12) -> Path:
+        """``n`` datasets of 1 to 5 chips, some outside every COG, and one of a year without."""
+        rows = [
+            (f"d{d:02d}_2022", f"c{d}_{c}", chip_box(100 + 450 * d, 100 + 900 * c))
+            for d in range(n)
+            for c in range(1 + d % 5)
+        ]
+        rows += [("d03_2022", "far", chip_box(20_000, 1000)), ("d05x_2019", "x", chip_box(0, 0))]
+        return chips(tmp_path, rows)
+
+    def parts(self, monkeypatch) -> dict:
+        """The table of every part written, by file name."""
+        written, real = {}, ce._write_part
+
+        def keep(table, part, signature):
+            written[part.name] = (table, signature)
+            real(table, part, signature)
+
+        monkeypatch.setattr(ce, "_write_part", keep)
+        return written
+
+    def test_concurrent_output_and_parts_equal_the_serial_ones(
+        self, tmp_path: Path, aef: str, monkeypatch
+    ) -> None:
+        """Serial here is the plain loop: a dataset at a time, a task at a time."""
+        monkeypatch.setattr(ce, "TASK_CHIPS", 2)
+        path = self.many(tmp_path)
+
+        def one_at_a_time(self, jobs):
+            for job in jobs:
+                for task in job.tasks:
+                    ce._run_task(task, job.source, job.results)
+                self._finish(job)
+
+        with monkeypatch.context() as serial:
+            serial.setattr(ce._Runner, "run", one_at_a_time)
+            want = self.parts(serial)
+            chips_embeddings(path, tmp_path / "serial.parquet", index=aef)
+
+        real = ce._run_task
+
+        def jittered(task, *args):  # datasets finish in another order than they start
+            time.sleep(random.random() * 0.02)
+            real(task, *args)
+
+        monkeypatch.setattr(ce, "_run_task", jittered)
+        got = self.parts(monkeypatch)
+        chips_embeddings(path, tmp_path / "concurrent.parquet", index=aef, workers=6)
+
+        assert len(want) == 13
+        assert list(want) != list(got)
+        assert want == got  # tables (values, row order) and signatures
+        serial_file, concurrent = tmp_path / "serial.parquet", tmp_path / "concurrent.parquet"
+        assert serial_file.read_bytes() == concurrent.read_bytes()
+
+    def test_datasets_run_side_by_side(self, tmp_path: Path, aef: str, monkeypatch) -> None:
+        """Four one-task datasets on four workers: each waits until all four are running."""
+        rows = [(f"d{d}_2022", f"c{d}", chip_box(1000 * d, 1000)) for d in range(4)]
+        together, real = threading.Barrier(4, timeout=30), ce._run_task
+        monkeypatch.setattr(ce, "_run_task", lambda *a: together.wait() >= 0 and real(*a))
+
+        result = chips_embeddings(
+            chips(tmp_path, rows), tmp_path / "o.parquet", index=aef, workers=4
+        )
+
+        assert result.chips_with_pixels == 4
+
+    def test_datasets_in_memory_are_bounded_by_the_workers(
+        self, tmp_path: Path, aef: str, monkeypatch
+    ) -> None:
+        rows = [(f"d{d:02d}_2022", f"c{d}", chip_box(100 * d, 1000)) for d in range(30)]
+        alive, most = weakref.WeakSet(), []
+        real = ce._load
+
+        def load(con, job):
+            alive.add(job.results)
+            loaded = real(con, job)
+            alive.add(loaded.results)
+            gc.collect()
+            most.append(sum(len(r.pixels) > 0 for r in alive))
+            return loaded
+
+        monkeypatch.setattr(ce, "_load", load)
+
+        chips_embeddings(chips(tmp_path, rows), tmp_path / "o.parquet", index=aef, workers=2)
+
+        assert len(most) == 30
+        # 2 * workers submitted, the one being submitted and the one just loaded.
+        assert max(most) <= 2 * 2 + 2
+
+    def test_a_failing_dataset_leaves_the_others_intact(
+        self, tmp_path: Path, aef: str, monkeypatch
+    ) -> None:
+        path = self.many(tmp_path)
+        out, whole = tmp_path / "o.parquet", tmp_path / "whole.parquet"
+        want = self.parts(monkeypatch)
+        chips_embeddings(path, whole, index=aef, workers=1)
+        want = dict(want)
+        real = ce._run_task
+
+        def broken(task, source, results):
+            if results.pixels.size == 4:  # the datasets of 4 rows, d03 aside (5 with "far")
+                raise fe.SourceFetchError("Could not read AEF: down")
+            real(task, source, results)
+
+        monkeypatch.setattr(ce, "_run_task", broken)
+        with pytest.raises(fe.SourceFetchError, match="Could not read AEF: down"):
+            chips_embeddings(path, out, index=aef, workers=3)
+
+        assert not out.exists()
+        left = sorted(ce.parts_dir_for(out).iterdir())
+        assert "d00_2022.parquet" in [p.name for p in left]
+        assert "d08_2022.parquet" not in [p.name for p in left]
+        for part in left:
+            assert pq.read_table(part).equals(want[part.name][0])
+
+        monkeypatch.setattr(ce, "_run_task", real)
+        result = chips_embeddings(path, out, index=aef, workers=3)
+        assert result.datasets_resumed == len(left)
+        assert out.read_bytes() == whole.read_bytes()
+
+    def test_a_part_that_cannot_be_written_logs_once(
+        self, tmp_path: Path, aef: str, monkeypatch, caplog
+    ) -> None:
+        def full(*_args):
+            raise OSError("No space left on device")
+
+        monkeypatch.setattr(ce, "_write_part", full)
+        path = chips(tmp_path, [("far_2022", "c0", chip_box(20_000, 1000))])
+        with pytest.raises(OSError, match="No space left"):
+            chips_embeddings(path, tmp_path / "o.parquet", index=aef, workers=1)
+
+        assert caplog.text.count("have no AEF tile") == 1
+        assert caplog.text.count("far_2022 failed: No space left on device") == 1
+
+    def test_a_dataset_that_cannot_be_loaded_stops_the_run(
+        self, tmp_path: Path, aef: str, monkeypatch, caplog
+    ) -> None:
+        """The datasets whose tasks are already running are still written."""
+        real, real_task, running = ce._load, ce._run_task, threading.Semaphore(0)
+
+        def task(*args):
+            running.release()
+            real_task(*args)
+
+        def load(con, job):
+            if job.dataset == "d02_2022":
+                assert all(running.acquire(timeout=30) for _ in range(2))
+                raise duckdb.Error("broken")
+            return real(con, job)
+
+        monkeypatch.setattr(ce, "_run_task", task)
+        monkeypatch.setattr(ce, "_load", load)
+        out = tmp_path / "o.parquet"
+
+        with pytest.raises(ChipEmbeddingsError, match="broken"):
+            chips_embeddings(self.many(tmp_path), out, index=aef, workers=2)
+
+        left = sorted(p.name for p in ce.parts_dir_for(out).iterdir())
+        assert left == ["d00_2022.parquet", "d01_2022.parquet"]
+        assert "d02_2022 failed: broken" in caplog.text
+
+    def test_progress_counts_every_chip_once(self, tmp_path: Path, aef: str) -> None:
+        seen = []
+
+        result = chips_embeddings(
+            self.many(tmp_path),
+            tmp_path / "o.parquet",
+            index=aef,
+            workers=4,
+            on_progress=lambda done, total: seen.append((done, total)),
+        )
+
+        assert len(seen) == result.datasets
+        assert seen == sorted(seen)
+        assert seen[-1] == (result.chips, result.chips)
+
+
+class TestBlockCache:
+    @pytest.fixture
+    def limits(self, tmp_path: Path, aef: str, monkeypatch):
+        """Run with ``workers``; gives GDAL's cache limit as the tasks saw it, and after."""
+        from rasterio._env import get_gdal_config
+
+        def run(workers: int) -> tuple[set[int], int]:
+            seen, real = set(), ce._run_task
+
+            def task(*args):
+                real(*args)
+                seen.add(get_gdal_config("GDAL_CACHEMAX"))
+
+            with monkeypatch.context() as patch:
+                patch.setattr(ce, "_run_task", task)
+                path = chips(
+                    tmp_path, [(f"d{i}_2022", f"c{i}", chip_box(1000, 0)) for i in range(4)]
+                )
+                chips_embeddings(path, tmp_path / "o.parquet", index=aef, workers=workers)
+            return seen, get_gdal_config("GDAL_CACHEMAX")
+
+        monkeypatch.delenv("GDAL_CACHEMAX", raising=False)
+        return run
+
+    def test_is_limited_per_worker_during_the_run(self, limits, monkeypatch) -> None:
+        from rasterio._env import get_gdal_config
+
+        before = get_gdal_config("GDAL_CACHEMAX")
+        monkeypatch.setattr(ce, "available_memory", lambda: 100 * 1024**3)
+
+        assert limits(3) == ({3 * 1024**3}, before)
+
+    def test_is_at_most_half_of_the_memory(self, limits, monkeypatch, caplog) -> None:
+        monkeypatch.setattr(ce, "available_memory", lambda: 8 * 1024**3)
+
+        assert limits(4)[0] == {4 * 1024**3}
+        assert "more than once" not in caplog.text
+        assert limits(64)[0] == {4 * 1024**3}
+        assert "The block cache for 64 worker(s)" in caplog.text
+        assert "4 would have enough" in caplog.text
+
+    def test_no_number_of_workers_is_suggested_when_none_fits(
+        self, limits, monkeypatch, caplog
+    ) -> None:
+        monkeypatch.setattr(ce, "available_memory", lambda: 1024**3)
+
+        assert limits(1)[0] == {1024**3 // 2}
+        assert "more than once" in caplog.text
+        assert "would have enough" not in caplog.text
+
+    def test_gdal_cachemax_in_the_environment_wins(self, limits, monkeypatch) -> None:
+        monkeypatch.setenv("GDAL_CACHEMAX", "123")
+
+        seen, after = limits(3)
+
+        assert seen == {after}  # left as GDAL had it
+
+
 class TestResume:
     def two_datasets(self, tmp_path: Path) -> Path:
         return chips(
@@ -344,21 +586,21 @@ class TestResume:
         real = ce._dataset_table
         calls = []
 
-        def stop_after_first(dataset, *args, **kwargs):
-            calls.append(dataset)
+        def stop_after_first(job):
+            calls.append(job.dataset)
             if len(calls) == 2:
                 raise KeyboardInterrupt
-            return real(dataset, *args, **kwargs)
+            return real(job)
 
         monkeypatch.setattr(ce, "_dataset_table", stop_after_first)
         with pytest.raises(KeyboardInterrupt):
-            chips_embeddings(path, out, index=aef)
+            chips_embeddings(path, out, index=aef, workers=1)
         assert not out.exists()
         assert (ce.parts_dir_for(out) / "ds_2022.parquet").exists()
 
         calls.clear()
         monkeypatch.setattr(
-            ce, "_dataset_table", lambda d, *a, **k: calls.append(d) or real(d, *a, **k)
+            ce, "_dataset_table", lambda job: calls.append(job.dataset) or real(job)
         )
         result = chips_embeddings(path, out, index=aef)
 
@@ -370,10 +612,10 @@ class TestResume:
         out = tmp_path / "o.parquet"
         parts = ce.parts_dir_for(out)
         parts.mkdir()
-        stale = ce._dataset_table("ds_2022", 2022, ["zzz"], np.asarray([box(0, 0, 1, 1)]), None, 1)
-        ce._write_part(
-            stale, parts / "ds_2022.parquet", ce._signature(2022, aef, False, (1, "stale"), 1)
-        )
+        part, signature = parts / "ds_2022.parquet", ce._signature(2022, aef, False, (1, "old"), 1)
+        stale = ce._Job("ds_2022", 2022, 1, None, part, signature, ids=["zzz"])
+        stale.results = ce._Results(1)
+        ce._write_part(ce._dataset_table(stale), part, signature)
 
         chips_embeddings(chips(tmp_path, [("ds_2022", "a", chip_box(1000, 1000))]), out, index=aef)
 

@@ -1,9 +1,10 @@
 """Drop the fields the instance mask cannot show.
 
 Some sources hold fields that lie (almost) entirely under other fields: the same parcel
-declared twice under two ids, or a sliver nested inside a field. The instance mask
+declared twice under two ids, or a field covered by smaller ones (a smaller field
+nested inside a larger one is burned on top and stays). The instance mask
 burns fields in one order (:func:`~ftw_dataset_tools.api.masks.instance_paint_order`:
-file order, or by id, geometry and crop when the masks have a crop column), and a
+larger fields first, ties by id, geometry and crop, never by row order), and a
 later field paints over an earlier one, so such a field gets few or no pixels while its
 outline is still burned as boundary lines across the field that shows.
 
@@ -42,6 +43,7 @@ from ftw_dataset_tools.api.geo import detect_geometry_column, ensure_spatial_loa
 from ftw_dataset_tools.api.logging_config import get_logger
 from ftw_dataset_tools.api.masks import (
     HIDDEN_FIELDS_METADATA_KEY,
+    PAINT_ORDER,
     _instance_id_column,
     _total_ram_bytes,
     instance_paint_order,
@@ -102,6 +104,7 @@ class HiddenFieldsResult:
             "share": self.share,
             "crop_column": self.crop_column,
             "rows_in": self.rows_in,
+            "paint_order": PAINT_ORDER,
         }
 
 
@@ -165,10 +168,14 @@ def connect(spill: Path) -> duckdb.DuckDBPyConnection:
 def _rank(
     con: duckdb.DuckDBPyConnection, path: Path, geom_col: str, crop_column: str | None
 ) -> dict:
-    """Each field's paint rank, bounds and area; file order needs no sort."""
+    """Each field's paint rank, bounds and area, by row; the rank follows the fields alone.
+
+    Except for fields with one geometry and no id or crop to tell them apart: which of them is
+    dropped follows the row order. The masks are the same either way, the attributes may not be.
+    """
     id_col = _instance_id_column(con, path)
     order = instance_paint_order(id_col, geom_col, crop_column)
-    paint = f"row_number() OVER (ORDER BY {order})" if order else "file_row_number"
+    paint = f"row_number() OVER (ORDER BY {order})"
     g = f'"{geom_col}"'
     return con.execute(
         f"""SELECT {paint} AS paint,
@@ -304,8 +311,8 @@ def find_hidden_fields(
 ) -> list[int]:
     """The row numbers of the fields in ``path`` the instance mask cannot show.
 
-    ``crop_column`` is the masks' crop column: with one, the masks burn the fields in
-    another order (see :func:`~ftw_dataset_tools.api.masks.instance_paint_order`).
+    ``crop_column`` is the masks' crop column, the last tie-break of the order the masks
+    burn the fields in (see :func:`~ftw_dataset_tools.api.masks.instance_paint_order`).
 
     Raises:
         HiddenFieldsError: If the fields can't be ranked (e.g. no ``crop_column``).
