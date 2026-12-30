@@ -239,10 +239,12 @@ size, so the rule is the same at every latitude. Keep it at 2 or more when `min_
 the chips it drops along a UTM zone seam leave a gap of up to two chips.
 
 **Countries.** `countries: [ESP]` keeps only the chips whose centre is in the listed countries
-(ISO 3166-1 alpha-3 codes as in `admin0_iso3`, so it needs `admin_names: true`). A chip that
-touches no country is kept, and a country that no chip is in is an error. Use it for presence-only datasets:
+(ISO 3166-1 alpha-3 codes as in `admin0_iso3`, so it needs `admin_names: true`). A chip whose
+centre is in no country counts as in the one it overlaps most. A chip that touches no country is
+kept, and a country that no chip is in is an error. Use it for presence-only datasets:
 `ftwd chips-table` puts every district with a presence-only chip in train, so a few chips
-across the border would move a neighbouring country's district out of val or test.
+across the border would move a neighbouring country's district out of val or test. Set it before
+the first table build that has the dataset, since a district moved to train stays there.
 
 #### Class filter (optional)
 

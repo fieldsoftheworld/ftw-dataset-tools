@@ -161,7 +161,7 @@ def keep_countries(chips_file: Path | str, countries: Sequence[str]) -> int:
             write_chips(
                 chips_path,
                 con,
-                "SELECT * FROM chips_table WHERE admin0_iso3 IS NULL "
+                "SELECT * FROM chips_table WHERE coalesce(admin0_iso3, '') = '' "
                 "OR admin0_iso3 IN (SELECT iso3 FROM kept_countries)",
             )
     finally:
