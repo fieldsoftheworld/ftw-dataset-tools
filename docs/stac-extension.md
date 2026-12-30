@@ -400,7 +400,8 @@ another shape and transform than the imagery. The `image` asset of a child item 
 four fields itself. A `<season>_visual` asset is the whole remote scene, so it carries the
 `proj:code` of the scene's own tile, which can be in the UTM zone next to the chip's, and no
 grid. Previews are plain images without a CRS: the item's `proj:code` does not describe them.
-Catalogs built before these fields existed lack them until their STAC stage is rerun.
+In catalogs built before these fields existed, rerunning the STAC stage adds them to the chip
+items. A child item gets them when its image is downloaded again (`--no-resume`).
 
 Semantic mask assets add `classification:classes`
 ([classification extension](https://github.com/stac-extensions/classification)) on the
