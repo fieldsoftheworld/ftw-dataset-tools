@@ -1,4 +1,4 @@
-"""Decorate STAC assets with file, raster and classification extension fields.
+"""Decorate STAC assets with file, raster, projection and classification extension fields.
 
 Call these after the asset has been added to its Item or Collection so pystac
 registers the extension schema URIs on the owner.
@@ -17,6 +17,7 @@ from pystac.extensions.classification import (
     ClassificationExtension,
 )
 from pystac.extensions.file import FileExtension
+from pystac.extensions.projection import ProjectionExtension
 from pystac.extensions.raster import DataType, RasterBand, RasterExtension, Statistics
 from rasterio.errors import RasterioError, RasterioIOError
 
@@ -288,9 +289,51 @@ class MaskReadError(Exception):
         self.path = path
 
 
-def _build_raster_bands(path: Path) -> list[RasterBand]:
-    """Read a raster's per-band metadata and embedded statistics."""
+def _projection_fields(src: rasterio.DatasetReader) -> dict:
+    """The projection extension fields of an open raster's own grid.
+
+    A CRS without an exact authority code gets a null ``proj:code`` and its WKT2, as
+    the extension asks; a raster without a CRS gets only the null.
+    """
+    authority = src.crs.to_authority(confidence_threshold=100) if src.crs else None
+    fields: dict = {"proj:code": ":".join(authority) if authority else None}
+    if src.crs and not authority:
+        fields["proj:wkt2"] = src.crs.to_wkt(version="WKT2_2019")
+    fields["proj:bbox"] = list(src.bounds)
+    fields["proj:shape"] = [src.height, src.width]
+    fields["proj:transform"] = list(src.transform)[:6]
+    return fields
+
+
+def _add_projection(asset: pystac.Asset, fields: dict) -> None:
+    """Set the projection fields, leaving out a ``proj:code`` the asset's item already gives."""
+    ProjectionExtension.ext(asset, add_if_missing=True)
+    shared = getattr(asset.owner, "properties", {})
+    if "proj:code" in shared and shared["proj:code"] == fields["proj:code"]:
+        fields = {key: value for key, value in fields.items() if key != "proj:code"}
+        asset.extra_fields.pop("proj:code", None)
+    asset.extra_fields.update(fields)
+
+
+def share_projection_code(item: pystac.Item) -> None:
+    """Move the assets' ``proj:code`` to the item's properties when they all agree on it.
+
+    Assets added later leave it out too, unless theirs differs. The other fields stay on
+    the assets: rasters of one chip can have different resolutions, and an item-level
+    value would also be read as the remote scenes' and previews' own.
+    """
+    coded = [a.extra_fields for a in item.assets.values() if "proj:code" in a.extra_fields]
+    if len({fields["proj:code"] for fields in coded}) != 1:
+        return
+    item.properties["proj:code"] = coded[0]["proj:code"]
+    for fields in coded:
+        del fields["proj:code"]
+
+
+def _read_raster(path: Path) -> tuple[list[RasterBand], dict]:
+    """Read a raster's per-band metadata and embedded statistics, and its projection fields."""
     with rasterio.open(path) as src:
+        projection = _projection_fields(src)
         dtypes = list(src.dtypes)
         nodatas = list(src.nodatavals)
         resolution = _spatial_resolution(src.transform, src.crs)
@@ -326,11 +369,14 @@ def _build_raster_bands(path: Path) -> list[RasterBand]:
         if description:
             band.properties["description"] = description
         bands.append(band)
-    return bands
+    return bands, projection
 
 
 def add_raster_bands(asset: pystac.Asset, path: Path) -> None:
     """Set ``raster:bands`` from the file's data types, nodata and embedded stats.
+
+    The file's grid goes on the asset too, as projection extension fields: it is known
+    from the same read, so describing it opens no raster again.
 
     An unreadable raster means the file ftwd wrote is corrupt - truncated by a
     killed run or a full disk - so this stays fatal rather than skipping the
@@ -342,7 +388,7 @@ def add_raster_bands(asset: pystac.Asset, path: Path) -> None:
     """
     path = Path(path)
     try:
-        bands = _build_raster_bands(path)
+        bands, projection = _read_raster(path)
     # RasterioIOError only subclasses RasterioError from rasterio 1.4; on the 1.3.x
     # that pyproject still permits it is a bare OSError, so name both.
     except (RasterioError, RasterioIOError) as err:
@@ -353,6 +399,7 @@ def add_raster_bands(asset: pystac.Asset, path: Path) -> None:
         ) from err
 
     RasterExtension.ext(asset, add_if_missing=True).bands = bands
+    _add_projection(asset, projection)
 
 
 def _class_title(name: str, description: str) -> str:

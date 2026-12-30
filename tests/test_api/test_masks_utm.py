@@ -21,6 +21,7 @@ from ftw_dataset_tools.api.chip_grid import utm_crs_for_cell, utm_grid_for_cell
 from ftw_dataset_tools.api.geo import write_geoparquet
 from ftw_dataset_tools.api.imagery.image_download import download_and_clip_scene, on_reference_grid
 from ftw_dataset_tools.api.imagery.scene_selection import SelectedScene
+from ftw_dataset_tools.api.stac import ChipInfo, _create_chip_item
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -116,6 +117,22 @@ class TestUtmMasks:
     def test_lonlat_masks_on_request(self, tmp_path: Path) -> None:
         with rasterio.open(_mask(tmp_path, utm=False)) as src:
             assert src.crs.to_epsg() == 4326
+
+    @pytest.mark.parametrize("utm", [True, False])
+    def test_chip_item_gives_the_masks_grid(self, tmp_path: Path, utm: bool) -> None:
+        path = _mask(tmp_path, utm=utm)
+        info = ChipInfo(GRID_ID, CELL.__geo_interface__, CELL.bounds, year=2024)
+        start = datetime(2024, 1, 1, tzinfo=UTC)
+
+        item = _create_chip_item(info, (start, start), path.parent)
+
+        fields = item.assets["semantic_2class_mask"].extra_fields
+        crs, transform, width, height = masks._cell_grid(
+            GRID_ID, CELL.bounds, CELL.wkt, crs=rasterio.CRS.from_epsg(4326), resolution=10, utm=utm
+        )
+        assert item.properties["proj:code"] == crs.to_string()
+        assert fields["proj:shape"] == [height, width]
+        assert fields["proj:transform"] == pytest.approx(list(transform)[:6])
 
     @pytest.mark.parametrize("slack", [0.0, 5e-5, -5e-5])
     def test_ftw_chip_is_exactly_200_by_200(self, tmp_path: Path, slack: float) -> None:

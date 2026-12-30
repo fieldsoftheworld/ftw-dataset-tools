@@ -383,6 +383,25 @@ Raster assets (masks and clipped imagery) carry `raster:bands`
 stddev, and valid_percent whenever a value was excluded from them). The same statistics are embedded in the
 COG as GDAL `STATISTICS_*` band tags, never in an `.aux.xml` sidecar.
 
+They also carry their pixel grid, read from the file, so a reader can place a chip without
+opening its rasters ([projection extension](https://github.com/stac-extensions/projection)
+v2.0.0):
+
+| Field | Where | Description |
+|-------|-------|-------------|
+| `proj:code` | chip item properties | CRS of the chip's masks, e.g. `EPSG:32634`, or `EPSG:4326` for a build with `stages.masks.utm: false`. Applies to every asset without its own. An asset carries its own when it differs, and all of a chip's masks do when they disagree (a rerun that rebuilt only some on another grid) |
+| `proj:bbox` | asset | Bounds in that CRS: `[xmin, ymin, xmax, ymax]` |
+| `proj:shape` | asset | `[height, width]` in pixels |
+| `proj:transform` | asset | The six affine coefficients `[a, b, c, d, e, f]` in rasterio order |
+| `proj:wkt2` | asset | The CRS, only when it has no authority code (`proj:code` is then `null`) |
+
+The grid is on each asset because masks finer than 10 m (`stages.masks.resolution`) have
+another shape and transform than the imagery. The `image` asset of a child item carries all
+four fields itself. A `<season>_visual` asset is the whole remote scene, so it carries the
+`proj:code` of the scene's own tile, which can be in the UTM zone next to the chip's, and no
+grid. Previews are plain images without a CRS: the item's `proj:code` does not describe them.
+Catalogs built before these fields existed lack them until their STAC stage is rerun.
+
 Semantic mask assets add `classification:classes`
 ([classification extension](https://github.com/stac-extensions/classification)) on the
 asset, as Portolan v0.3 reads it for a single-band asset, with a copy on
