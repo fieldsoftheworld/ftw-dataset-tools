@@ -739,7 +739,7 @@ published ones for that id. A local dataset the catalog doesn't have yet needs
 | `split_legacy` | What each dataset published before this table (seeded `block3x3` or `predefined`). Frozen, so chips added later get null |
 | `split_predefined` | The source's own split, for collections with `ftw:split_type: predefined`. Read from a `--local` dataset's chips file; carried from the previous table for the others |
 | `split_hash_v1` | `block3x3-hash` at 80/10/10 with the salt `ftw-split-v1`. A location has the same split in every dataset and year, and new chips never move existing ones |
-| `split_admin2_v1` | Whole admin2 units (`unit_admin2_v1`), balanced to 80/10/10 of locations within each country, so a country with three units or more gets all three splits when first assigned. A unit with a presence-only chip is train. Frozen once published; new units fill the split furthest below its share |
+| `split_admin2_v1` | Whole admin2 units (`unit_admin2_v1`), balanced to 80/10/10 of locations within each country, so a country with three units or more gets all three splits when first assigned. A unit with a presence-only chip is train. Frozen once published, except that a unit that gains a presence-only chip becomes train; new units fill the split furthest below its share |
 
 A collection without `ftw:split_type` (built with the splits stage off) whose dataset has
 `split_predefined` values in the previous table counts as predefined, so that column is never
@@ -768,8 +768,18 @@ of the previous table left out, or chips that vanish from one) unless `--drop <i
 it for that dataset, or `--drop-chips <csv>` (columns `dataset` and `id`) lists each chip
 that vanished, which keeps every other chip of the dataset guarded; to change a carried
 chip's block or `split_hash_v1`; a duplicate chip; a split value other than train, val or test; a `--local` predefined dataset whose chips file
-has no `split`; a predefined dataset no chip of which has a split; and a presence-only chip
-in a frozen val or test admin2 unit.
+has no `split`; and a predefined dataset no chip of which has a split.
+
+When a val or test admin2 unit gains a presence-only chip (a dataset became presence-only, or
+a new one reaches into the unit), the whole unit becomes train, including the chips other
+datasets have there. The build logs the units and chips that moved by dataset and old split,
+and warns about each unit where other datasets lose val or test chips, with the presence-only
+datasets that moved it and their number of chips in it. Check those warnings before
+publishing: one stray chip moves a whole unit.
+
+Only `split_admin2_v1` keeps presence-only chips out of val and test. `split_legacy`,
+`split_predefined` and `split_hash_v1` ignore `presence_only` and never move, so filter on
+`NOT presence_only` when evaluating with them.
 
 ### chips-field-stats
 

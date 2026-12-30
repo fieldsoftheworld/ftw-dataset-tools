@@ -27,7 +27,8 @@ filters on ``dataset`` skips most row groups. Columns, in order:
     presence-only chip is train. A row with no admin2 name is in its admin1's unit; a row
     without a country or admin1 uses its block as the unit, and so does a country with
     fewer than three admin2 units to balance. Frozen once published (see
-    :func:`admin2_splits`).
+    :func:`admin2_splits`), except that a unit that gains a presence-only chip becomes
+    train.
 
 - ``landcover_year``, ``landcover_year_exact``, ``landcover_dominant``,
   ``landcover_<class>_pct`` and ``landcover_nodata_pct``: the Impact Observatory 10 m
@@ -651,16 +652,6 @@ def _frozen_blocks(loc: pd.DataFrame, is_carried: pd.Series, carried: pd.DataFra
     )
 
 
-def _check_frozen_presence_only(loc: pd.DataFrame, known: dict[str, str]) -> None:
-    frozen_po = loc[loc["unit_po"] & loc["unit"].map(known).isin(["val", "test"])]
-    if len(frozen_po):
-        row = frozen_po.iloc[0]
-        raise ChipsTableError(
-            f"admin2 unit {row['unit']} is frozen as {known[row['unit']]} but now has "
-            f"presence-only chips (e.g. {row['id']}); presence-only chips can't be scored"
-        )
-
-
 def admin2_splits(locations: pd.DataFrame, previous: pd.DataFrame | None = None) -> pd.DataFrame:
     """``unit_admin2_v1`` and ``split_admin2_v1`` per location.
 
@@ -670,8 +661,8 @@ def admin2_splits(locations: pd.DataFrame, previous: pd.DataFrame | None = None)
 
     A later build carries every chip's unit and split and each country's kind of unit,
     gives a new chip of a known unit that unit's split, and fills new units into the split
-    furthest below its share in their country. It refuses a frozen val or test unit that
-    gains a presence-only chip.
+    furthest below its share in their country. A unit with a presence-only chip is
+    train as a whole, also when it was frozen as val or test.
     """
     loc = locations.reset_index(drop=True).copy()
     prev = previous if previous is not None else pd.DataFrame(columns=["id", "unit", "split"])
@@ -683,9 +674,8 @@ def admin2_splits(locations: pd.DataFrame, previous: pd.DataFrame | None = None)
     loc.loc[is_carried, "unit"] = loc.loc[is_carried, "id"].map(carried["unit"])
     loc["unit_po"] = loc.groupby("unit")["presence_only"].transform("any")
     known = dict(zip(prev["unit"], prev["split"], strict=True))
-    _check_frozen_presence_only(loc, known)
     loc["split"] = loc["unit"].map(known).astype(object)
-    loc.loc[loc["unit_po"] & loc["split"].isna(), "split"] = "train"
+    loc.loc[loc["unit_po"], "split"] = "train"
     open_ = loc[loc["split"].isna()]
     country = loc["country"].fillna("")
     for c, new in open_.groupby(country[open_.index]):
@@ -693,6 +683,50 @@ def admin2_splits(locations: pd.DataFrame, previous: pd.DataFrame | None = None)
         filled = _fill(new.groupby("unit").size().to_dict(), base["split"].value_counts().to_dict())
         loc.loc[new.index, "split"] = new["unit"].map(filled)
     return loc[["id", "unit", "split"]]
+
+
+def _report_moves(con: duckdb.DuckDBPyConnection) -> None:
+    """Log the units and published chips that left val or test, by dataset and old split.
+
+    A chip counts as moved only if its dataset had it in the previous table. A moved unit is
+    logged also when none of its published chips are in this build.
+
+    Warns about each unit that takes chips of other datasets along, with the presence-only
+    datasets that moved it, so a stray chip that moves a large unit is easy to see.
+    """
+    con.execute("""
+        CREATE TEMP VIEW unit_chips AS
+        SELECT a.unit_admin2_v1 AS unit, r.dataset, r.presence_only, p.split_admin2_v1 AS old,
+               coalesce(old IN ('val', 'test') AND a.split_admin2_v1 = 'train', false) AS moved
+        FROM rows r JOIN admin2 a USING (id) LEFT JOIN published p USING (dataset, id)""")
+    for split, units, chips in con.execute("""
+        WITH was AS (SELECT DISTINCT unit, split FROM prev_admin2 WHERE split IN ('val', 'test')),
+             now AS (SELECT DISTINCT unit_admin2_v1 AS unit FROM admin2
+                     WHERE split_admin2_v1 = 'train'),
+             chips AS (SELECT unit, count(*) AS n FROM unit_chips WHERE moved GROUP BY unit)
+        SELECT split, count(*), coalesce(sum(n), 0)::BIGINT
+        FROM was JOIN now USING (unit) LEFT JOIN chips USING (unit)
+        GROUP BY split ORDER BY split""").fetchall():
+        logger.info(f"split_admin2_v1: {units:,} {split} units ({chips:,} chips) moved to train")
+    for dataset, presence_only, split, units, chips in con.execute("""
+        SELECT dataset, presence_only, old, count(DISTINCT unit), count(*) FROM unit_chips
+        WHERE moved GROUP BY ALL ORDER BY ALL""").fetchall():
+        note = "" if presence_only else " (not presence-only)"
+        logger.info(f"  {dataset}{note}: {chips:,} {split} chips in {units:,} units")
+    for unit, split, lost, cause in con.execute("""
+        WITH counts AS (SELECT unit, dataset, presence_only, max(old) FILTER (moved) AS old,
+                               count(*) AS n, count(*) FILTER (moved) AS n_moved
+                        FROM unit_chips GROUP BY ALL)
+        SELECT unit, max(old) FILTER (NOT presence_only),
+               string_agg(format('{} {:,}', dataset, n_moved), ', ' ORDER BY dataset)
+                   FILTER (NOT presence_only AND n_moved > 0) AS lost,
+               string_agg(format('{} {:,}', dataset, n), ', ' ORDER BY dataset)
+                   FILTER (presence_only)
+        FROM counts GROUP BY unit HAVING lost IS NOT NULL ORDER BY unit""").fetchall():
+        logger.warning(
+            f"{split} unit {unit} is now train because of presence-only chips ({cause}); "
+            f"other datasets lose {split} chips there ({lost})"
+        )
 
 
 def _admin2_table(con: duckdb.DuckDBPyConnection, previous: str) -> None:
@@ -711,14 +745,17 @@ def _admin2_table(con: duckdb.DuckDBPyConnection, previous: str) -> None:
             f"the previous table {previous} has no {', '.join(missing)}, so the split would "
             f"start from scratch"
         )
-    prev = con.execute("""
+    con.execute("""
+        CREATE TABLE prev_admin2 AS
         SELECT id, any_value(unit_admin2_v1) AS unit, any_value(split_admin2_v1) AS split
-        FROM published GROUP BY id""").df()
+        FROM published GROUP BY id""")
+    prev = con.execute("SELECT * FROM prev_admin2").df()
     out = admin2_splits(locations, prev)
     con.register(
         "admin2_df", out.rename(columns={"unit": "unit_admin2_v1", "split": "split_admin2_v1"})
     )
     con.execute("CREATE TABLE admin2 AS SELECT * FROM admin2_df")
+    _report_moves(con)
 
 
 def _distinct_ids(con: duckdb.DuckDBPyConnection, datasets: list[str]) -> list[str]:

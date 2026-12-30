@@ -985,12 +985,87 @@ def test_admin2_carried_unit_survives_a_rename() -> None:
     assert out.loc["a00000", "unit"] == "AAA|r|old-name"
 
 
-def test_admin2_refuses_presence_only_in_a_frozen_val_unit() -> None:
+@pytest.mark.parametrize("split", ["val", "test"])
+def test_admin2_presence_only_chip_moves_a_frozen_unit_to_train(split: str) -> None:
     first = chips_table.admin2_splits(locs(BIG))
-    frozen = first[first["split"] == "val"]["unit"].iloc[0]
-    name = frozen.split("|")[2]
-    with pytest.raises(ChipsTableError, match=frozen.replace("|", r"\|")):
-        chips_table.admin2_splits(locs([*BIG, ("x0001", "AAA", "r", name, True)]), first)
+    unit = first[first["split"] == split]["unit"].iloc[0]
+    grown = [*BIG, ("x0001", "AAA", "r", unit.split("|")[2], True)]
+    out = chips_table.admin2_splits(locs(grown), first).set_index("id")
+    assert set(out[out["unit"] == unit]["split"]) == {"train"}
+    before = first.set_index("id")
+    others = before[before["unit"] != unit]
+    assert (out.loc[others.index, "split"] == others["split"]).all(), "no other unit moves"
+    assert (out.loc[before.index, "unit"] == before["unit"]).all()
+
+
+def test_build_moves_frozen_units_with_presence_only_chips_and_reports_them(
+    world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """aa_2021 is frozen in a test and a val unit; presence-only dd_2022 joins the test one."""
+    boot = world.root / "boot.parquet"
+    frozen = world.root / "frozen.parquet"
+    val = f"id = '{AA[2][0]}'"
+    con = duckdb.connect()
+    con.execute(
+        f"COPY (SELECT * REPLACE (if({val}, 'u|v', 'u|t') AS unit_admin2_v1, "
+        f"if({val}, 'val', 'test') AS split_admin2_v1) FROM read_parquet('{boot}') "
+        f"WHERE dataset = 'aa_2021') TO '{frozen}' (FORMAT parquet)"
+    )
+    con.close()
+    monkeypatch.setitem(globals(), "PRESENCE_ONLY", {"dd_2022"})
+    world.write_catalog({"aa_2021": ("zz", "block3x3"), "dd_2022": ("zz", "block3x3")})
+    world.publish_chips("zz", "dd_2022", [(SHARED, "train"), ("ftw-33TUN2020", "train")])
+
+    def admin2_of(path: Path) -> dict[tuple[str, str], str]:
+        rows = duckdb.sql(f"SELECT dataset, id, split_admin2_v1 FROM read_parquet('{path}')")
+        return {(d, i): s for d, i, s in rows.fetchall()}
+
+    with caplog.at_level(logging.INFO):
+        out = world.build(frozen, name="moved")
+    got = admin2_of(out)
+    assert got[("aa_2021", SHARED)] == got[("dd_2022", SHARED)] == "train"
+    assert got[("aa_2021", AA[1][0])] == "train", "the unit moves as a whole"
+    assert got[("aa_2021", AA[2][0])] == "val", "a unit without a presence-only chip stays"
+    before, after = table(frozen), table(out)
+    assert all(after[key] == before[key] for key in before), "the other split columns never move"
+    moves = [r.getMessage() for r in caplog.records if "land cover" not in r.getMessage()]
+    assert moves == [
+        "split_admin2_v1: 1 test units (2 chips) moved to train",
+        "  aa_2021 (not presence-only): 2 test chips in 1 units",
+        "test unit u|t is now train because of presence-only chips (dd_2022 1); "
+        "other datasets lose test chips there (aa_2021 2)",
+    ]
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        assert admin2_of(world.build(out, name="next")) == got
+    assert "train" not in caplog.text, "nothing is left to move in the next build"
+
+
+def test_build_reports_a_moved_unit_without_carried_chips(
+    world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The val unit's only published chip is gone; a new presence-only chip makes it train."""
+    gone, new = AA[2][0], "ftw-33TUN0600"  # in one block, which is the unit without an admin1
+    frozen = world.root / "frozen.parquet"
+    rewrite_previous(
+        world.root / "boot.parquet",
+        frozen,
+        f"* REPLACE (if(id = '{gone}', 'val', 'train') AS split_admin2_v1)",
+    )
+    monkeypatch.setitem(globals(), "PRESENCE_ONLY", {"dd_2022"})
+    world.write_catalog({"aa_2021": ("zz", "block3x3"), "dd_2022": ("zz", "block3x3")})
+    world.publish_chips("zz", "aa_2021", AA[:2])
+    world.publish_chips("zz", "dd_2022", [(new, "train")])
+    with caplog.at_level(logging.INFO):
+        out = world.build(frozen, drop=("bb_2022",), name="moved", drop_chips={"aa_2021": [gone]})
+    rows = duckdb.sql(f"SELECT id, unit_admin2_v1, split_admin2_v1 FROM read_parquet('{out}')")
+    got = {i: (unit, split) for i, unit, split in rows.fetchall()}
+    was = duckdb.sql(f"SELECT unit_admin2_v1 FROM read_parquet('{frozen}') WHERE id = '{gone}'")
+    assert gone not in got
+    assert got[new] == (was.fetchone()[0], "train")
+    moves = [r.getMessage() for r in caplog.records if "split_admin2_v1" in r.getMessage()]
+    assert moves == ["split_admin2_v1: 1 val units (0 chips) moved to train"]
 
 
 def test_build_leaves_no_temp_files(world: World, later: Path) -> None:
