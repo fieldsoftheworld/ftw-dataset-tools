@@ -44,6 +44,7 @@ from ftw_dataset_tools.api.assets import (
     add_raster_bands,
     add_table_columns,
     mask_class_list,
+    share_projection_code,
 )
 from ftw_dataset_tools.api.chip_fields import CHIP_FIELDS_SUFFIX
 from ftw_dataset_tools.api.geo import detect_geometry_column, ensure_spatial_loaded, sql_path
@@ -1222,6 +1223,7 @@ def _create_chip_item(
                 item.add_asset("instance_labels", labels)
                 add_file_info(labels, labels_path, checksum=checksums)
 
+    share_projection_code(item)
     _add_chip_fields(item, chip_dir, checksums=checksums)
 
     # Season children survive a STAC rerun on disk; put their links and imagery

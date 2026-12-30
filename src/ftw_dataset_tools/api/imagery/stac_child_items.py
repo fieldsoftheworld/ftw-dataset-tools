@@ -7,10 +7,12 @@ identical behavior.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pystac
+from pystac.extensions.projection import ProjectionExtension
 
 from ftw_dataset_tools.api.assets import add_file_info, add_raster_bands
 from ftw_dataset_tools.api.imagery.catalog_ops import (
@@ -381,6 +383,18 @@ def _scene_id(child_item: pystac.Item) -> str | None:
     return href.rstrip("/").rsplit("/", 1)[-1] or None
 
 
+# The MGRS tile in a Sentinel-2 scene id: S2B_T33UXP_..., S2B_33UXP_... or S2A_MSIL2A_..._T33UXP_...
+_SCENE_TILE = re.compile(r"_T?(\d{1,2})([C-HJ-NP-X])[A-Z]{2}_")
+
+
+def _scene_crs(scene_id: str) -> str | None:
+    """The UTM CRS of a Sentinel-2 scene: its tile's zone, which may not be the chip's."""
+    match = _SCENE_TILE.search(scene_id)
+    if match is None:
+        return None
+    return f"EPSG:{(32600 if match[2] >= 'N' else 32700) + int(match[1])}"
+
+
 def _attach_visual_asset(
     parent_item: pystac.Item,
     child_item: pystac.Item,
@@ -406,6 +420,11 @@ def _attach_visual_asset(
     scene_id = _scene_id(child_item)
     if scene_id:
         asset.extra_fields["ftw:scene"] = scene_id
+        # A chip near a zone edge can get a scene from the next zone, so the chip item's
+        # proj:code must not be read as the scene's.
+        if crs := _scene_crs(scene_id):
+            asset.extra_fields["proj:code"] = crs
+            ProjectionExtension.add_to(parent_item)
     scene_datetime = child_item.properties.get("datetime")
     if scene_datetime:
         asset.extra_fields["datetime"] = scene_datetime
