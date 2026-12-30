@@ -305,6 +305,9 @@ class ChipsConfig:
     # Per-chip country, first- and second-level unit names from FAO GAUL 2024 on
     # Source Cooperative. Off by default: it reads remote boundaries.
     admin_names: bool = False
+    # Keep only the chips whose centre is in one of these countries (GAUL ISO3 codes, as in
+    # admin0_iso3). Needs admin_names. Optional.
+    countries: list[str] | None = None
     # Per-field mean and std of the AlphaEarth Foundations and OlmoEarth v1.3 embeddings
     # for the dataset's year, written to <name>_field_embeddings.parquet (one row per
     # field, not per chip). Off by default: it reads remote embeddings under every field.
@@ -764,6 +767,7 @@ class DatasetConfig:
             raise ConfigError("stages.chips.land_cover must be true or false")
         if not isinstance(self.stages.chips.admin_names, bool):
             raise ConfigError("stages.chips.admin_names must be true or false")
+        self._validate_countries()
         if not isinstance(self.stages.chips.field_embeddings, bool):
             raise ConfigError("stages.chips.field_embeddings must be true or false")
 
@@ -883,6 +887,22 @@ class DatasetConfig:
             raise ConfigError(
                 "stages.masks.crop_column requires a column name and mask_types: [instance]"
             )
+
+    def _validate_countries(self) -> None:
+        countries = self.stages.chips.countries
+        if countries is None:
+            return
+        if (
+            not isinstance(countries, list)
+            or not countries
+            or not all(isinstance(c, str) and len(c) == 3 for c in countries)
+        ):
+            raise ConfigError(
+                "stages.chips.countries must be a list of ISO 3166-1 alpha-3 codes, "
+                f"such as [ESP] (got {countries!r})"
+            )
+        if not self.stages.chips.admin_names:
+            raise ConfigError("stages.chips.countries needs stages.chips.admin_names: true")
 
     def _validate_background_cells(self) -> None:
         """Background cells are kept whatever their coverage, in wall-to-wall labels only."""

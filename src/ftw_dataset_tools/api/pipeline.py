@@ -971,6 +971,11 @@ def _add_admin_names(ctx: PipelineContext) -> None:
     # the admin2 split place them.
     nearest = ctx.config.stages.chips.background_cells is not None
     admin_names.add_admin_names(ctx.chips_path, nearest=nearest)
+    if countries := ctx.config.stages.chips.countries:
+        try:
+            admin_names.keep_countries(ctx.chips_path, countries)
+        except admin_names.AdminNamesError as err:
+            raise StageInputError(f"stages.chips.countries: {err}") from err
 
 
 def _add_land_cover(ctx: PipelineContext) -> None:

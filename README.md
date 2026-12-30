@@ -208,7 +208,7 @@ reused as-is by every later stage, so a run started with `--from` or `--stage` a
 `stages.chips.land_cover` off is handled: the stac stage drops any stale columns before
 publishing. Other
 chips settings are not — change `min_coverage`, `drop_border_chips`, `border_gap_chips`,
-`grid_file` or the class filter and you must re-run the `chips` stage for the change to
+`countries`, `grid_file` or the class filter and you must re-run the `chips` stage for the change to
 reach the output.
 
 **Building some chips.** `--chip-ids FILE` (one grid id per line, as in the chips file's
@@ -237,6 +237,12 @@ wider gaps are cluster edges. Gaps up to that width, and holes fully enclosed by
 chips such as lakes or towns, are treated as interior. Each chip is measured in its own
 size, so the rule is the same at every latitude. Keep it at 2 or more when `min_chip_area` is on:
 the chips it drops along a UTM zone seam leave a gap of up to two chips.
+
+**Countries.** `countries: [ESP]` keeps only the chips whose centre is in the listed countries
+(ISO 3166-1 alpha-3 codes as in `admin0_iso3`, so it needs `admin_names: true`). A chip that
+touches no country is kept, and a country that no chip is in is an error. Use it for presence-only datasets:
+`ftwd chips-table` puts every district with a presence-only chip in train, so a few chips
+across the border would move a neighbouring country's district out of val or test.
 
 #### Class filter (optional)
 

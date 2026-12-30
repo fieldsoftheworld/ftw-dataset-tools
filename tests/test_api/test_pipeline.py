@@ -2284,6 +2284,29 @@ class TestChipsStageAdminNames:
 
         assert calls == [ctx.chips_path]
 
+    @pytest.mark.parametrize("country", ["ESP", "FRA"])
+    def test_countries_filter_the_named_chips(
+        self, tmp_path: Path, monkeypatch, country: str
+    ) -> None:
+        from ftw_dataset_tools.api import admin_names
+
+        ctx = _admin_ctx(tmp_path, monkeypatch, on=True)
+        ctx.config.stages.chips.countries = [country]
+
+        def name(path: Path, **_kwargs) -> None:
+            gpd.read_parquet(path).assign(admin0_iso3="ESP").to_parquet(path)
+
+        monkeypatch.setattr(admin_names, "add_admin_names", name)
+
+        if country == "ESP":
+            pipeline.stage_chips(ctx)
+        else:
+            with pytest.raises(
+                pipeline.StageInputError, match=r"stages\.chips\.countries: no chip"
+            ):
+                pipeline.stage_chips(ctx)
+        assert len(gpd.read_parquet(ctx.chips_path)) == 1
+
     def test_disabled_drops_stale_columns(self, tmp_path: Path, monkeypatch) -> None:
         from ftw_dataset_tools.api import admin_names
 
