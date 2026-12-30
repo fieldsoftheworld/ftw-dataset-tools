@@ -686,19 +686,27 @@ def admin2_splits(locations: pd.DataFrame, previous: pd.DataFrame | None = None)
 
 
 def _report_moves(con: duckdb.DuckDBPyConnection) -> None:
-    """Log the units and chips that left val or test, by dataset and old split.
+    """Log the units and published chips that left val or test, by dataset and old split.
+
+    A chip counts as moved only if its dataset had it in the previous table. A moved unit is
+    logged also when none of its published chips are in this build.
 
     Warns about each unit that takes chips of other datasets along, with the presence-only
     datasets that moved it, so a stray chip that moves a large unit is easy to see.
     """
     con.execute("""
         CREATE TEMP VIEW unit_chips AS
-        SELECT a.unit_admin2_v1 AS unit, r.dataset, r.presence_only, p.split AS old,
-               coalesce(p.split IN ('val', 'test') AND a.split_admin2_v1 = 'train', false) AS moved
-        FROM rows r JOIN admin2 a USING (id) LEFT JOIN prev_admin2 p USING (id)""")
+        SELECT a.unit_admin2_v1 AS unit, r.dataset, r.presence_only, p.split_admin2_v1 AS old,
+               coalesce(old IN ('val', 'test') AND a.split_admin2_v1 = 'train', false) AS moved
+        FROM rows r JOIN admin2 a USING (id) LEFT JOIN published p USING (dataset, id)""")
     for split, units, chips in con.execute("""
-        SELECT old, count(DISTINCT unit), count(*) FROM unit_chips
-        WHERE moved GROUP BY ALL ORDER BY ALL""").fetchall():
+        WITH was AS (SELECT DISTINCT unit, split FROM prev_admin2 WHERE split IN ('val', 'test')),
+             now AS (SELECT DISTINCT unit_admin2_v1 AS unit FROM admin2
+                     WHERE split_admin2_v1 = 'train'),
+             chips AS (SELECT unit, count(*) AS n FROM unit_chips WHERE moved GROUP BY unit)
+        SELECT split, count(*), coalesce(sum(n), 0)::BIGINT
+        FROM was JOIN now USING (unit) LEFT JOIN chips USING (unit)
+        GROUP BY split ORDER BY split""").fetchall():
         logger.info(f"split_admin2_v1: {units:,} {split} units ({chips:,} chips) moved to train")
     for dataset, presence_only, split, units, chips in con.execute("""
         SELECT dataset, presence_only, old, count(DISTINCT unit), count(*) FROM unit_chips
