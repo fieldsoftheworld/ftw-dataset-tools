@@ -1062,7 +1062,7 @@ def _hidden_fields_note(stats: dict) -> str | None:
     return (
         f"{count:,} {fields} left out of the masks, boundary lines, per-chip outlines and "
         f"chip statistics because at least {share:.0%} of {each} lies under fields drawn over "
-        "it in the instance mask (duplicate or nested polygons the mask can't show). The "
+        "it in the instance mask (duplicates, or fields covered by smaller ones). The "
         f"full fields table (`fields`) still has {them}."
     )
 

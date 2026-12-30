@@ -143,7 +143,7 @@ class TestCollectStats:
         line = (
             "1 field was left out of the masks, boundary lines, per-chip outlines and chip "
             "statistics because at least 95% of it lies under fields drawn over it in the "
-            "instance mask (duplicate or nested polygons the mask can't show). The full fields "
+            "instance mask (duplicates, or fields covered by smaller ones). The full fields "
             "table (`fields`) still has it."
         )
         assert line in render_agents({"title": "T", "links": []}, stats, [])
