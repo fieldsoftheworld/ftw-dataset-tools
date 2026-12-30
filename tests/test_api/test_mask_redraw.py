@@ -255,11 +255,26 @@ def test_unknown_pixels_under_dropped_fields_are_guessed_without_the_extent(
     assert set(np.unique(b)) == {0, 1, 3}
     assert 0 < (a != b).sum() < guessed
 
-    # A chip the item puts wholly inside the extent needs no guess.
-    item = {"properties": {"ftw:label_extent_pct": 100.0}}
+    # The item's percentage is rounded: unknown pixels that show overrule its 100.
+    _set_extent_pct(built, 100.0)
+    still = redraw_masks(built.chip, field_filter=wanted, suffix="r")
+    assert still.chips[0].unknown_guessed == guessed
+
+
+def _set_extent_pct(built: _Built, value: float | None) -> None:
+    item = {"properties": {"ftw:label_extent_pct": value}}
     (built.chip / f"{CHIP}.json").write_text(json.dumps(item))
-    inside = redraw_masks(built.chip, field_filter=wanted, suffix="i")
-    assert inside.chips[0].unknown_guessed == 0
+
+
+def test_a_chip_wholly_inside_the_extent_needs_no_guess(tmp_path: Path) -> None:
+    around = box(X0 - 500, Y0 - 500, X0 + 1500, Y0 + 1500)
+    built = _build(tmp_path / "a", _fields(), extent=around)
+    wanted = FieldFilter(exclude_crops=("wheat", "ditch"))
+
+    _set_extent_pct(built, None)
+    assert redraw_masks(built.chip, field_filter=wanted).chips[0].unknown_guessed > 0
+    _set_extent_pct(built, 100.0)
+    assert redraw_masks(built.chip, field_filter=wanted).chips[0].unknown_guessed == 0
 
 
 def test_another_label_extent_file_is_refused(tmp_path: Path) -> None:
@@ -327,6 +342,73 @@ def test_width_is_the_strips_own_and_a_long_cut_is_kept(tmp_path: Path) -> None:
     assert not np.isin(drawn, [1, 2]).any()
 
 
+def test_fields_without_an_area_are_kept_and_counted(tmp_path: Path) -> None:
+    fields = _fields()
+    fields["metrics:area"] = float("nan")
+    built = _build(tmp_path / "a", fields)
+
+    result = redraw_masks(built.chip, field_filter=FieldFilter(min_area=100))
+
+    chip = result.chips[0]
+    assert (chip.dropped, chip.unmeasured, chip.no_area) == (0, 0, chip.fields)
+    assert any("have no metrics:area" in line for line in result.summary_lines())
+
+
+def test_the_whole_fields_numbers_settle_a_cut_fields_width(tmp_path: Path) -> None:
+    shapes = [
+        _rect(980, 100, 300, 300),  # wide; 18.7 m shows
+        _rect(980, 500, 300, 6),  # narrow
+        Polygon(  # wide; a corner shows whose open outline is longer than its cut
+            [(X0 + 996, Y0 + 700), (X0 + 1200, Y0 + 690), (X0 + 1200, Y0 + 710)]
+        ),
+    ]
+    fields = gpd.GeoDataFrame({"id": ["1", "2", "3"]}, geometry=shapes, crs=UTM)
+    fields["metrics:area"] = fields.area
+    fields["metrics:perimeter"] = fields.length
+    built = _build(tmp_path / "a", fields)
+    width = 2 * fields.area / fields.length
+    assert (width < 9).tolist() == [False, True, False]
+
+    chip = redraw_masks(built.chip, field_filter=FieldFilter(min_width=9)).chips[0]
+
+    assert (chip.fields, chip.dropped, chip.unmeasured) == (3, 1, 0)
+
+
+def test_a_field_cut_twice_is_judged_by_both_cuts(tmp_path: Path) -> None:
+    # Two slivers of one field: each cut is under half the outline that shows, both aren't.
+    notched = _rect(990, 100, 300, 100) - _rect(980, 130, 100, 40)
+    fields = gpd.GeoDataFrame({"id": ["1"]}, geometry=[notched], crs=UTM)
+    fields["metrics:area"] = fields.area
+    built = _build(tmp_path / "a", fields)
+
+    chip = redraw_masks(built.chip, field_filter=FieldFilter(min_width=15)).chips[0]
+
+    assert (chip.dropped, chip.unmeasured) == (0, 1)
+
+
+def test_fields_sharing_an_id_keep_their_paint_order(tmp_path: Path) -> None:
+    shapes = [_rect(100, 100, 400, 400), _rect(200, 200, 300, 300), _rect(300, 300, 100, 100)]
+    fields = gpd.GeoDataFrame({"id": ["7", "8", "7"]}, geometry=shapes, crs=UTM)
+    fields["metrics:area"] = fields.area
+    built = _build(tmp_path / "a", fields)
+
+    redraw_masks(built.chip, mask_types=[MaskType.INSTANCE])
+
+    original = _read(built.chip / f"{CHIP}_instance.tif")[0]
+    assert len(np.unique(original)) == 4
+    assert np.array_equal(original, _read(built.chip / f"{CHIP}_instance_redrawn.tif")[0])
+
+
+def test_overwriting_with_a_crop_no_field_has_is_refused(tmp_path: Path) -> None:
+    built = _build(tmp_path / "a", _fields())
+    before = {p.name: p.read_bytes() for p in built.chip.iterdir()}
+
+    with pytest.raises(RedrawError, match="no outline has crop weat"):
+        redraw_masks(built.root, field_filter=FieldFilter(include_crops=("weat",)), overwrite=True)
+
+    assert {p.name: p.read_bytes() for p in built.chip.iterdir()} == before
+
+
 def test_a_chip_left_without_fields_is_empty(tmp_path: Path) -> None:
     built = _build(tmp_path / "a", _fields(split=True))
     result = redraw_masks(built.chip, field_filter=FieldFilter(min_area=1e9))
@@ -375,7 +457,9 @@ def test_what_a_chip_cannot_give_is_reported(tmp_path: Path) -> None:
         redraw_masks(tmp_path)
     built = _build(tmp_path / "a", _fields())
     column = FieldFilter(crop_column="hcat:code", include_crops=("1",))
-    assert "hcat:code" in redraw_masks(built.chip, field_filter=column).chips[0].error
+    missing = redraw_masks(built.chip, field_filter=column)
+    assert "hcat:code" in missing.chips[0].error
+    assert missing.unmatched_crops == []  # nothing was looked at
     assert "must divide" in redraw_masks(built.chip, resolution=3).chips[0].error
     typo = redraw_masks(built.chip, field_filter=FieldFilter(exclude_crops=("weat",)))
     assert typo.unmatched_crops == ["weat"]

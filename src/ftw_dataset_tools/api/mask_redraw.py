@@ -27,6 +27,7 @@ from __future__ import annotations
 import functools
 import json
 import math
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,6 +60,7 @@ if TYPE_CHECKING:
     from rasterio.crs import CRS
 
 AREA_COLUMN = "metrics:area"
+PERIMETER_COLUMN = "metrics:perimeter"
 DEFAULT_SUFFIX = "redrawn"
 # Marks pixels nothing was burned on; no mask class takes it.
 _BARE = 255
@@ -73,7 +75,8 @@ _MIN_CUT_M = 1e-3
 
 #: What a run reports about each count of ChipRedraw that isn't zero.
 _NOTES = {
-    "unmeasured": "outline(s) kept because the chip edge cuts them and hides their size",
+    "unmeasured": "outline(s) kept because the chip edge cuts them and hides their width",
+    "no_area": f"outline(s) kept because they have no {AREA_COLUMN}",
     "order_unsure": "overlapping outline(s) cut by the chip edge have no usable "
     f"{AREA_COLUMN}, so which one is on top may differ from the original",
     "unknown_guessed": "pixel(s) under fields or lines took background or unknown from "
@@ -133,7 +136,8 @@ class ChipRedraw:
     written: list[Path] = field(default_factory=list)
     fields: int = 0
     dropped: int = 0
-    unmeasured: int = 0  # kept: the cut outline doesn't tell whether they pass the filter
+    unmeasured: int = 0  # kept: the cut outline doesn't tell whether they are too narrow
+    no_area: int = 0  # kept: no area to filter by
     order_unsure: int = 0  # overlapping cut fields without a usable whole area
     unknown_guessed: int = 0  # pixels whose background/unknown value is a guess
     labels_assumed: int = 0  # 1: nothing says whether the labels are complete; taken as such
@@ -186,7 +190,7 @@ class _Outlines:
     columns: dict[str, list]
     id_col: str | None
     area: np.ndarray  # m2, visible
-    width: np.ndarray  # m, over the boundary that isn't the chip's edge
+    width: np.ndarray  # m, of the whole field if known, else without the chip's edge
     hidden: np.ndarray  # the edge cuts off too much to tell the field's width
     whole: np.ndarray  # of the whole field, in the fields file's units; visible where unsure
     unsure: np.ndarray
@@ -211,14 +215,6 @@ def _to_metres(chip: str, crs: CRS, bounds: tuple) -> Callable | None:
     return reprojector(crs, utm_crs_for_cell(chip, transform_bounds(crs, "EPSG:4326", *bounds)))
 
 
-def _longest_run(edges: np.ndarray) -> np.ndarray:
-    """The longest unbroken line of each geometry."""
-    parts, owner = shapely.get_parts(shapely.line_merge(edges), return_index=True)
-    longest = np.zeros(len(edges))
-    np.maximum.at(longest, owner, shapely.length(parts))
-    return longest
-
-
 def _read_outlines(chip_dir: Path, originals: _Originals) -> _Outlines:
     grid = originals.grid
     path = chip_fields_path(chip_dir)
@@ -238,7 +234,7 @@ def _read_outlines(chip_dir: Path, originals: _Originals) -> _Outlines:
     to_metres = _to_metres(chip_dir.name, grid.crs, grid.bounds)
     area = shapely.area(_metric(shapes, to_metres))
     length = shapely.length(_metric(lines, to_metres))
-    edge = _longest_run(_metric(shapely.difference(rings, inner), to_metres))
+    edge = shapely.length(_metric(shapely.difference(rings, inner), to_metres))
     edge[edge < _MIN_CUT_M] = 0.0
     width = np.divide(2 * area, length, out=np.full(len(area), np.inf), where=length > 0)
     metric = np.array([_number(v) for v in columns.get(AREA_COLUMN, [None] * len(area))])
@@ -249,6 +245,11 @@ def _read_outlines(chip_dir: Path, originals: _Originals) -> _Outlines:
     # A strip crosses the edge over its width, less than the length it shows (half its open
     # outline). A longer cut is a sliver of a field that goes on beyond the chip.
     hidden = edge > length / 2
+    # The whole field's own numbers, where the file has them, settle a cut field's width.
+    around = np.array([_number(v) for v in columns.get(PERIMETER_COLUMN, [None] * len(area))])
+    known = cut & usable & (around > 0)
+    width = np.where(known, 2 * metric / np.where(known, around, 1), width)
+    hidden &= ~known
     id_col = next((c for c in masks.ID_COLUMNS if c in columns), None)
     found = _Outlines(shapes, lines, columns, id_col, area, width, hidden, whole, cut & ~usable)
     order = _paint_order(found)
@@ -302,7 +303,10 @@ def _as_numbered(order: np.ndarray, outlines: _Outlines, originals: _Originals) 
     for piece in pieces:
         first.setdefault(str(piece["field_id"]), piece["instance_value"])
     ids = outlines.columns[outlines.id_col]
-    slots = [k for k, row in enumerate(order) if str(ids[row]) in first]
+    count = Counter(map(str, ids))  # the lookup can't tell fields sharing an id apart
+    slots = [
+        k for k, row in enumerate(order) if str(ids[row]) in first and count[str(ids[row])] == 1
+    ]
     order = order.copy()
     order[slots] = sorted(order[slots], key=lambda row: first[str(ids[row])])
     return order
@@ -341,19 +345,19 @@ def _keep_crops(outlines: _Outlines, wanted: FieldFilter) -> np.ndarray:
     return np.array([crop not in wanted.exclude_crops for crop in crops], dtype=bool)
 
 
-def _select(outlines: _Outlines, wanted: FieldFilter) -> tuple[np.ndarray, np.ndarray]:
-    """Which outlines the filter keeps, and which of those it could not measure."""
+def _select(outlines: _Outlines, wanted: FieldFilter) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Which outlines the filter keeps, and which of those have no known width or no area."""
     keep = _keep_crops(outlines, wanted)
-    unmeasured = np.zeros(len(keep), dtype=bool)
+    unmeasured, no_area = np.zeros((2, len(keep)), dtype=bool)
     if wanted.min_area is not None:
         metric = np.array([_number(v) for v in outlines.columns[AREA_COLUMN]])
-        unmeasured |= np.isnan(metric)
+        no_area = np.isnan(metric)
         keep &= ~(metric < wanted.min_area)
     if wanted.min_width is not None:
         narrow = outlines.width < wanted.min_width
-        unmeasured |= narrow & outlines.hidden
+        unmeasured = narrow & outlines.hidden
         keep &= ~(narrow & ~outlines.hidden)
-    return keep, keep & unmeasured
+    return keep, keep & unmeasured, keep & no_area
 
 
 def _check_columns(outlines: _Outlines, wanted: FieldFilter) -> None:
@@ -517,7 +521,7 @@ def _inside_extent(chip_dir: Path) -> bool:
     if not path.is_file():
         return False
     item = json.loads(path.read_text(encoding="utf-8"))
-    return item.get("properties", {}).get("ftw:label_extent_pct", 0) >= 100
+    return (item.get("properties", {}).get("ftw:label_extent_pct") or 0) >= 100
 
 
 def _blank_from_masks(originals: _Originals, outlines: _Outlines, chip_dir: Path, n: int) -> _Blank:
@@ -527,8 +531,9 @@ def _blank_from_masks(originals: _Originals, outlines: _Outlines, chip_dir: Path
     bare = _bare(outlines, originals.grid, originals.boundary_width)
     unknown = originals.unknown()
     certain = bare
-    if _inside_extent(chip_dir):
-        unknown, certain = unknown & bare, np.ones_like(bare)
+    # The percentage is rounded, so an unknown pixel that shows overrules it.
+    if _inside_extent(chip_dir) and not (unknown & bare).any():
+        unknown, certain = np.zeros_like(bare), np.ones_like(bare)
     elif bare.any():
         nearest = ndimage.distance_transform_edt(~bare, return_distances=False, return_indices=True)
         unknown = unknown[tuple(nearest)]
@@ -642,7 +647,7 @@ def _redraw_chip(chip_dir: Path, options: _Options) -> ChipRedraw:
     outlines = _read_outlines(chip_dir, originals)
     wanted = options.field_filter
     _check_columns(outlines, wanted)
-    keep, unmeasured = _select(outlines, wanted)
+    keep, unmeasured, no_area = _select(outlines, wanted)
     kept = outlines.take(np.flatnonzero(keep))
     grid, n = originals.grid.finer(options.resolution)
     width = originals.boundary_width
@@ -670,6 +675,7 @@ def _redraw_chip(chip_dir: Path, options: _Options) -> ChipRedraw:
         fields=len(keep),
         dropped=int((~keep).sum()),
         unmeasured=int(unmeasured.sum()),
+        no_area=int(no_area.sum()),
         crops=_crops_seen(outlines, wanted),
     )
     complete = fingerprint is None and background == 0
@@ -724,6 +730,17 @@ def _chip_dirs(path: Path) -> list[Path]:
     return found
 
 
+def _any_crop(chips: list[Path], wanted: FieldFilter) -> bool:
+    """Whether any outline of the chips has a crop to include."""
+    for chip_dir in chips:
+        path = chip_fields_path(chip_dir)
+        if path.is_file() and wanted.crop_column in pq.read_schema(path).names:
+            crops = pq.read_table(path, columns=[wanted.crop_column]).column(0).unique().to_pylist()
+            if any(_crop(value) in wanted.include_crops for value in crops):
+                return True
+    return False
+
+
 def _attempt(chip_dir: Path, options: _Options) -> ChipRedraw:
     try:
         return _redraw_chip(chip_dir, options)
@@ -761,7 +778,8 @@ def redraw_masks(
         workers: Worker processes (default: CPU count, capped at 8).
 
     Raises:
-        RedrawError: If the options conflict or ``path`` holds no chips. A chip that fails is
+        RedrawError: If the options conflict, ``path`` holds no chips, or ``overwrite`` would
+            empty every mask because no field has a crop to include. A chip that fails is
             reported in the result instead.
         LabelExtentError: If the label extent file can't be used.
     """
@@ -784,6 +802,11 @@ def redraw_masks(
         overwrite=overwrite,
         label_extent=load_label_extent(label_extent_file) if label_extent_file else None,
     )
+    if overwrite and wanted.include_crops and not _any_crop(chips, wanted):
+        raise RedrawError(
+            f"no outline has crop {', '.join(wanted.include_crops)}; overwriting would empty "
+            "every mask"
+        )
     result = RedrawResult()
     for chip in _run(chips, options, workers or masks._default_num_workers()):
         result.chips.append(chip)
@@ -791,7 +814,8 @@ def redraw_masks(
             on_progress(len(result.chips), len(chips))
     seen = frozenset().union(*(chip.crops for chip in result.chips))
     asked = {*wanted.include_crops, *wanted.exclude_crops}
-    result.unmatched_crops = sorted(asked - seen)
+    if len(result.failed) < len(chips):
+        result.unmatched_crops = sorted(asked - seen)
     return result
 
 

@@ -1067,12 +1067,12 @@ ftwd redraw-masks nl_2023/ --mask-type instance --resolution 1.25 -o nl_2023_fin
 
 **Options:**
 - `--min-area` - Drop fields whose `metrics:area` (the whole field's, in m²) is lower. Fields without it stay
-- `--min-width` - Drop fields narrower than this many metres, as twice the area over the perimeter (like `stages.masks.min_field_width`). A field the chip edge cuts is judged by the part in the chip, and stays when too little of it shows
+- `--min-width` - Drop fields narrower than this many metres, as twice the area over the perimeter (like `stages.masks.min_field_width`). A field the chip edge cuts is judged by its `metrics:area` and `metrics:perimeter`; without them by the part in the chip, and it stays when too little of that shows
 - `--include-crop` / `--exclude-crop` - Keep only, or drop, these values of `--crop-column` (default: `crop:code`); repeatable
 - `--mask-type` - Masks to draw; repeatable (default: the ones the chip has)
 - `--resolution` - Finer pixel size in metres; must divide the masks' own
 - `-o, --output-dir` - Write here instead of beside the originals as `{item_id}_{mask_type}_redrawn.tif` (`--suffix`)
-- `--overwrite` - Replace the originals. STAC items (sizes, checksums) and overlays aren't updated
+- `--overwrite` - Replace the originals. STAC items (sizes, checksums) and overlays aren't updated. Refused when no field has an `--include-crop`
 - `--label-extent` - The dataset's label extent file (see below)
 - `--workers` - Number of parallel workers (default: CPU count, capped at 8)
 
