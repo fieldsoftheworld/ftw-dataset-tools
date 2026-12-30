@@ -374,6 +374,15 @@ def test_the_whole_fields_numbers_settle_a_cut_fields_width(tmp_path: Path) -> N
     assert (chip.fields, chip.dropped, chip.unmeasured) == (3, 1, 0)
 
 
+def test_a_perimeter_in_another_unit_is_ignored(tmp_path: Path) -> None:
+    fields = gpd.GeoDataFrame({"id": ["1"]}, geometry=[_rect(300, -50, 4, 300)], crs=UTM)
+    fields["metrics:area"] = fields.area
+    fields["metrics:perimeter"] = fields.length / 1000
+    built = _build(tmp_path / "a", fields)
+
+    assert redraw_masks(built.chip, field_filter=FieldFilter(min_width=9)).chips[0].dropped == 1
+
+
 def test_a_field_cut_twice_is_judged_by_both_cuts(tmp_path: Path) -> None:
     # Two slivers of one field: each cut is under half the outline that shows, both aren't.
     notched = _rect(990, 100, 300, 100) - _rect(980, 130, 100, 40)
@@ -406,7 +415,14 @@ def test_overwriting_with_a_crop_no_field_has_is_refused(tmp_path: Path) -> None
     with pytest.raises(RedrawError, match="no outline has crop weat"):
         redraw_masks(built.root, field_filter=FieldFilter(include_crops=("weat",)), overwrite=True)
 
+    # Without the column, or outlines that can be read, each chip says so itself.
+    column = FieldFilter(crop_column="nope", include_crops=("1",))
+    result = redraw_masks(built.root, field_filter=column, overwrite=True)
+    assert "no column nope" in result.chips[0].error
     assert {p.name: p.read_bytes() for p in built.chip.iterdir()} == before
+    chip_fields_path(built.chip).write_bytes(b"broken")
+    wheat = FieldFilter(include_crops=("wheat",))
+    assert redraw_masks(built.root, field_filter=wheat, overwrite=True).failed
 
 
 def test_a_chip_left_without_fields_is_empty(tmp_path: Path) -> None:

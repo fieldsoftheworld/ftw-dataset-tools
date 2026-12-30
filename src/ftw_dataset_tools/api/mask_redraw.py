@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 import rasterio
 import shapely
@@ -247,7 +248,8 @@ def _read_outlines(chip_dir: Path, originals: _Originals) -> _Outlines:
     hidden = edge > length / 2
     # The whole field's own numbers, where the file has them, settle a cut field's width.
     around = np.array([_number(v) for v in columns.get(PERIMETER_COLUMN, [None] * len(area))])
-    known = cut & usable & (around > 0)
+    # A perimeter shorter than the part that shows is in another unit, or wrong.
+    known = cut & usable & (around >= _AREA_SLACK * length) & (around > 0)
     width = np.where(known, 2 * metric / np.where(known, around, 1), width)
     hidden &= ~known
     id_col = next((c for c in masks.ID_COLUMNS if c in columns), None)
@@ -731,14 +733,21 @@ def _chip_dirs(path: Path) -> list[Path]:
 
 
 def _any_crop(chips: list[Path], wanted: FieldFilter) -> bool:
-    """Whether any outline of the chips has a crop to include."""
+    """Whether any outline of the chips has a crop to include.
+
+    Also true when no chip has crops to read: each then fails on its own, unchanged.
+    """
+    read = False
     for chip_dir in chips:
-        path = chip_fields_path(chip_dir)
-        if path.is_file() and wanted.crop_column in pq.read_schema(path).names:
-            crops = pq.read_table(path, columns=[wanted.crop_column]).column(0).unique().to_pylist()
-            if any(_crop(value) in wanted.include_crops for value in crops):
-                return True
-    return False
+        try:
+            table = pq.read_table(chip_fields_path(chip_dir), columns=[wanted.crop_column])
+            crops = table.column(wanted.crop_column).unique().to_pylist()
+        except (OSError, KeyError, pa.ArrowException):
+            continue
+        read = True
+        if any(_crop(value) in wanted.include_crops for value in crops):
+            return True
+    return not read
 
 
 def _attempt(chip_dir: Path, options: _Options) -> ChipRedraw:
