@@ -455,8 +455,22 @@ class TestConcurrentDatasets:
         assert result.datasets_resumed == len(left)
         assert out.read_bytes() == whole.read_bytes()
 
+    def test_a_part_that_cannot_be_written_logs_once(
+        self, tmp_path: Path, aef: str, monkeypatch, caplog
+    ) -> None:
+        def full(*_args):
+            raise OSError("No space left on device")
+
+        monkeypatch.setattr(ce, "_write_part", full)
+        path = chips(tmp_path, [("far_2022", "c0", chip_box(20_000, 1000))])
+        with pytest.raises(OSError, match="No space left"):
+            chips_embeddings(path, tmp_path / "o.parquet", index=aef, workers=1)
+
+        assert caplog.text.count("have no AEF tile") == 1
+        assert caplog.text.count("far_2022 failed: No space left on device") == 1
+
     def test_a_dataset_that_cannot_be_loaded_stops_the_run(
-        self, tmp_path: Path, aef: str, monkeypatch
+        self, tmp_path: Path, aef: str, monkeypatch, caplog
     ) -> None:
         """The datasets whose tasks are already running are still written."""
         real, real_task, running = ce._load, ce._run_task, threading.Semaphore(0)
@@ -480,6 +494,7 @@ class TestConcurrentDatasets:
 
         left = sorted(p.name for p in ce.parts_dir_for(out).iterdir())
         assert left == ["d00_2022.parquet", "d01_2022.parquet"]
+        assert "d02_2022 failed: broken" in caplog.text
 
     def test_progress_counts_every_chip_once(self, tmp_path: Path, aef: str) -> None:
         seen = []
@@ -535,8 +550,17 @@ class TestBlockCache:
         assert limits(4)[0] == {4 * 1024**3}
         assert "more than once" not in caplog.text
         assert limits(64)[0] == {4 * 1024**3}
-        assert "64 workers need more block cache" in caplog.text
-        assert "4 would not" in caplog.text
+        assert "The block cache for 64 worker(s)" in caplog.text
+        assert "4 would have enough" in caplog.text
+
+    def test_no_number_of_workers_is_suggested_when_none_fits(
+        self, limits, monkeypatch, caplog
+    ) -> None:
+        monkeypatch.setattr(ce, "available_memory", lambda: 1024**3)
+
+        assert limits(1)[0] == {1024**3 // 2}
+        assert "more than once" in caplog.text
+        assert "would have enough" not in caplog.text
 
     def test_gdal_cachemax_in_the_environment_wins(self, limits, monkeypatch) -> None:
         monkeypatch.setenv("GDAL_CACHEMAX", "123")

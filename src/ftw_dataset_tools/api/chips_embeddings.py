@@ -404,9 +404,17 @@ class _Job:
     logs: list = field(default_factory=list)
 
     def replay_logs(self) -> None:
-        """Emit what loading and the tasks logged, in task order."""
+        """Emit what loading and the tasks logged, in task order, once."""
         for logs in (self.logs, *(task.logs for task in self.tasks)):
             replay(logs)
+            logs.clear()
+
+    def fail(self, err: Exception) -> None:
+        """Log the dataset's first error, after its logs."""
+        if not self.failed:
+            self.failed = True
+            self.replay_logs()
+            logger.error(f"{self.dataset} failed: {err}")
 
 
 def _load(con: duckdb.DuckDBPyConnection, job: _Job) -> _Job:
@@ -450,9 +458,10 @@ def _block_cache(workers: int) -> AbstractContextManager:
     memory = available_memory()
     if memory is not None and size > memory // 2:
         size = memory // 2
+        enough = size // BLOCK_CACHE_PER_WORKER
         logger.warning(
-            f"{workers} workers need more block cache than half of the memory, so COG blocks may "
-            f"be read more than once; {max(size // BLOCK_CACHE_PER_WORKER, 1)} would not"
+            f"The block cache for {workers} worker(s) is more than half of the memory, so COG "
+            f"blocks may be read more than once{f'; {enough} would have enough' if enough else ''}"
         )
     logger.info(f"GDAL block cache: at most {size / 1024**3:.1f} GB for {workers} workers")
     return rasterio.Env(GDAL_CACHEMAX=size)
@@ -489,7 +498,11 @@ class _Runner:
         """Submit every task, waiting for room; stops at the first error."""
         for job in jobs:
             if not job.tasks:
-                self._finish(job)
+                try:
+                    self._finish(job)
+                except Exception as err:
+                    job.fail(err)
+                    raise
             for task in job.tasks:
                 if len(self._pending) >= self._limit:
                     self._settle(wait(self._pending, return_when=FIRST_COMPLETED).done)
@@ -509,10 +522,7 @@ class _Runner:
                     self._finish(job)
             except Exception as err:
                 self._errors.append(err)
-                if not job.failed:
-                    job.failed = True
-                    job.replay_logs()
-                    logger.error(f"{job.dataset} failed: {err}")
+                job.fail(err)
 
 
 # ---- parts -----------------------------------------------------------------
@@ -718,7 +728,13 @@ def _run_datasets(
 
     def loaded() -> Iterator[_Job]:
         while todo:  # popped, so a finished dataset's rows are freed
-            yield _load(con, todo.pop(0))
+            job = todo.pop(0)
+            try:
+                _load(con, job)
+            except Exception as err:
+                job.fail(err)
+                raise
+            yield job
 
     parts, resumed = [job.part for job in jobs], len(jobs) - len(todo)
     del jobs
