@@ -311,6 +311,11 @@ the `masks` and `stac` stages refuse a chips file built from another extent or n
 Semantic masks built with an extent carry the same sha256 in an `FTW_LABEL_EXTENT` GeoTIFF
 tag, so `skip_existing` rebuilds any whose extent differs from the current one.
 
+Instance masks record the order overlapping fields are burned in as an `FTW_PAINT_ORDER` tag,
+and a `{name}_fields_filtered.parquet` written with `drop_hidden_fields` records it too. When a
+version of ftwd changes that order, `skip_existing` rebuilds the older masks, and the `chips`,
+`boundaries` and `masks` stages refuse the older filtered fields: rerun from the `filter` stage.
+
 See [`configs/examples/config.yaml`](configs/examples/config.yaml) for a fully documented config.
 A minimal config:
 

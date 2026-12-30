@@ -483,9 +483,6 @@ def _bbox_prefilter(
 # but a group or two (0.06 s instead of 4 s a chip on France's 7.7M lines).
 _SORTED_ROW_GROUP = 30_000
 
-# Column of a sorted copy holding each row's position in the file it was copied from.
-_SOURCE_ROW_COL = "__ftwd_source_row"
-
 # Folder in the masks output dir that holds a run's sorted copies.
 _SORTED_DIR_PREFIX = ".sorted-inputs-"
 
@@ -497,9 +494,8 @@ def _spatially_sorted_copy(
 
     Earlier stages write rows in no spatial order, so every row group can span the
     whole dataset; the bbox prefilter then skips nothing and each chip's query decodes
-    the file. The copy adds ``_SOURCE_ROW_COL`` so queries can restore the original
-    order, and keeps the source's ``geo`` metadata (CRS, bbox covering). None when the
-    file has no trusted bbox column, no rows or a non-finite extent, the copy fails, or
+    the file. The copy keeps the source's ``geo`` metadata (CRS, bbox covering). None when
+    the file has no trusted bbox column, no rows or a non-finite extent, the copy fails, or
     its bbox column isn't trusted either: the caller then keeps the original.
     """
     sides = _cached_bbox_covering(path, geom_col)
@@ -527,7 +523,7 @@ def _write_sorted_copy(path: Path, sides: dict[str, str], dest: Path, memory_lim
         conn.execute(f"SET memory_limit = '{memory_limit_mb}MB'")
         conn.execute(f"SET temp_directory = '{sql_path(dest.parent)}'")
         ensure_spatial_loaded(conn)
-        source = f"read_parquet('{sql_path(path)}', file_row_number = true)"
+        source = f"read_parquet('{sql_path(path)}')"
         extent = conn.execute(
             f"SELECT min({sides['xmin']}), min({sides['ymin']}), "
             f"max({sides['xmax']}), max({sides['ymax']}) FROM {source}"
@@ -539,7 +535,7 @@ def _write_sorted_copy(path: Path, sides: dict[str, str], dest: Path, memory_lim
         )
         conn.execute(f"""
             COPY (
-                SELECT * EXCLUDE (file_row_number), file_row_number AS "{_SOURCE_ROW_COL}"
+                SELECT *
                 FROM {source}
                 ORDER BY ST_Hilbert(
                     ({sides["xmin"]} + {sides["xmax"]}) / 2,
@@ -559,7 +555,8 @@ def _with_sorted_inputs(
     """The tasks, reading Hilbert-sorted copies of their fields and lines in ``tmp_dir``.
 
     Every task shares the same two files. The order of the lines doesn't matter (they
-    are all burned with one value), so only the fields' copy is read in source order.
+    are all burned with one value), and the order of the fields is rebuilt by
+    ``instance_paint_order`` in every query, so the sort doesn't change any mask.
     """
     if not work_items:
         return work_items
@@ -573,7 +570,7 @@ def _with_sorted_inputs(
         memory_limit_mb,
     )
     if fields is not None:
-        changes.update(boundaries_path=str(fields), boundaries_order_col=_SOURCE_ROW_COL)
+        changes.update(boundaries_path=str(fields))
     lines = _spatially_sorted_copy(
         Path(first.boundary_lines_path),
         first.boundary_lines_geom_col,
@@ -615,12 +612,11 @@ def _get_geometries_in_bounds(
     bounds: tuple[float, float, float, float],
     id_col: str | None = None,
     crop_column: str | None = None,
-    order_col: str | None = None,
 ) -> list[tuple]:
     """Get geometries from a parquet file that intersect the given bounds.
 
-    ``order_col`` names a column holding each row's position in the file the rows
-    were copied from (see ``_spatially_sorted_copy``); rows come back in that order.
+    With ``id_col`` or ``crop_column`` (the instance mask) rows come back in
+    :func:`instance_paint_order`.
     """
     minx, miny, maxx, maxy = bounds
 
@@ -645,30 +641,52 @@ def _get_geometries_in_bounds(
         )
     """
 
-    # Without a crop column rows keep the file's order (DuckDB preserves it), or the
-    # original file's for a sorted copy: where fields overlap the later row wins, and a
-    # chip numbered 1..n follows that order.
-    paint_order = instance_paint_order(id_col, geom_col, crop_column)
-    if paint_order is not None:
-        query += f" ORDER BY {paint_order}"
-    elif order_col is not None:
-        query += f' ORDER BY "{order_col}"'
+    # Fields burned with an id or crop (the instance mask) come back in the order they
+    # are burned in, which depends on the fields alone, never on their row order.
+    if id_col or crop_column is not None:
+        query += f" ORDER BY {instance_paint_order(id_col, geom_col, crop_column)}"
 
     return conn.execute(query).fetchall()
 
 
-def instance_paint_order(id_col: str | None, geom_col: str, crop_column: str | None) -> str | None:
-    """The ORDER BY in which the instance mask burns fields, or None for file order.
+def _rounded_area_sql(g: str) -> str:
+    """SQL for a field's area to 9 significant digits, so float noise ties and ids decide.
+
+    9 digits is the 1e-9 relative slack hidden_fields uses, far below any real parcel
+    difference (1 m² in 10 km² is 1e-7), and it works in metres or degrees alike.
+    An invalid field counts by the area of its repaired shape, as hidden_fields judges it.
+    """
+    area = (
+        f"coalesce(CASE WHEN ST_IsValid({g}) THEN ST_Area({g}) "
+        f"ELSE ST_Area(ST_MakeValid({g})) END, 0)"
+    )
+    return (
+        f"CASE WHEN {area} > 0 THEN round({area}, 8 - CAST(floor(log10({area})) AS INTEGER)) "
+        f"ELSE 0 END"
+    )
+
+
+def instance_paint_order(id_col: str | None, geom_col: str, crop_column: str | None) -> str:
+    """The ORDER BY in which the instance mask burns fields, a function of the fields only.
 
     Rows are burned in this order and a later row paints over an earlier one, so it
-    decides which of two overlapping fields shows. ``api/hidden_fields.py`` ranks the
-    fields by it too.
+    decides which of two stacked fields shows. Larger fields come first, so a small
+    field inside a large one (or a sliver in a parcel) ends up on top and keeps its
+    pixels. Areas are rounded (see ``_rounded_area_sql``), and ties (duplicates, equal
+    areas) go by id, then geometry, then crop, so the higher id of a duplicate pair
+    shows. The row order of the file never enters, so reordering the fields leaves the
+    masks alone. ``api/hidden_fields.py`` ranks the fields by it too. Raise
+    ``PAINT_ORDER`` when changing it, so reruns rebuild what the old order made.
     """
-    if crop_column is None:
-        return None
-    crop_sql = crop_column.replace('"', '""')
-    order = f'ST_AsText("{geom_col}"), CAST("{crop_sql}" AS VARCHAR)'
-    return f'"{id_col}", {order}' if id_col else order
+    g = f'"{geom_col}"'
+    area = f"{_rounded_area_sql(g)} DESC"
+    order = [area]
+    if id_col:
+        order.append(f'"{id_col}"')
+    order.append(f"ST_AsText({g})")
+    if crop_column is not None:
+        order.append(f'CAST("{crop_column.replace(chr(34), chr(34) * 2)}" AS VARCHAR)')
+    return ", ".join(order)
 
 
 def _wkt_to_geometry(wkt: str):
@@ -757,7 +775,7 @@ def _instance_shapes(
     Each field's id is its value, so the mask joins back to the fields file. When a
     chip's ids cannot stand for one instance each (a repeated id, a field in parts
     that don't touch, or an id that isn't a usable uint32), every connected piece is
-    numbered from 1 in row order instead, and the lookup rows give each value's field
+    numbered from 1 in paint order instead, and the lookup rows give each value's field
     id. Lookup rows are also returned whenever ``crop_column`` is set; otherwise None.
     ``extent`` is the raster's footprint, in the raster CRS the geometries are already in.
     """
@@ -871,8 +889,6 @@ class _MaskTask:
     # Boundary lines buffered to this width in metres (UTM grids); None burns them
     # one pixel wide, whatever the resolution.
     boundary_width: float | None = None
-    # Set when boundaries_path is a sorted copy: its column of source row numbers.
-    boundaries_order_col: str | None = None
     # HIDDEN_FIELDS_TAG and NARROW_FIELDS_TAG for the fields file, written on every output,
     # as (tag, value) pairs so the task stays hashable.
     fields_tags: tuple[tuple[str, str], ...] = ()
@@ -925,7 +941,6 @@ def _rasterize_mask(
     label_extent: LabelExtent | None = None,
     boundary_width: float | None = None,
     line_bounds: tuple[float, float, float, float] | None = None,
-    boundaries_order_col: str | None = None,
 ) -> np.ndarray:
     """Burn field polygons and boundary lines into a label array.
 
@@ -977,7 +992,6 @@ def _rasterize_mask(
             bounds,
             id_col=id_col,
             crop_column=crop_column,
-            order_col=boundaries_order_col,
         )
         # Rasterize with ID values
         if boundaries:
@@ -1041,7 +1055,6 @@ def _rasterize_mask(
             label_extent=label_extent,
             boundary_width=boundary_width,
             line_bounds=line_bounds,
-            boundaries_order_col=boundaries_order_col,
         )
         mask[(semantic == OUTSIDE_EXTENT_VALUE) & (mask == 0)] = INSTANCE_UNKNOWN_VALUE
     return mask
@@ -1100,8 +1113,13 @@ def _burn_label_extent(
 LABEL_EXTENT_TAG = "FTW_LABEL_EXTENT"
 # Set on masks whose boundary lines were buffered to a width in metres.
 BOUNDARY_WIDTH_TAG = "FTW_BOUNDARY_WIDTH_M"
-# On masks burned from fields without their hidden fields: the share and crop column
-# they were dropped with (see api/hidden_fields.py), so a changed setting rebuilds them.
+# Version of ``instance_paint_order``; raise it whenever that order changes. Instance masks
+# and filtered fields files record it, so a rerun never mixes outputs of two orders. None
+# recorded means the order before versions: file order, or by id with a crop column.
+PAINT_ORDER = 2
+PAINT_ORDER_TAG = "FTW_PAINT_ORDER"
+# On masks burned from fields without their hidden fields: the share, crop column and
+# paint order they were dropped with (see api/hidden_fields.py), so a change rebuilds them.
 HIDDEN_FIELDS_TAG = "FTW_HIDDEN_FIELDS"
 # The fields file's Parquet metadata key api/hidden_fields.py records the drop under.
 HIDDEN_FIELDS_METADATA_KEY = "ftw:hidden_fields"
@@ -1121,7 +1139,7 @@ def hidden_fields_tag(fields_file: str | Path) -> str | None:
         return None
     record = json.loads(raw)
     return json.dumps(
-        {"share": record.get("share"), "crop_column": record.get("crop_column")},
+        {key: record.get(key) for key in ("share", "crop_column", "paint_order")},
         sort_keys=True,
     )
 
@@ -1168,6 +1186,11 @@ def _unknown_value(mask_type: MaskType) -> float | None:
     }.get(mask_type)
 
 
+def _paint_order_tag(mask_type: MaskType) -> str | None:
+    """The ``PAINT_ORDER_TAG`` value; only the instance mask shows which field is on top."""
+    return str(PAINT_ORDER) if mask_type == MaskType.INSTANCE else None
+
+
 def _unknown_tag(mask_type: MaskType, has_unknown: bool) -> str | None:
     """The ``UNKNOWN_VALUE_TAG`` value a ``mask_type`` raster carries, or None for none."""
     value = _unknown_value(mask_type)
@@ -1205,6 +1228,9 @@ def _output_layer(
     unknown_tag = _unknown_tag(mask_type, _has_unknown(label_extent, background_class_value))
     if unknown_tag is not None:
         tags[UNKNOWN_VALUE_TAG] = unknown_tag
+    paint_order_tag = _paint_order_tag(mask_type)
+    if paint_order_tag is not None:
+        tags[PAINT_ORDER_TAG] = paint_order_tag
     return array, tags
 
 
@@ -1371,7 +1397,6 @@ def _create_masks_for_cell(
     cell_wkt: str | None = None,
     label_extent: LabelExtent | None = None,
     boundary_width: float | None = None,
-    boundaries_order_col: str | None = None,
     filter_tags: dict[str, str] | None = None,
 ) -> list[tuple[MaskType, MaskResult]]:
     """Rasterize ``source_type`` once for a grid cell and write every output from it.
@@ -1421,7 +1446,6 @@ def _create_masks_for_cell(
         label_extent=label_extent,
         boundary_width=boundary_width,
         line_bounds=line_bounds,
-        boundaries_order_col=boundaries_order_col,
     )
 
     results: list[tuple[MaskType, MaskResult]] = []
@@ -1525,7 +1549,6 @@ def _create_masks_with_retry(
                 cell_wkt=task.cell_wkt,
                 label_extent=task.label_extent,
                 boundary_width=task.boundary_width,
-                boundaries_order_col=task.boundaries_order_col,
                 filter_tags=dict(task.fields_tags),
             )
             return (results, None)
@@ -1871,6 +1894,7 @@ def _outputs_to_write(
                 _width_tag(boundary_width),
                 filter_tags,
                 _unknown_tag(mask_type, _has_unknown(label_extent, background_class_value)),
+                _paint_order_tag(mask_type),
             )
         ):
             existing[mask_type] += 1
@@ -1887,6 +1911,7 @@ def _reusable(
     width_tag: str | None = None,
     filter_tags: dict[str, str] | None = None,
     unknown_tag: str | None = None,
+    paint_order_tag: str | None = None,
 ) -> bool:
     """Whether a mask already on disk can stand for the one this run would write.
 
@@ -1894,7 +1919,7 @@ def _reusable(
     (lon/lat instead of UTM or the reverse, another resolution, another origin), nor
     one burned with another label extent, or with one where this run has none, nor
     one burned from fields with hidden or narrow fields dropped another way (or not at
-    all).
+    all), nor an instance mask burned in another paint order.
     """
     try:
         with rasterio.open(mask_path) as src:
@@ -1903,6 +1928,7 @@ def _reusable(
                 tags.get(LABEL_EXTENT_TAG) != extent_tag
                 or tags.get(BOUNDARY_WIDTH_TAG) != width_tag
                 or tags.get(UNKNOWN_VALUE_TAG) != unknown_tag
+                or tags.get(PAINT_ORDER_TAG) != paint_order_tag
                 or any(
                     tags.get(name) != (filter_tags or {}).get(name)
                     for name in (HIDDEN_FIELDS_TAG, NARROW_FIELDS_TAG)
