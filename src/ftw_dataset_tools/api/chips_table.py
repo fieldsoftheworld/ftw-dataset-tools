@@ -27,8 +27,8 @@ filters on ``dataset`` skips most row groups. Columns, in order:
     presence-only chip is train. A row with no admin2 name is in its admin1's unit; a row
     without a country or admin1 uses its block as the unit, and so does a country with
     fewer than three admin2 units to balance. Frozen once published (see
-    :func:`admin2_splits`), except that a val or test unit moves to train when a dataset
-    named in ``move_to_train`` has presence-only chips in it.
+    :func:`admin2_splits`), except that a unit that gains a presence-only chip becomes
+    train.
 
 - ``landcover_year``, ``landcover_year_exact``, ``landcover_dominant``,
   ``landcover_<class>_pct`` and ``landcover_nodata_pct``: the Impact Observatory 10 m
@@ -652,37 +652,17 @@ def _frozen_blocks(loc: pd.DataFrame, is_carried: pd.Series, carried: pd.DataFra
     )
 
 
-def _check_frozen_presence_only(loc: pd.DataFrame, known: dict[str, str]) -> None:
-    """Refuse a frozen val or test unit with chips of a presence-only dataset in ``po_refused``."""
-    frozen = loc["unit"].map(known)
-    refused = loc[loc["po_refused"].notna() & frozen.isin(["val", "test"])]
-    if len(refused):
-        row = refused.iloc[0]
-        datasets = sorted({d for names in refused["po_refused"] for d in names.split(",")})
-        more = refused["unit"].nunique() - 1
-        raise ChipsTableError(
-            f"admin2 unit {row['unit']} is frozen as {known[row['unit']]} but now has "
-            f"presence-only chips (e.g. {row['id']})"
-            f"{f', and so do {more:,} more val or test units' if more else ''}; presence-only "
-            f"chips can't be scored. Presence-only datasets in these units: "
-            f"{', '.join(datasets)} (--move-to-train each one if the units should become train)"
-        )
-
-
 def admin2_splits(locations: pd.DataFrame, previous: pd.DataFrame | None = None) -> pd.DataFrame:
     """``unit_admin2_v1`` and ``split_admin2_v1`` per location.
 
     ``locations``: one row per id with ``country``, ``admin1``, ``admin2``, ``block`` and
-    ``presence_only`` (any of its rows), and ``po_refused``: the comma-separated
-    presence-only datasets of the location that may not move a frozen unit, or null.
-    ``previous``: ``id``, ``unit``, ``split`` from the published table, or None for a first
-    build. Returns ``id``, ``unit``, ``split``.
+    ``presence_only`` (any of its rows). ``previous``: ``id``, ``unit``, ``split`` from the
+    published table, or None for a first build. Returns ``id``, ``unit``, ``split``.
 
     A later build carries every chip's unit and split and each country's kind of unit,
     gives a new chip of a known unit that unit's split, and fills new units into the split
-    furthest below its share in their country. A frozen val or test unit with a
-    presence-only chip moves to train as a whole, or is refused when any dataset in
-    ``po_refused`` has chips in it.
+    furthest below its share in their country. A unit with a presence-only chip is
+    train as a whole, also when it was frozen as val or test.
     """
     loc = locations.reset_index(drop=True).copy()
     prev = previous if previous is not None else pd.DataFrame(columns=["id", "unit", "split"])
@@ -694,7 +674,6 @@ def admin2_splits(locations: pd.DataFrame, previous: pd.DataFrame | None = None)
     loc.loc[is_carried, "unit"] = loc.loc[is_carried, "id"].map(carried["unit"])
     loc["unit_po"] = loc.groupby("unit")["presence_only"].transform("any")
     known = dict(zip(prev["unit"], prev["split"], strict=True))
-    _check_frozen_presence_only(loc, known)
     loc["split"] = loc["unit"].map(known).astype(object)
     loc.loc[loc["unit_po"], "split"] = "train"
     open_ = loc[loc["split"].isna()]
@@ -706,53 +685,51 @@ def admin2_splits(locations: pd.DataFrame, previous: pd.DataFrame | None = None)
     return loc[["id", "unit", "split"]]
 
 
-def _check_move_to_train(inputs: list[DatasetInput], move_to_train: Collection[str]) -> None:
-    """Refuse a ``move_to_train`` name that is no presence-only dataset of this build."""
-    wrong = sorted(set(move_to_train) - {i.dataset for i in inputs if i.presence_only})
-    if wrong:
-        raise ChipsTableError(
-            f"--move-to-train {', '.join(wrong)}: not a presence-only dataset of this build"
+def _report_moves(con: duckdb.DuckDBPyConnection) -> None:
+    """Log the units and chips that left val or test, by dataset and old split.
+
+    Warns about each unit that takes chips of other datasets along, with the presence-only
+    datasets that moved it, so a stray chip that moves a large unit is easy to see.
+    """
+    con.execute("""
+        CREATE TEMP VIEW unit_chips AS
+        SELECT a.unit_admin2_v1 AS unit, r.dataset, r.presence_only, p.split AS old,
+               coalesce(p.split IN ('val', 'test') AND a.split_admin2_v1 = 'train', false) AS moved
+        FROM rows r JOIN admin2 a USING (id) LEFT JOIN prev_admin2 p USING (id)""")
+    for split, units, chips in con.execute("""
+        SELECT old, count(DISTINCT unit), count(*) FROM unit_chips
+        WHERE moved GROUP BY ALL ORDER BY ALL""").fetchall():
+        logger.info(f"split_admin2_v1: {units:,} {split} units ({chips:,} chips) moved to train")
+    for dataset, presence_only, split, units, chips in con.execute("""
+        SELECT dataset, presence_only, old, count(DISTINCT unit), count(*) FROM unit_chips
+        WHERE moved GROUP BY ALL ORDER BY ALL""").fetchall():
+        note = "" if presence_only else " (not presence-only)"
+        logger.info(f"  {dataset}{note}: {chips:,} {split} chips in {units:,} units")
+    for unit, split, lost, cause in con.execute("""
+        WITH counts AS (SELECT unit, dataset, presence_only, max(old) FILTER (moved) AS old,
+                               count(*) AS n, count(*) FILTER (moved) AS n_moved
+                        FROM unit_chips GROUP BY ALL)
+        SELECT unit, max(old) FILTER (NOT presence_only),
+               string_agg(format('{} {:,}', dataset, n_moved), ', ' ORDER BY dataset)
+                   FILTER (NOT presence_only AND n_moved > 0) AS lost,
+               string_agg(format('{} {:,}', dataset, n), ', ' ORDER BY dataset)
+                   FILTER (presence_only)
+        FROM counts GROUP BY unit HAVING lost IS NOT NULL ORDER BY unit""").fetchall():
+        logger.warning(
+            f"{split} unit {unit} is now train because of presence-only chips ({cause}); "
+            f"other datasets lose {split} chips there ({lost})"
         )
 
 
-def _report_moves(con: duckdb.DuckDBPyConnection, move_to_train: Collection[str]) -> None:
-    """Log the units and chips that left val or test, by old split and dataset."""
-    moved = """
-        FROM prev_admin2 p JOIN admin2 a USING (id) JOIN rows r USING (id)
-        WHERE p.split IN ('val', 'test') AND a.split_admin2_v1 = 'train'"""
-    counts = "p.split, count(DISTINCT a.unit_admin2_v1), count(*)"
-    totals = con.execute(f"SELECT {counts} {moved} GROUP BY ALL ORDER BY ALL").fetchall()
-    if not totals:
-        if move_to_train:
-            logger.info("--move-to-train: no val or test admin2 unit had to move")
-        return
-    for split, units, chips in totals:
-        logger.info(f"split_admin2_v1: {units:,} {split} units ({chips:,} chips) moved to train")
-    for dataset, split, units, chips in con.execute(
-        f"SELECT r.dataset, {counts} {moved} GROUP BY ALL ORDER BY ALL"
-    ).fetchall():
-        other = "" if dataset in move_to_train else " (shares the units, not in --move-to-train)"
-        logger.info(f"  {dataset}: {chips:,} {split} chips in {units:,} units{other}")
-
-
-def _admin2_table(
-    con: duckdb.DuckDBPyConnection, previous: str, move_to_train: Collection[str] = ()
-) -> None:
+def _admin2_table(con: duckdb.DuckDBPyConnection, previous: str) -> None:
     """Table ``admin2(id, unit_admin2_v1, split_admin2_v1)`` over the chips in ``rows``."""
     # one row's whole admin tuple (the smallest), so a location's unit is stable across runs
-    locations = con.execute(
-        """
-        SELECT id, a[1] AS country, a[2] AS admin1, a[3] AS admin2, block, presence_only,
-               po_refused
+    locations = con.execute("""
+        SELECT id, a[1] AS country, a[2] AS admin1, a[3] AS admin2, block, presence_only
         FROM (SELECT r.id, min([r.admin0_iso3, r.admin1_name, r.admin2_name]) AS a,
-                     min(h.block) AS block, bool_or(r.presence_only) AS presence_only,
-                     string_agg(DISTINCT r.dataset, ',') FILTER (
-                         r.presence_only AND NOT list_contains(?::VARCHAR[], r.dataset)
-                     ) AS po_refused
+                     min(h.block) AS block, bool_or(r.presence_only) AS presence_only
               FROM rows r JOIN sizes s USING (dataset)
-              JOIN hashed h ON h.id = r.id AND h.km_size = s.km_size GROUP BY r.id)""",
-        [sorted(move_to_train)],
-    ).df()
+              JOIN hashed h ON h.id = r.id AND h.km_size = s.km_size GROUP BY r.id)""").df()
     published = {r[0] for r in con.execute("DESCRIBE published").fetchall()}
     missing = [c for c in ("unit_admin2_v1", "split_admin2_v1") if c not in published]
     if missing:
@@ -770,7 +747,7 @@ def _admin2_table(
         "admin2_df", out.rename(columns={"unit": "unit_admin2_v1", "split": "split_admin2_v1"})
     )
     con.execute("CREATE TABLE admin2 AS SELECT * FROM admin2_df")
-    _report_moves(con, move_to_train)
+    _report_moves(con)
 
 
 def _distinct_ids(con: duckdb.DuckDBPyConnection, datasets: list[str]) -> list[str]:
@@ -1045,7 +1022,6 @@ def _assemble(
     drop: set[str],
     drop_chips: Mapping[str, Collection[str]],
     land_cover: Path | str | None = None,
-    move_to_train: Collection[str] = (),
 ) -> None:
     """Load the per-dataset parts, carry and check the splits, and add the derived tables."""
     files = ", ".join(_sql(str(p)) for p in parts)
@@ -1057,7 +1033,7 @@ def _assemble(
     check_rows(con, inputs)
     con.execute("CREATE TABLE prev_hash AS SELECT dataset, id, block, split_hash_v1 FROM published")
     check_hash_unchanged(con)
-    _admin2_table(con, previous, move_to_train)
+    _admin2_table(con, previous)
     _load_land_cover(con, land_cover)
 
 
@@ -1132,7 +1108,6 @@ def build_chips_table(
     workers: int = 8,
     drop_chips: Mapping[str, Collection[str]] | None = None,
     land_cover: Path | str | None = None,
-    move_to_train: Collection[str] = (),
 ) -> int:
     """Write the table to ``out``, carrying frozen splits from ``previous``; the number of rows.
 
@@ -1142,12 +1117,8 @@ def build_chips_table(
     see :func:`read_drop_chips`) allows exactly those chips of a dataset to go with their
     frozen splits, so a partial update that drops a few chips cannot lose any other.
     ``land_cover`` is a file from :func:`land_cover_table.land_cover_table`; its rows
-    win over the land-cover columns carried from ``previous``. ``move_to_train`` names
-    presence-only datasets whose chips move a frozen val or test admin2 unit to train, with
-    the chips every other dataset has in it; without it such a unit is refused.
+    win over the land-cover columns carried from ``previous``.
     """
-    move_to_train = frozenset(move_to_train)
-    _check_move_to_train(inputs, move_to_train)
     inputs = _keep_predefined(inputs, str(previous), frozenset(drop))
     _install_extensions([item.chips for item in inputs] + [str(previous)])
     out = Path(out).resolve()
@@ -1158,16 +1129,7 @@ def build_chips_table(
             list(pool.map(_read_dataset, inputs, parts))
         con = _connect(str(previous))
         try:
-            _assemble(
-                con,
-                parts,
-                inputs,
-                str(previous),
-                set(drop),
-                drop_chips or {},
-                land_cover,
-                move_to_train,
-            )
+            _assemble(con, parts, inputs, str(previous), set(drop), drop_chips or {}, land_cover)
             return _write(con, Path(tmp) / "joined.parquet", out)
         finally:
             con.close()

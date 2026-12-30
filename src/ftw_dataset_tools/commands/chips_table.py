@@ -61,13 +61,6 @@ def _parse_groups(values: tuple[str, ...]) -> dict[str, str]:
     "while every other chip of their datasets must stay.",
 )
 @click.option(
-    "--move-to-train",
-    multiple=True,
-    metavar="DATASET",
-    help="A presence-only dataset whose chips may move an admin2 unit frozen as val or test "
-    "to train, with every other dataset's chips in it (repeatable). Refused without this.",
-)
-@click.option(
     "--land-cover",
     "land_cover",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
@@ -86,7 +79,6 @@ def chips_table(
     previous: str,
     drop: tuple[str, ...],
     drop_chips_file: Path | None,
-    move_to_train: tuple[str, ...],
     land_cover: Path | None,
     out: Path,
     workers: int,
@@ -121,7 +113,6 @@ def chips_table(
             workers=workers,
             drop_chips=drop_chips,
             land_cover=land_cover,
-            move_to_train=move_to_train,
         )
     except (ChipsTableError, OSError) as err:
         raise click.ClickException(str(err)) from err

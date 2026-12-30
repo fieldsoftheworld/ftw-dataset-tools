@@ -107,7 +107,7 @@ def write_previous(path: Path, published: list[tuple[str, str, list, bool]]) -> 
         )
         .reset_index()
     )
-    locations["admin1"] = locations["admin2"] = locations["po_refused"] = None
+    locations["admin1"] = locations["admin2"] = None
     admin2 = chips_table.admin2_splits(locations).rename(
         columns={"unit": "unit_admin2_v1", "split": "split_admin2_v1"}
     )
@@ -862,15 +862,7 @@ def locs(rows: list[tuple]) -> pd.DataFrame:
     """rows: (id, country, admin1, admin2, presence_only); block = id's first 4 chars."""
     return pd.DataFrame(
         [
-            {
-                "id": i,
-                "country": c,
-                "admin1": a1,
-                "admin2": a2,
-                "block": i[:4],
-                "presence_only": po,
-                "po_refused": "po_2025" if po else None,
-            }
+            {"id": i, "country": c, "admin1": a1, "admin2": a2, "block": i[:4], "presence_only": po}
             for i, c, a1, a2, po in rows
         ]
     )
@@ -993,118 +985,62 @@ def test_admin2_carried_unit_survives_a_rename() -> None:
     assert out.loc["a00000", "unit"] == "AAA|r|old-name"
 
 
-def test_admin2_refuses_presence_only_in_a_frozen_val_unit() -> None:
+@pytest.mark.parametrize("split", ["val", "test"])
+def test_admin2_presence_only_chip_moves_a_frozen_unit_to_train(split: str) -> None:
     first = chips_table.admin2_splits(locs(BIG))
-    frozen = first[first["split"] == "val"]["unit"].iloc[0]
-    name = frozen.split("|")[2]
-    with pytest.raises(ChipsTableError, match=frozen.replace("|", r"\|")):
-        chips_table.admin2_splits(locs([*BIG, ("x0001", "AAA", "r", name, True)]), first)
+    unit = first[first["split"] == split]["unit"].iloc[0]
+    grown = [*BIG, ("x0001", "AAA", "r", unit.split("|")[2], True)]
+    out = chips_table.admin2_splits(locs(grown), first).set_index("id")
+    assert set(out[out["unit"] == unit]["split"]) == {"train"}
+    before = first.set_index("id")
+    others = before[before["unit"] != unit]
+    assert (out.loc[others.index, "split"] == others["split"]).all(), "no other unit moves"
+    assert (out.loc[before.index, "unit"] == before["unit"]).all()
 
 
-def test_admin2_moves_a_frozen_unit_to_train_and_no_other() -> None:
-    first = chips_table.admin2_splits(locs(BIG))
-    for split in ("val", "test"):
-        unit = first[first["split"] == split]["unit"].iloc[0]
-        now = locs([*BIG, ("x0001", "AAA", "r", unit.split("|")[2], True)])
-        now["po_refused"] = None
-        out = chips_table.admin2_splits(now, first).set_index("id")
-        assert set(out[out["unit"] == unit]["split"]) == {"train"}
-        others = first[first["unit"] != unit].set_index("id")
-        assert (out.loc[others.index, "split"] == others["split"]).all()
-        assert (out.loc[first["id"], "unit"].to_numpy() == first["unit"].to_numpy()).all()
-
-
-@pytest.fixture
-def frozen_eval(world: World) -> dict[str, str]:
-    """boot.parquet with aa_2021's chips frozen as test, val and train; dd_2022 shares two."""
-    chips = {SHARED: "test", "ftw-33TUN0002": "test", "ftw-33TUN0602": "val"}
-    units = {SHARED: "u|t", "ftw-33TUN0002": "u|t", "ftw-33TUN0602": "u|v"}
-    boot = world.root / "boot.parquet"
-    con = duckdb.connect()
-    con.execute(f"CREATE TABLE t AS SELECT * FROM read_parquet('{boot}') WHERE dataset='aa_2021'")
-    for i in chips:
-        con.execute(
-            "UPDATE t SET unit_admin2_v1 = ?, split_admin2_v1 = ? WHERE id = ?",
-            [units[i], chips[i], i],
-        )
-    con.execute(f"COPY t TO '{boot}' (FORMAT parquet)")
-    con.close()
-    world.write_catalog({"aa_2021": ("zz", "block3x3"), "dd_2022": ("zz", "block3x3")})
-    world.publish_chips("zz", "dd_2022", [(SHARED, "train"), ("ftw-33TUN2020", "train")])
-    return chips
-
-
-def admin2_of(path: Path) -> dict[tuple[str, str], str]:
-    rows = duckdb.sql(f"SELECT dataset, id, split_admin2_v1 FROM read_parquet('{path}')")
-    return {(d, i): s for d, i, s in rows.fetchall()}
-
-
-def test_move_to_train_moves_only_units_with_named_chips(
-    world: World,
-    frozen_eval: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
+def test_build_moves_frozen_units_with_presence_only_chips_and_reports_them(
+    world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """dd_2022 is presence-only in the test unit, so aa_2021's chips there move too."""
+    """aa_2021 is frozen in a test and a val unit; presence-only dd_2022 joins the test one."""
+    boot = world.root / "boot.parquet"
+    frozen = world.root / "frozen.parquet"
+    val = f"id = '{AA[2][0]}'"
+    con = duckdb.connect()
+    con.execute(
+        f"COPY (SELECT * REPLACE (if({val}, 'u|v', 'u|t') AS unit_admin2_v1, "
+        f"if({val}, 'val', 'test') AS split_admin2_v1) FROM read_parquet('{boot}') "
+        f"WHERE dataset = 'aa_2021') TO '{frozen}' (FORMAT parquet)"
+    )
+    con.close()
     monkeypatch.setitem(globals(), "PRESENCE_ONLY", {"dd_2022"})
     world.write_catalog({"aa_2021": ("zz", "block3x3"), "dd_2022": ("zz", "block3x3")})
-    boot = world.root / "boot.parquet"
-    with pytest.raises(
-        ChipsTableError, match=r"u\|t is frozen as test .*dd_2022 \(--move-to-train"
-    ):
-        world.build(boot)
-    out = world.root / "moved.parquet"
+    world.publish_chips("zz", "dd_2022", [(SHARED, "train"), ("ftw-33TUN2020", "train")])
+
+    def admin2_of(path: Path) -> dict[tuple[str, str], str]:
+        rows = duckdb.sql(f"SELECT dataset, id, split_admin2_v1 FROM read_parquet('{path}')")
+        return {(d, i): s for d, i, s in rows.fetchall()}
+
     with caplog.at_level(logging.INFO):
-        build_chips_table(world.inputs(), out, boot, move_to_train=["dd_2022"])
+        out = world.build(frozen, name="moved")
     got = admin2_of(out)
     assert got[("aa_2021", SHARED)] == got[("dd_2022", SHARED)] == "train"
-    assert got[("aa_2021", "ftw-33TUN0002")] == "train"
-    assert got[("aa_2021", "ftw-33TUN0602")] == frozen_eval["ftw-33TUN0602"] == "val"
-    assert "1 test units (3 chips) moved to train" in caplog.text
-    assert "aa_2021: 2 test chips in 1 units (shares the units" in caplog.text
-    assert "dd_2022: 1 test chips in 1 units\n" in caplog.text
-    assert " val " not in caplog.text
-    before, after = table(boot), table(out)
+    assert got[("aa_2021", AA[1][0])] == "train", "the unit moves as a whole"
+    assert got[("aa_2021", AA[2][0])] == "val", "a unit without a presence-only chip stays"
+    before, after = table(frozen), table(out)
     assert all(after[key] == before[key] for key in before), "the other split columns never move"
+    moves = [r.getMessage() for r in caplog.records if "land cover" not in r.getMessage()]
+    assert moves == [
+        "split_admin2_v1: 1 test units (3 chips) moved to train",
+        "  aa_2021 (not presence-only): 2 test chips in 1 units",
+        "  dd_2022: 1 test chips in 1 units",
+        "test unit u|t is now train because of presence-only chips (dd_2022 1); "
+        "other datasets lose test chips there (aa_2021 2)",
+    ]
 
     caplog.clear()
     with caplog.at_level(logging.INFO):
         assert admin2_of(world.build(out, name="next")) == got
-    assert "moved to train" not in caplog.text
-
-
-def test_move_to_train_refuses_an_unnamed_dataset_in_the_unit(
-    world: World, frozen_eval: dict[str, str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    assert frozen_eval[SHARED] == "test"
-    monkeypatch.setitem(globals(), "PRESENCE_ONLY", {"aa_2021", "dd_2022"})
-    world.write_catalog({"aa_2021": ("zz", "block3x3"), "dd_2022": ("zz", "block3x3")})
-    boot, out = world.root / "boot.parquet", world.root / "o.parquet"
-    with pytest.raises(ChipsTableError, match=r"1 more val or test units.*: aa_2021 \("):
-        build_chips_table(world.inputs(), out, boot, move_to_train=["dd_2022"])
-    with pytest.raises(ChipsTableError, match=r": aa_2021, dd_2022 \("):
-        build_chips_table(world.inputs(), out, boot)
-    assert not out.exists()
-
-
-@pytest.mark.parametrize("name", ["aa_2021", "nope_2020"])
-def test_move_to_train_needs_a_presence_only_dataset(world: World, name: str) -> None:
-    with pytest.raises(ChipsTableError, match=f"{name}: not a presence-only dataset"):
-        build_chips_table(
-            world.inputs(),
-            world.root / "o.parquet",
-            world.root / "boot.parquet",
-            move_to_train=[name],
-        )
-
-
-def test_move_to_train_without_a_unit_to_move_is_a_note(
-    world: World, caplog: pytest.LogCaptureFixture
-) -> None:
-    boot, out = world.root / "boot.parquet", world.root / "o.parquet"
-    with caplog.at_level(logging.INFO):
-        build_chips_table(world.inputs(), out, boot, move_to_train=["bb_2022"])
-    assert "no val or test admin2 unit had to move" in caplog.text
+    assert "train" not in caplog.text, "nothing is left to move in the next build"
 
 
 def test_build_leaves_no_temp_files(world: World, later: Path) -> None:
