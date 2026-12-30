@@ -816,8 +816,12 @@ every row. Per (dataset, id), sorted by both:
 | `aef_mean`, `aef_std` | `list<float32>` of 64: per-dimension mean and population std over those pixels, dequantised (`sign(q) * (|q| / 127.5)^2`). The mean is not unit length |
 
 The footprint is the chips table's polygon, read in the UTM zone of its centre. COGs are read
-once per group of chips (`--workers` threads), finished datasets wait in `<output>.parts/` so an
-interrupted run resumes, and reads are retried. AlphaEarth Foundations is by Google and Google
+once per group of chips, finished datasets wait in `<output>.parts/` so an interrupted run
+resumes, and reads are retried. `--workers` is the number of reading threads for the whole run:
+datasets run concurrently and share them, so one process is enough for many small datasets. Most
+of the memory is GDAL's cache of decoded blocks, limited to 1 GB per worker and half of the
+machine's memory (with less than 1 GB per worker, blocks may be downloaded more than once); set
+`GDAL_CACHEMAX` to choose another limit. AlphaEarth Foundations is by Google and Google
 DeepMind, CC BY 4.0; the attribution is in the file's metadata (`ftw:chips_embeddings`).
 
 ### chips-clusters

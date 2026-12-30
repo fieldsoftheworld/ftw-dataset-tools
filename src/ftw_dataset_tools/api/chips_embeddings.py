@@ -23,11 +23,21 @@ Year: the chips table's ``year`` column, else the ``_YYYY`` of the dataset name
 
 Work is grouped by AEF COG: the chips whose centre lies in one COG form a task (split into
 chunks), which opens that COG once and reads the chips in north-south order so GDAL's block
-cache serves neighbours. Tasks run on a thread pool (``workers``).
+cache serves neighbours. The tasks of all datasets share one pool of ``workers`` threads, so
+small datasets, with a task or two each, run side by side. Datasets are loaded only as the pool
+needs tasks: at most ``2 * workers`` tasks are submitted and not finished, so at most that many
+datasets, plus the one being submitted, are in memory.
+
+Memory: almost all of it is GDAL's block cache, which holds decoded COG blocks for the whole
+process. An AEF COG is 8192 x 8192 pixels in 64 bands, so 1024 rows of it take 512 MB and all of
+it 4 GB; GDAL's default limit is 5% of the machine's memory whatever the number of workers. The
+run limits it to ``BLOCK_CACHE_PER_WORKER`` per worker, and to half of the memory available.
+``GDAL_CACHEMAX`` in the environment replaces that limit.
 
 The run is resumable per dataset: each is written to ``<output>.parts/<dataset>.parquet`` as it
-finishes, and a rerun reuses a part written for the same chips and code. A finished run
-deletes the parts.
+finishes, and a rerun reuses a part written for the same chips and code. When a dataset fails,
+no new tasks start, the running ones finish, the datasets that this completes are written, and
+the error is raised. A finished run deletes the parts.
 
 AlphaEarth Foundations Satellite Embedding dataset: Google and Google DeepMind, CC BY 4.0
 (https://developers.google.com/earth-engine/datasets/catalog/GOOGLE_SATELLITE_EMBEDDING_V1_ANNUAL),
@@ -38,9 +48,11 @@ metadata.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -50,6 +62,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pyproj
+import rasterio
 import shapely
 from pyproj import CRS
 from rasterio.features import geometry_mask
@@ -68,6 +81,7 @@ from ftw_dataset_tools.api.field_embeddings import (
     _usable,
     _vectors,
     _with_retries,
+    available_memory,
     dequantize,
     utm_zone,
 )
@@ -81,7 +95,8 @@ from ftw_dataset_tools.api.land_cover_table import YEAR_FROM_DATASET
 from ftw_dataset_tools.api.logging_config import capture_logs, get_logger, replay
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
+    from contextlib import AbstractContextManager
 
 __all__ = [
     "DEFAULT_WORKERS",
@@ -97,6 +112,10 @@ logger = get_logger(__name__)
 DEFAULT_WORKERS = 8
 #: Chips per task: bounds how long a task holds its COG handles and how much work a failure loses.
 TASK_CHIPS = 2000
+#: GDAL block cache per worker, in bytes. A task goes through its COG from north to south, so it
+#: needs the row of blocks it is in and, for chips on the edge, the next: 2 rows of 512 MB. With
+#: less, blocks are read and decoded again.
+BLOCK_CACHE_PER_WORKER = 1024**3
 #: A chip wider or taller than this (m, in its zone) is not a chip footprint (an antimeridian
 #: polygon, say); it is left empty instead of reading a huge window.
 MAX_CHIP_M = 20_000.0
@@ -227,8 +246,6 @@ class _Handles:
 
     def open(self, path: str) -> _Borrowed:
         if path not in self._open:
-            import rasterio
-
             self._open[path] = rasterio.open(path)
         return _Borrowed(self._open[path])
 
@@ -369,36 +386,133 @@ def _vector_column(values: np.ndarray, pixels: np.ndarray) -> pa.Array:
     return _vectors(values, pixels == 0)
 
 
-def _dataset_table(
-    dataset: str,
-    year: int,
-    ids: list[str],
-    geoms: np.ndarray,
-    source: AefSource | None,
-    workers: int,
-) -> pa.Table:
-    """The output rows of one dataset (``source`` None: the year has no AEF tiles)."""
-    results = _Results(len(ids))
-    if source is not None:
-        tasks = _tasks(source, geoms)
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_run_task, t, source, results) for t in tasks]
-            for task, future in zip(tasks, futures, strict=True):
-                try:
-                    future.result()
-                finally:
-                    replay(task.logs)
+@dataclass
+class _Job:
+    """A dataset to embed. Its rows are loaded by :func:`_load`, just before its tasks run."""
+
+    dataset: str
+    year: int
+    chips: int
+    source: AefSource | None  # None: the year has no AEF tiles
+    part: Path
+    signature: dict
+    ids: list[str] = field(default_factory=list)
+    tasks: list[_Task] = field(default_factory=list)
+    results: _Results = field(default_factory=lambda: _Results(0))
+    unfinished: int = 0  # tasks that have not succeeded
+    failed: bool = False
+    logs: list = field(default_factory=list)
+
+    def replay_logs(self) -> None:
+        """Emit what loading and the tasks logged, in task order."""
+        for logs in (self.logs, *(task.logs for task in self.tasks)):
+            replay(logs)
+
+
+def _load(con: duckdb.DuckDBPyConnection, job: _Job) -> _Job:
+    """Read the dataset's rows from ``todo`` and split them into tasks."""
+    data = con.execute(
+        "SELECT id, wkb FROM todo WHERE dataset = ? ORDER BY id", [job.dataset]
+    ).fetchall()
+    job.ids = [r[0] for r in data]
+    job.results = _Results(len(data))
+    if job.source is not None:
+        with capture_logs(job.logs):
+            job.tasks = _tasks(job.source, np.asarray(shapely.from_wkb([r[1] for r in data])))
+    job.unfinished = len(job.tasks)
+    return job
+
+
+def _dataset_table(job: _Job) -> pa.Table:
+    """The output rows of a dataset whose tasks are done."""
+    n, results = len(job.ids), job.results
     return pa.table(
         {
-            "dataset": pa.array([dataset] * len(ids), pa.string()),
-            "id": pa.array(ids, pa.string()),
-            "aef_year": pa.array(np.full(len(ids), year), pa.int32()),
+            "dataset": pa.array([job.dataset] * n, pa.string()),
+            "id": pa.array(job.ids, pa.string()),
+            "aef_year": pa.array(np.full(n, job.year), pa.int32()),
             "aef_pixels": pa.array(results.pixels, pa.int32()),
             "aef_mean": _vector_column(results.mean, results.pixels),
             "aef_std": _vector_column(results.std, results.pixels),
         },
         schema=_SCHEMA,
     )
+
+
+# ---- running datasets concurrently -----------------------------------------
+
+
+def _block_cache(workers: int) -> AbstractContextManager:
+    """Limit GDAL's block cache for the run (see the module docstring)."""
+    if "GDAL_CACHEMAX" in os.environ:
+        return nullcontext()
+    size = workers * BLOCK_CACHE_PER_WORKER
+    memory = available_memory()
+    if memory is not None and size > memory // 2:
+        size = memory // 2
+        logger.warning(
+            f"{workers} workers need more block cache than half of the memory, so COG blocks may "
+            f"be read more than once; {max(size // BLOCK_CACHE_PER_WORKER, 1)} would not"
+        )
+    logger.info(f"GDAL block cache: at most {size / 1024**3:.1f} GB for {workers} workers")
+    return rasterio.Env(GDAL_CACHEMAX=size)
+
+
+class _Runner:
+    """Runs the tasks of many datasets on one pool, calling ``finish`` as each dataset is done.
+
+    ``finish`` and the loading of datasets run on the calling thread; only tasks are concurrent.
+    """
+
+    def __init__(self, workers: int, finish: Callable[[_Job], None]) -> None:
+        self._limit = 2 * workers
+        self._pool = ThreadPoolExecutor(max_workers=workers)
+        self._finish = finish
+        self._pending: dict[Future, _Job] = {}
+        self._errors: list[Exception] = []
+
+    def run(self, jobs: Iterable[_Job]) -> None:
+        """Run all jobs; raises the first error after the running tasks have finished."""
+        try:
+            self._submit(jobs)
+            while self._pending and not self._errors:
+                self._settle(wait(self._pending, return_when=FIRST_COMPLETED).done)
+        except Exception as err:  # loading a dataset failed
+            self._errors.append(err)
+        finally:
+            self._pool.shutdown(wait=True, cancel_futures=True)
+        self._settle({f for f in self._pending if not f.cancelled()})
+        if self._errors:
+            raise self._errors[0]
+
+    def _submit(self, jobs: Iterable[_Job]) -> None:
+        """Submit every task, waiting for room; stops at the first error."""
+        for job in jobs:
+            if not job.tasks:
+                self._finish(job)
+            for task in job.tasks:
+                if len(self._pending) >= self._limit:
+                    self._settle(wait(self._pending, return_when=FIRST_COMPLETED).done)
+                if self._errors:
+                    return
+                future = self._pool.submit(_run_task, task, job.source, job.results)
+                self._pending[future] = job
+
+    def _settle(self, done: set[Future]) -> None:
+        """Take finished tasks, in the order they were submitted."""
+        for future in [f for f in self._pending if f in done]:
+            job = self._pending.pop(future)
+            try:
+                future.result()
+                job.unfinished -= 1
+                if job.unfinished == 0:
+                    self._finish(job)
+            except Exception as err:
+                self._errors.append(err)
+                if not job.failed:
+                    job.failed = True
+                    job.replay_logs()
+                    logger.error(f"{job.dataset} failed: {err}")
 
 
 # ---- parts -----------------------------------------------------------------
@@ -508,10 +622,11 @@ def chips_embeddings(
         output_file: Parquet to write, sorted by (dataset, id), with ``OUTPUT_COLUMNS``.
         all_rows: Embed every row instead of the round-1 row of each location.
         datasets: Only these datasets (after the round-1 choice, which uses the whole table).
-        workers: Threads reading COGs.
+        workers: Threads reading COGs, for the whole run: all datasets share them.
         resume: Reuse the parts an earlier run into the same output finished.
         index: The AEF index Parquet (default: ``AEF_INDEX``, on Source Cooperative).
-        on_progress: Called with (chips done, chips to do) after each dataset.
+        on_progress: Called with (chips done, chips to do) after each dataset, in the order
+            they finish.
 
     Raises:
         ChipEmbeddingsError: If the table lacks a column, is not in lon/lat, or a dataset has no
@@ -550,6 +665,26 @@ def chips_embeddings(
     return ChipEmbeddingsResult(output, table.num_rows, with_pixels, len(rows), reused)
 
 
+def _plan(rows: list[tuple], parts_dir: Path, index: str, all_rows: bool) -> list[_Job]:
+    """A job per dataset, not loaded yet."""
+    sources = {year: _open_source(year, index) for year in dict.fromkeys(r[1] for r in rows)}
+    tiles = {
+        year: sum(len(source.tiles(z)) for z in range(1, 61)) if source else 0
+        for year, source in sources.items()
+    }
+    return [
+        _Job(
+            dataset,
+            year,
+            n,
+            sources[year],
+            parts_dir / f"{dataset}.parquet",
+            _signature(year, index, all_rows, (n, str(digest)), tiles[year]),
+        )
+        for dataset, year, n, digest in rows
+    ]
+
+
 def _run_datasets(
     con: duckdb.DuckDBPyConnection,
     rows: list[tuple],
@@ -560,33 +695,34 @@ def _run_datasets(
     on_progress: Callable[[int, int], None] | None,
 ) -> tuple[list[Path], int]:
     """Compute (or reuse) each dataset's part; returns the part paths and how many were reused."""
-    parts, reused, done = [], 0, 0
-    total = sum(r[2] for r in rows)
-    sources: dict[int, AefSource | None] = {}
-    for dataset, year, n, digest in rows:
-        part = parts_dir / f"{dataset}.parquet"
-        if year not in sources:
-            sources[year] = _open_source(year, index)
-        tiles = sum(len(sources[year].tiles(z)) for z in range(1, 61)) if sources[year] else 0
-        signature = _signature(year, index, all_rows, (n, str(digest)), tiles)
-        if _part_is_current(part, signature):
-            reused += 1
-        else:
-            started = time.monotonic()
-            data = con.execute(
-                "SELECT id, wkb FROM todo WHERE dataset = ? ORDER BY id", [dataset]
-            ).fetchall()
-            geoms = shapely.from_wkb([r[1] for r in data])
-            table = _dataset_table(
-                dataset, year, [r[0] for r in data], np.asarray(geoms), sources[year], workers
-            )
-            _write_part(table, part, signature)
-            took = time.monotonic() - started
-            logger.info(
-                f"{dataset}: {n:,} chips in {took:.1f} s ({n / max(took, 1e-9):.1f} chips/s)"
-            )
-        parts.append(part)
-        done += n
+    jobs = _plan(rows, parts_dir, index, all_rows)
+    total = sum(job.chips for job in jobs)
+    todo = [job for job in jobs if not _part_is_current(job.part, job.signature)]
+    reused = done = total - sum(job.chips for job in todo)
+    if reused and on_progress is not None:
+        on_progress(done, total)
+    started = time.monotonic()
+
+    def finish(job: _Job) -> None:
+        nonlocal done
+        job.replay_logs()
+        _write_part(_dataset_table(job), job.part, job.signature)
+        done += job.chips
+        rate = (done - reused) / max(time.monotonic() - started, 1e-9)
+        logger.info(
+            f"{job.dataset}: {job.chips:,} chips done "
+            f"({done:,} of {total:,}, {rate:.1f} chips/s over all datasets)"
+        )
         if on_progress is not None:
             on_progress(done, total)
-    return parts, reused
+
+    def loaded() -> Iterator[_Job]:
+        while todo:  # popped, so a finished dataset's rows are freed
+            yield _load(con, todo.pop(0))
+
+    parts, resumed = [job.part for job in jobs], len(jobs) - len(todo)
+    del jobs
+    if todo:
+        with _block_cache(workers):
+            _Runner(workers, finish).run(loaded())
+    return parts, resumed
