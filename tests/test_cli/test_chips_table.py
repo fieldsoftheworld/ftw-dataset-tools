@@ -91,6 +91,28 @@ def test_chips_table_drop_chips_file(world: World) -> None:
     assert result.exit_code == 0, result.output
 
 
+def test_chips_table_move_to_train(world: World) -> None:
+    """bb_2022 is presence-only and its two units are frozen as test here."""
+    boot = world.root / "boot.parquet"
+    changed = world.root / "changed.parquet"
+    duckdb.sql(
+        f"COPY (SELECT * REPLACE (CASE WHEN id IN ('{BB[0][0]}', '{BB[1][0]}') THEN 'test' "
+        f"ELSE split_admin2_v1 END AS split_admin2_v1) FROM '{boot}') "
+        f"TO '{changed}' (FORMAT parquet)"
+    )
+    changed.replace(boot)
+    result = CliRunner().invoke(cli, _args(world))
+    assert result.exit_code == 1
+    assert "--move-to-train" in result.output
+    result = CliRunner().invoke(cli, _args(world, "--move-to-train", "bb_2022"))
+    assert result.exit_code == 0, result.output
+    assert "moved to train" in result.output
+    assert "bb_2022: 2 test chips" in result.output
+    result = CliRunner().invoke(cli, _args(world, "--move-to-train", "aa_2021"))
+    assert result.exit_code == 1
+    assert "aa_2021: not a presence-only dataset of this build" in result.output
+
+
 def test_chips_table_new_local_needs_group(world: World) -> None:
     world.local("dd_2024", [("ftw-33TUN8080", "train")])
     result = CliRunner().invoke(cli, _args(world, "--local", str(world.staging / "dd_2024")))
