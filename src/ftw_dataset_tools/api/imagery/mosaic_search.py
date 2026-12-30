@@ -26,7 +26,7 @@ from ftw_dataset_tools.api.imagery.parquet_search import _connection
 from ftw_dataset_tools.api.imagery.settings import MOSAIC_BASE_URL
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
     from datetime import datetime
 
     from shapely.geometry.base import BaseGeometry
@@ -103,6 +103,16 @@ def year_available(year: int) -> bool:
         return _years[year]
 
 
+def _lonlat_bbox(value: Mapping[str, float] | Sequence[float]) -> tuple[float, ...]:
+    """(west, south, east, north) of an index row's ``bbox``.
+
+    A list until December 2026, then GeoParquet's struct of xmin, ymin, xmax, ymax.
+    """
+    if isinstance(value, dict):
+        value = [value[key] for key in ("xmin", "ymin", "xmax", "ymax")]
+    return tuple(float(v) for v in value)
+
+
 def _load_index(year: int, quarter: int) -> list[_Tile]:
     with _lock:
         cached = _indexes.get((year, quarter))
@@ -122,7 +132,7 @@ def _load_index(year: int, quarter: int) -> list[_Tile]:
                 subtile=row[0],
                 crs=row[1],
                 proj_bbox=tuple(float(v) for v in row[2]),
-                bbox=tuple(row[3]),
+                bbox=_lonlat_bbox(row[3]),
                 start=row[4],
                 end=row[5],
                 hrefs=dict(zip(MOSAIC_BAND_ASSETS.values(), row[6:], strict=True)),

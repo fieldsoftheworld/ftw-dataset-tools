@@ -146,15 +146,23 @@ class TestMosaicYear:
             check_mosaic_year(2023)
 
 
-@pytest.fixture
-def local_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Point the mosaic index at a local parquet with two UTM 32N tiles."""
+@pytest.fixture(params=["list", "struct"])
+def local_index(
+    request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Point the mosaic index at a local parquet with two UTM 32N tiles.
+
+    ``bbox`` is a list, as in the mirror's first indexes, or a struct, as since December 2026.
+    """
+    bbox = "bbox AS bbox"
+    if request.param == "struct":
+        bbox = "{'xmin': bbox[1], 'ymin': bbox[2], 'xmax': bbox[3], 'ymax': bbox[4]} AS bbox"
     path = tmp_path / "index.parquet"
     con = duckdb.connect()
     con.execute(
         f"""
         COPY (
-            SELECT * FROM (VALUES
+            SELECT * REPLACE ({bbox}) FROM (VALUES
                 ('32UNA_0_0', 'EPSG:32632', [500000.0, 5500000.0, 600080.0, 5600000.0],
                  [9.0, 49.6, 10.4, 50.6]),
                 ('32UNA_1_0', 'EPSG:32632', [600000.0, 5500000.0, 700080.0, 5600000.0],
