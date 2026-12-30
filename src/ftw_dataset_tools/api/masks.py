@@ -982,10 +982,10 @@ def _rasterize_mask(
         to_raster_crs=to_raster_crs,
     )
 
-    renumbered = False
-    # Get boundaries within bounds
-    if mask_type == MaskType.INSTANCE and (id_col or crop_column is not None):
-        boundaries = _get_geometries_in_bounds(
+    # Only an instance mask with an id or crop needs more than the shapes.
+    numbered = mask_type == MaskType.INSTANCE and (id_col or crop_column is not None)
+    if numbered:
+        rows = _get_geometries_in_bounds(
             conn,
             boundaries_path,
             boundaries_geom_col,
@@ -993,50 +993,25 @@ def _rasterize_mask(
             id_col=id_col,
             crop_column=crop_column,
         )
-        # Rasterize with ID values
-        if boundaries:
-            extent = shapely.box(*array_bounds(height, width, transform))
-            shapes, lookup, renumbered = _instance_shapes(
-                boundaries, shapes_of([row[1] for row in boundaries]), crop_column, extent
-            )
-            if shapes:
-                features.rasterize(shapes, out=mask, transform=transform, all_touched=False)
-            if instance_labels is not None and lookup is not None:
-                instance_labels.extend(lookup)
+        geometries = shapes_of([row[1] for row in rows])
     else:
-        boundaries = _get_geometries_in_bounds(conn, boundaries_path, boundaries_geom_col, bounds)
-        # Rasterize with value 1
-        if boundaries:
-            shapes = [(geometry, 1) for geometry in shapes_of([wkt for (wkt,) in boundaries])]
-            features.rasterize(shapes, out=mask, transform=transform, all_touched=False)
-
-    # Get boundary lines
+        rows = None
+        found = _get_geometries_in_bounds(conn, boundaries_path, boundaries_geom_col, bounds)
+        geometries = shapes_of([wkt for (wkt,) in found])
     boundary_lines = _get_geometries_in_bounds(
         conn, boundary_lines_path, boundary_lines_geom_col, line_bounds or bounds
     )
-
-    if boundary_lines:
-        # 3-class keeps the lines as their own class; every other type burns them
-        # as background (0), which is what separates two adjacent fields. The lines
-        # come from the labels, so they are known even in presence-only masks, where
-        # only unlabelled pixels take the unknown value.
-        line_value = 2 if mask_type == MaskType.SEMANTIC_3_CLASS else 0
-        lines = shapes_of([wkt for (wkt,) in boundary_lines])
-        if boundary_width is not None:
-            lines = [line for line in lines if not line.is_empty]
-            lines = list(shapely.buffer(np.array(lines, dtype=object), boundary_width / 2))
-        features.rasterize(
-            [(line, line_value) for line in lines],
-            out=mask,
-            transform=transform,
-            all_touched=boundary_width is None,
-        )
-
-    if instance_labels is not None:
-        visible = set(np.unique(mask)) - {background_class_value}
-        instance_labels[:] = [r for r in instance_labels if r["instance_value"] in visible]
-        if renumbered:
-            mask = _compact_instances(mask, instance_labels)
+    mask = _burn_labels(
+        mask,
+        mask_type,
+        geometries,
+        shapes_of([wkt for (wkt,) in boundary_lines]),
+        transform,
+        rows=rows,
+        crop_column=crop_column,
+        instance_labels=instance_labels,
+        boundary_width=boundary_width,
+    )
     if unknown_source:
         semantic = _rasterize_mask(
             conn,
@@ -1057,6 +1032,59 @@ def _rasterize_mask(
             line_bounds=line_bounds,
         )
         mask[(semantic == OUTSIDE_EXTENT_VALUE) & (mask == 0)] = INSTANCE_UNKNOWN_VALUE
+    return mask
+
+
+def _burn_labels(
+    mask: np.ndarray,
+    mask_type: MaskType,
+    geometries: list,
+    lines: list,
+    transform: Affine,
+    *,
+    rows: list[tuple] | None = None,
+    crop_column: str | None = None,
+    instance_labels: list[dict] | None = None,
+    boundary_width: float | None = None,
+) -> np.ndarray:
+    """Burn fields, then boundary lines, over a blank ``mask``, in its CRS.
+
+    ``rows`` are the fields' (id, geometry, crop) in paint order and number an instance
+    mask; without them every field is 1. ``instance_labels`` is filled with the lookup of
+    the instances that show. Returns the mask, a new array when it was renumbered.
+    """
+    renumbered = False
+    if rows:
+        extent = shapely.box(*array_bounds(*mask.shape, transform))
+        shapes, lookup, renumbered = _instance_shapes(rows, geometries, crop_column, extent)
+        if instance_labels is not None and lookup is not None:
+            instance_labels.extend(lookup)
+    else:
+        shapes = [(geometry, 1) for geometry in geometries]
+    if shapes:
+        features.rasterize(shapes, out=mask, transform=transform, all_touched=False)
+
+    if lines:
+        # 3-class keeps the lines as their own class; every other type burns them
+        # as background (0), which is what separates two adjacent fields. The lines
+        # come from the labels, so they are known even in presence-only masks, where
+        # only unlabelled pixels take the unknown value.
+        line_value = 2 if mask_type == MaskType.SEMANTIC_3_CLASS else 0
+        if boundary_width is not None:
+            lines = [line for line in lines if not line.is_empty]
+            lines = list(shapely.buffer(np.array(lines, dtype=object), boundary_width / 2))
+        features.rasterize(
+            [(line, line_value) for line in lines],
+            out=mask,
+            transform=transform,
+            all_touched=boundary_width is None,
+        )
+
+    if instance_labels is not None:
+        visible = set(np.unique(mask)) - {0}
+        instance_labels[:] = [r for r in instance_labels if r["instance_value"] in visible]
+        if renumbered:
+            mask = _compact_instances(mask, instance_labels)
     return mask
 
 
@@ -1128,6 +1156,9 @@ HIDDEN_FIELDS_METADATA_KEY = "ftw:hidden_fields"
 NARROW_FIELDS_TAG = "FTW_MIN_FIELD_WIDTH_M"
 # The fields file's Parquet metadata key api/field_width.py records the drop under.
 NARROW_FIELDS_METADATA_KEY = "ftw:narrow_fields"
+# On masks api/mask_redraw.py drew from the chip's own outlines: the filter, as JSON. A
+# rerun with skip_existing never keeps one.
+REDRAWN_TAG = "FTW_REDRAWN"
 
 
 def hidden_fields_tag(fields_file: str | Path) -> str | None:
@@ -1378,6 +1409,53 @@ def _instance_reusable(mask_path: Path, crop_column: str | None) -> bool:
         return False
 
 
+def _write_layer(
+    mask_type: MaskType,
+    output_path: Path,
+    source: np.ndarray,
+    crs: CRS,
+    transform: Affine,
+    *,
+    label_extent: LabelExtent | None,
+    background_class_value: int,
+    boundary_width: float | None,
+    extra_tags: dict[str, str] | None,
+    crop_column: str | None,
+    instance_labels: list[dict],
+) -> None:
+    """Write ``mask_type`` from the burned ``source``, with its tags and instance lookup."""
+    mask, tags = _output_layer(mask_type, source, label_extent, background_class_value)
+    has_unknown = _has_unknown(label_extent, background_class_value)
+    if boundary_width is not None:
+        tags = {**tags, BOUNDARY_WIDTH_TAG: _width_tag(boundary_width)}
+    if extra_tags:
+        tags = {**tags, **extra_tags}
+
+    # Instance ids are arbitrary and often global, so a viewer needs the chip's own
+    # id range to stretch over: keeping the background out of the embedded statistics
+    # makes the render's rescale start at the smallest field id.
+    write_lookup = crop_column is not None or bool(instance_labels)
+    if mask_type == MaskType.INSTANCE:
+        # Missing lookups trigger regeneration on resume; stale ones must not survive.
+        instance_labels_path(output_path).unlink(missing_ok=True)
+        kind = INSTANCE_WITH_LOOKUP if write_lookup else INSTANCE_IDS
+        tags = {**tags, INSTANCE_VALUES_TAG: kind}
+    _write_mask_raster(
+        mask,
+        output_path,
+        crs,
+        transform,
+        tags=tags,
+        nodata=_nodata(mask_type, has_unknown),
+        stats_exclude=INSTANCE_UNKNOWN_VALUE
+        if mask_type == MaskType.INSTANCE and has_unknown
+        else None,
+    )
+    if mask_type == MaskType.INSTANCE and write_lookup:
+        # Instance masks always use 0 as background, whatever the semantic masks use.
+        _write_instance_labels(output_path, crop_column, 0, instance_labels)
+
+
 def _create_masks_for_cell(
     conn: duckdb.DuckDBPyConnection,
     grid_id: str,
@@ -1451,36 +1529,19 @@ def _create_masks_for_cell(
     results: list[tuple[MaskType, MaskResult]] = []
     for mask_type, output_path in outputs:
         try:
-            mask, tags = _output_layer(mask_type, source, label_extent, background_class_value)
-            has_unknown = _has_unknown(label_extent, background_class_value)
-            if boundary_width is not None:
-                tags = {**tags, BOUNDARY_WIDTH_TAG: _width_tag(boundary_width)}
-            if filter_tags:
-                tags = {**tags, **filter_tags}
-
-            # Instance ids are arbitrary and often global, so a viewer needs the chip's own
-            # id range to stretch over: keeping the background out of the embedded statistics
-            # makes the render's rescale start at the smallest field id.
-            write_lookup = crop_column is not None or bool(instance_labels)
-            if mask_type == MaskType.INSTANCE:
-                # Missing lookups trigger regeneration on resume; stale ones must not survive.
-                instance_labels_path(output_path).unlink(missing_ok=True)
-                kind = INSTANCE_WITH_LOOKUP if write_lookup else INSTANCE_IDS
-                tags = {**tags, INSTANCE_VALUES_TAG: kind}
-            _write_mask_raster(
-                mask,
+            _write_layer(
+                mask_type,
                 output_path,
+                source,
                 raster_crs,
                 transform,
-                tags=tags,
-                nodata=_nodata(mask_type, has_unknown),
-                stats_exclude=INSTANCE_UNKNOWN_VALUE
-                if mask_type == MaskType.INSTANCE and has_unknown
-                else None,
+                label_extent=label_extent,
+                background_class_value=background_class_value,
+                boundary_width=boundary_width,
+                extra_tags=filter_tags,
+                crop_column=crop_column,
+                instance_labels=instance_labels,
             )
-            if mask_type == MaskType.INSTANCE and write_lookup:
-                # Instance masks always use 0 as background, whatever the semantic masks use.
-                _write_instance_labels(output_path, crop_column, 0, instance_labels)
         except Exception as e:
             # The earlier outputs are on disk; hand them back with the error.
             raise _PartialCellFailure(results, f"{mask_type.value}: {e}") from e
@@ -1839,13 +1900,17 @@ def _column_names(conn: duckdb.DuckDBPyConnection, path: Path) -> set[str]:
     return {row[0] for row in schema}
 
 
+#: The columns an instance mask can take its ids from, first match first.
+ID_COLUMNS = ("id", "ID", "fid", "FID", "objectid", "OBJECTID")
+
+
 def _instance_id_column(conn: duckdb.DuckDBPyConnection, boundaries_path: Path) -> str | None:
     """Find an ID column in the boundaries file to number instance masks by."""
     try:
         col_names = _column_names(conn, boundaries_path)
     except Exception:
         return None
-    for candidate in ["id", "ID", "fid", "FID", "objectid", "OBJECTID"]:
+    for candidate in ID_COLUMNS:
         if candidate in col_names:
             return candidate
     return None
@@ -1919,7 +1984,7 @@ def _reusable(
     (lon/lat instead of UTM or the reverse, another resolution, another origin), nor
     one burned with another label extent, or with one where this run has none, nor
     one burned from fields with hidden or narrow fields dropped another way (or not at
-    all), nor an instance mask burned in another paint order.
+    all), nor an instance mask burned in another paint order, nor a redrawn one.
     """
     try:
         with rasterio.open(mask_path) as src:
@@ -1929,6 +1994,7 @@ def _reusable(
                 or tags.get(BOUNDARY_WIDTH_TAG) != width_tag
                 or tags.get(UNKNOWN_VALUE_TAG) != unknown_tag
                 or tags.get(PAINT_ORDER_TAG) != paint_order_tag
+                or REDRAWN_TAG in tags
                 or any(
                     tags.get(name) != (filter_tags or {}).get(name)
                     for name in (HIDDEN_FIELDS_TAG, NARROW_FIELDS_TAG)
