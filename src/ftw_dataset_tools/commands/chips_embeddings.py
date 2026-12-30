@@ -25,7 +25,8 @@ from ftw_dataset_tools.api.source import SourceFetchError
     type=click.IntRange(min=1),
     default=api.DEFAULT_WORKERS,
     show_default=True,
-    help="Threads reading AlphaEarth COGs.",
+    help="Threads reading AlphaEarth COGs, shared by all datasets. Each adds up to 1 GB of "
+    "block cache, which is limited to half of the machine's memory.",
 )
 @click.option(
     "--resume/--no-resume",
@@ -51,7 +52,8 @@ def chips_embeddings_cmd(
     licenses; needs split_admin2_v1 and license_category); --all-rows embeds every row.
 
     AlphaEarth is by Google and Google DeepMind, CC BY 4.0; the output's metadata says so.
-    Finished datasets are kept in OUTPUT_FILE.parts/ until the run completes.
+    Datasets run concurrently on the same --workers threads. Finished ones are kept in
+    OUTPUT_FILE.parts/ until the run completes.
 
     \b
     CHIPS_FILE: Chips (Geo)Parquet in EPSG:4326 with dataset, id and geometry
