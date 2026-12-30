@@ -168,7 +168,11 @@ def connect(spill: Path) -> duckdb.DuckDBPyConnection:
 def _rank(
     con: duckdb.DuckDBPyConnection, path: Path, geom_col: str, crop_column: str | None
 ) -> dict:
-    """Each field's paint rank, bounds and area, by row; the rank follows the fields alone."""
+    """Each field's paint rank, bounds and area, by row; the rank follows the fields alone.
+
+    Except for fields with one geometry and no id or crop to tell them apart: which of them is
+    dropped follows the row order. The masks are the same either way, the attributes may not be.
+    """
     id_col = _instance_id_column(con, path)
     order = instance_paint_order(id_col, geom_col, crop_column)
     paint = f"row_number() OVER (ORDER BY {order})"
