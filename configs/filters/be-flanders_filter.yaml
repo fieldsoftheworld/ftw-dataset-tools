@@ -1,6 +1,6 @@
 # Class filter used for Belgium (Flanders) field boundaries.
 # Excluded classes are those that are not considered agricultural fields, e.g. forest, ecological protection areas.
-# Notable exclusions: grassland, pasture, meadows, grasses and grass/cover mixtures, flowers and
+# Notable exclusions: grassland, grass/cover mixtures, flowers and
 # non-woody ornamental plants, greenhouse / "protected cultivation", mushrooms, fallow / derelict land,
 # afforestation & forest, tree rows/groups, and non-agricultural areas (buildings, water, infrastructure).
 # Notable inclusions: cereals, maize, legumes, oilseeds, potatoes, sugar & fodder beet, field vegetables,

@@ -12,6 +12,7 @@ reproducibility.
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, datetime
 from pathlib import Path
@@ -152,7 +153,11 @@ def _max_area_ha(raw: Any, include: list[str], path: Path) -> dict[str, float]:
             raise ClassFilterError(
                 f"Class filter {path}: 'max_area_ha' class {name!r} is not in 'include'."
             )
-        if isinstance(value, bool) or not isinstance(value, int | float) or not value > 0:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int | float)
+            or not 0 < value < math.inf
+        ):
             raise ClassFilterError(
                 f"Class filter {path}: 'max_area_ha' of {name!r} must be a positive number."
             )
@@ -266,9 +271,14 @@ class ClassFilter:
         """Return the first candidate column present in ``available``.
 
         Raises:
-            ClassFilterError: If none of the candidate columns are present.
+            ClassFilterError: If none of the candidate columns, or no ``blank_column``, is present.
         """
         available = set(available)
+        if self.blank_column is not None and self.blank_column not in available:
+            raise ClassFilterError(
+                f"The class filter's 'blank_column' {self.blank_column!r} is not in the "
+                f"fields file. Available columns: {sorted(available)}"
+            )
         for candidate in self.column_candidates():
             if candidate in available:
                 return candidate
@@ -1040,6 +1050,10 @@ class DatasetConfig:
             del data["stages"]["masks"]["boundary_width_m"]
         if self.source_title is None:
             del data["source_title"]
+        if self.class_filter is not None:
+            for key in ("blank_column", "max_area_ha"):
+                if not data["class_filter"][key]:
+                    del data["class_filter"][key]
         if not self.stages.masks.drop_hidden_fields:
             del data["stages"]["masks"]["drop_hidden_fields"]
             del data["stages"]["masks"]["hidden_field_share"]

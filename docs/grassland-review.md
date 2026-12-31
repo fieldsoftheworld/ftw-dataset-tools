@@ -29,7 +29,8 @@ crop:
   green-manure grasses
 - grassland fallow, and grassland taken out of production
 
-Grass grown for seed keeps whatever decision each filter already made for it.
+Grass grown for seed keeps whatever decision each filter already made for it, apart from Flanders
+(see [Later changes](#later-changes-2026-12)).
 
 ## Decisions by filter
 
@@ -40,7 +41,7 @@ Only the managed part of it moved.
 | Filter | Reviewed | Old filter keeps | Grassland | Decision | Kept background |
 |---|---|---|---|---|---|
 | austria | at_2025 | 39% | 57% | include managed meadows and pastures (636, 637, 642, 701, 710, 715–717) and arable sequences with forage grass (177, 663) | Almweide (992, 28% of area), Hutweide (707, 722, 723), Bergmähder (708), Streuwiese (704), Grünlandbrache (721) |
-| be-flanders | be_vlg_2025 | 62% | 35% | include grassland (60), grass-herb (63), grass-legume (745) | pasture with trees (9823), natural grassland (9828, 9829), turf, seed grass, green cover |
+| be-flanders | be_vlg_2025 | 62% | 35% | include grassland (60), grass-herb (63), grass-legume (745) | pasture with trees (9823), natural grassland (9828, 9829), turf, green cover |
 | be-wallonia | be_wal_2022 | 50% | 50% | include Prairie et fourrage (6) | — |
 | switzerland | ch_zh_2025, ch_be_2025 | 14–36% | 51–84% | include artificial, permanent, extensive and low-intensity meadows and home pastures (601, 611–613, 616, 617, 660, 697) | summer and common pastures (930, 933; 41% of Bern), forest pastures (618, 625), summering hay meadows (621–623, 935), litter meadows (851, 936), riverside meadows (635), biodiversity areas (693, 694), non-eligible grassland (698), pig and poultry pasture (602) |
 | de-bb-nds-nrw | de_nds_2025 | 68% | 28% | include meadows, mowing pastures, pastures, Ackergras, Festwiese, alternating and permanent grassland, reseeded permanent grassland (444) | Weiden und Almen (453), montane meadows (465, 467), Streuwiesen (458), heath (492), Altgrasstreifen (93), set-aside and out of production (567, 592), energy grasses |
@@ -120,7 +121,8 @@ keep-out lists.
 
 ## Later changes (2026-12)
 
-Checked on random samples over the Q2 Sentinel-2 mosaics:
+These supersede the decisions above. The first three were checked on random samples over the Q2
+Sentinel-2 mosaics:
 
 - **Forage grasses in Spain and Catalonia** (ryegrass, fescue, cocksfoot, bluegrass, bent, timothy
   and ryegrass mixtures) are field. They look like the arable fields around them.

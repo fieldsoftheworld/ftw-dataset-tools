@@ -11,7 +11,7 @@ import yaml
 from shapely.geometry import box
 
 from ftw_dataset_tools.api import class_filter as cf_module
-from ftw_dataset_tools.api.config import ClassFilter, ClassFilterError
+from ftw_dataset_tools.api.config import ClassFilter, ClassFilterError, DatasetConfig
 
 
 @pytest.fixture
@@ -272,6 +272,16 @@ class TestBlankColumnAndMaxArea:
         assert cf.blank_column == "name"
         assert cf.max_area_ha == {"2": 100.0}
 
+    def test_recorded_only_when_set(self) -> None:
+        config = DatasetConfig.from_dict({"fields_file": "f.parquet"})
+        for cf, keys in (
+            (ClassFilter("code", ["1"], []), set()),
+            (self._filter(max_area_ha={"2": 1.0}), {"blank_column", "max_area_ha"}),
+        ):
+            config.class_filter = cf
+            written = config.config_dict()["class_filter"]
+            assert set(written) & {"blank_column", "max_area_ha"} == keys
+
     @pytest.mark.parametrize(
         ("key", "value", "match"),
         [
@@ -279,6 +289,7 @@ class TestBlankColumnAndMaxArea:
             ("max_area_ha", [1], "map classes"),
             ("max_area_ha", {"other": 1}, "not in 'include'"),
             ("max_area_ha", {"a": 0}, "positive"),
+            ("max_area_ha", {"a": float("inf")}, "positive"),
             ("max_area_ha", {"a": True}, "positive"),
             ("max_area_ha", {"a": "ten"}, "positive"),
         ],

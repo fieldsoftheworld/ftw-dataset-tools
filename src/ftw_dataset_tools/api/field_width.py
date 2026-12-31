@@ -96,7 +96,7 @@ def measures(path: Path, geom_col: str) -> tuple[str, str]:
     units = {axis.unit_name.lower() for axis in crs.axis_info}
     if not units or not units <= _METRE_UNITS:
         raise FieldWidthError(
-            f"Cannot measure field widths in {path.name}: its CRS ({crs.name}) is in "
+            f"Cannot measure fields in {path.name}: its CRS ({crs.name}) is in "
             f"{', '.join(sorted(units)) or 'unknown units'}, not metres"
         )
     return f"ST_Area({g})", f"ST_Perimeter({g})"

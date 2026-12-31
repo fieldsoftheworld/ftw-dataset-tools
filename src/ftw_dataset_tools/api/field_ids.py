@@ -260,7 +260,8 @@ class _Layout:
     metrics: tuple[str, ...]
     core: tuple[str, ...]  # attrs that are neither metrics nor the id
     crop_col: str | None
-    keep_sql: str = "FALSE"  # whether the class filter includes a row's class
+    class_sql: str = "NULL"  # a row's class, for the class filter
+    max_area: dict[str, float] = field(default_factory=dict)  # m² limit per included class
     to_area_crs: Any = None  # shapely.transform function from the file's CRS to AREA_CRS
 
 
@@ -273,7 +274,7 @@ class _Row:
     shape: Any  # source CRS
     area: float  # m², of the valid geometry in AREA_CRS
     projected: Any
-    keep: bool = False  # the class filter includes the row's class
+    keep: bool = False  # the class filter counts the row as field
     crop: str | None = None  # the crop name, as DuckDB casts it to text
 
 
@@ -451,12 +452,11 @@ def _resolve(rows: list[_Row], layout: _Layout) -> _Outcome:
 # --------------------------------------------------------------------------- #
 
 
-def _preference(columns: list[str], cf: ClassFilter | None) -> tuple[str | None, str]:
-    """The class filter's column in these fields, and SQL for whether it includes a row."""
+def _max_areas(cf: ClassFilter | None) -> dict[str, float]:
+    """The largest area (m²) at which each class the filter includes counts as field."""
     if cf is None:
-        return None, "FALSE"
-    column = cf.resolve_column(columns)
-    return column, f"coalesce({class_filter.include_condition(cf, column)}, FALSE)"
+        return {}
+    return {c: cf.max_area_ha.get(c, math.inf) * 10_000 for c in cf.include}
 
 
 def _crop_column(columns: list[str], keep_col: str | None) -> str | None:
@@ -497,7 +497,7 @@ def _layout(columns: list[str], path: Path, id_col: str, cf: ClassFilter | None)
     _require_wkb(path, geom_col)
     bbox_col = _bbox_column(columns, path)
     attrs, metrics = _attributes(columns, geom_col, bbox_col)
-    keep_col, keep_sql = _preference(columns, cf)
+    keep_col = cf.resolve_column(columns) if cf is not None else None
     to_area_crs = reprojector(geoparquet_crs(path, geom_col), AREA_CRS)
     return _Layout(
         id_col=id_col,
@@ -507,7 +507,8 @@ def _layout(columns: list[str], path: Path, id_col: str, cf: ClassFilter | None)
         metrics=metrics,
         core=tuple(c for c in attrs if c not in (*metrics, id_col)),
         crop_col=_crop_column(columns, keep_col),
-        keep_sql=keep_sql,
+        class_sql=class_filter.class_sql(keep_col, cf.blank_column) if cf is not None else "NULL",
+        max_area=_max_areas(cf),
         to_area_crs=to_area_crs,
     )
 
@@ -518,7 +519,7 @@ def _crop_sql(layout: _Layout) -> str:
     return f"CAST({_quote(layout.crop_col)} AS VARCHAR)"
 
 
-_DERIVED = ["_pos", "_id_text", "_keep", "_crop_text"]
+_DERIVED = ["_pos", "_id_text", "_class", "_crop_text"]
 
 
 def _read_groups(
@@ -528,7 +529,7 @@ def _read_groups(
     quoted = _quote(layout.id_col)
     table = con.execute(f"""
         SELECT file_row_number AS _pos, CAST({quoted} AS VARCHAR) AS _id_text,
-               {layout.keep_sql} AS _keep, {_crop_sql(layout)} AS _crop_text,
+               {layout.class_sql} AS _class, {_crop_sql(layout)} AS _crop_text,
                * EXCLUDE (file_row_number)
         FROM read_parquet('{sql_path(src)}', file_row_number = true)
         WHERE {quoted} IN (SELECT {quoted} FROM dup_ids)""").fetch_arrow_table()
@@ -541,6 +542,7 @@ def _read_groups(
     areas = shapely.area(projected)
     groups: dict[str, list[_Row]] = defaultdict(list)
     for i, record in enumerate(records):
+        area = float(areas[i]) if math.isfinite(areas[i]) else 0.0
         groups[id_texts[i]].append(
             _Row(
                 pos=positions[i],
@@ -548,9 +550,9 @@ def _read_groups(
                 id_text=id_texts[i],
                 key=_content_key(record, layout),
                 shape=shapes[i],
-                area=float(areas[i]) if math.isfinite(areas[i]) else 0.0,
+                area=area,
                 projected=projected[i],
-                keep=derived["_keep"][i],
+                keep=area <= layout.max_area.get(derived["_class"][i], -1.0),
                 crop=derived["_crop_text"][i],
             )
         )
