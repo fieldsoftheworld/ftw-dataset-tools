@@ -760,6 +760,12 @@ judged yet. A judgment goes in `LICENSES` in `api/chips_table.py`. `presence_onl
 collection's `ftw:presence_only`, and `background` its `ftw:background` (a background
 collection, whose chips have no field).
 
+`q1_nodata_pct` to `q4_nodata_pct` are the share (0-100) of the chip with no data in each
+Sentinel-2 quarterly mosaic, so training can leave out a quarter that is mostly missing. They
+come from the `ftw:q1_nodata_pct` to `ftw:q4_nodata_pct` in each dataset's `items.parquet`
+and are read again on every build. Chips without quarterly mosaics have nulls, and the build
+logs how many by dataset. They don't show cloud or haze left in the mosaic.
+
 The other columns are `dataset`, `group`, `id`, `block` (the chip's 3x3 grid block), the
 admin names, `geometry` and `bbox`. Rows are sorted by group, dataset and id, so
 `read_parquet(...) WHERE dataset = 'at_2024'` reads few row groups. The file is GeoParquet.

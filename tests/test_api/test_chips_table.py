@@ -16,6 +16,8 @@ import pytest
 
 from ftw_dataset_tools.api import chips_table
 from ftw_dataset_tools.api.chips_table import (
+    NODATA_COLUMNS,
+    QUARTERS,
     ChipsTableError,
     build_chips_table,
     read_drop_chips,
@@ -292,6 +294,7 @@ def test_build_columns_order_and_geoparquet(later: Path) -> None:
         "unit_admin2_v1",
         "split_admin2_v1",
         *chips_table._LAND_COVER,
+        *NODATA_COLUMNS,
         "geometry",
         "bbox",
     ]
@@ -1028,7 +1031,8 @@ def test_build_moves_frozen_units_with_presence_only_chips_and_reports_them(
     assert got[("aa_2021", AA[2][0])] == "val", "a unit without a presence-only chip stays"
     before, after = table(frozen), table(out)
     assert all(after[key] == before[key] for key in before), "the other split columns never move"
-    moves = [r.getMessage() for r in caplog.records if "land cover" not in r.getMessage()]
+    messages = [r.getMessage() for r in caplog.records]
+    moves = [m for m in messages if "land cover" not in m and "nodata_pct" not in m]
     assert moves == [
         "split_admin2_v1: 1 test units (2 chips) moved to train",
         "  aa_2021 (not presence-only): 2 test chips in 1 units",
@@ -1182,7 +1186,10 @@ def test_land_cover_columns_join_by_id_and_dataset_year(world: World) -> None:
     assert lc[("bb_2022", SHARED)] == (2022, True, 55.5), "the dataset's own year picks the row"
     assert lc[("aa_2021", "ftw-33TUN0602")] == (None, None, None), "no row: null"
     cols = [r[0] for r in duckdb.connect().execute(f"DESCRIBE SELECT * FROM '{out}'").fetchall()]
-    assert cols[cols.index("split_admin2_v1") + 1 : cols.index("geometry")] == list(LC)
+    assert cols[cols.index("split_admin2_v1") + 1 : cols.index("geometry")] == [
+        *LC,
+        *NODATA_COLUMNS,
+    ]
 
 
 def test_land_cover_is_carried_from_the_previous_table(world: World, tmp_path: Path) -> None:
@@ -1269,3 +1276,80 @@ def test_previous_null_land_cover_is_filled_by_the_file(world: World, tmp_path: 
     filled = write_land_cover(tmp_path / "filled.parquet", [(SHARED, 2021, 2021, 8.0)])
     out = build_with(world, filled, first)
     assert land_cover_of(out)[("aa_2021", SHARED)] == (2021, True, 8.0)
+
+
+# --------------------------------------------------------------------------- #
+# Missing pixels per quarter
+# --------------------------------------------------------------------------- #
+
+
+def link_items(folder: Path) -> None:
+    """Give the collection in ``folder`` an items asset."""
+    collection = json.loads((folder / "collection.json").read_text())
+    collection["assets"]["items"] = {"href": "./items.parquet"}
+    (folder / "collection.json").write_text(json.dumps(collection))
+
+
+def write_items(path: Path, rows: list[tuple], quarters: tuple[str, ...] = QUARTERS) -> None:
+    """rows: (item id, one share per quarter), with the columns ``items.parquet`` has."""
+    columns = ["id", *(f"ftw:{q}_nodata_pct" for q in quarters)]
+    frame = pd.DataFrame(rows, columns=columns).astype(dict.fromkeys(columns[1:], "float64"))
+    con = duckdb.connect()
+    con.register("items_df", frame)
+    con.execute(f"COPY (SELECT * FROM items_df) TO '{path}' (FORMAT parquet)")
+    con.close()
+
+
+def nodata_of(path: Path) -> dict[tuple[str, str], tuple]:
+    con = duckdb.connect()
+    rows = con.execute(
+        f"SELECT dataset, id, {', '.join(NODATA_COLUMNS)} FROM read_parquet('{path}')"
+    ).fetchall()
+    con.close()
+    return {(r[0], r[1]): r[2:] for r in rows}
+
+
+def test_nodata_comes_from_the_chips_items(world: World, caplog) -> None:
+    link_items(world.catalog / "zz" / "aa_2021")
+    write_items(
+        world.base / "zz" / "aa_2021" / "items.parquet",
+        [
+            (f"{SHARED}_2021", 0.0, 12.5, 0.1, 100.0),
+            (f"{SHARED}_2021_q1_s2", None, None, None, None),
+            ("ftw-33TUN0002_2021", 1.0, 2.0, 3.0, 4.0),
+            ("ftw-33TUN9998_2021", 9.0, 9.0, 9.0, 9.0),  # not in the chips file
+        ],
+    )
+    with caplog.at_level(logging.WARNING):
+        got = nodata_of(world.build(world.root / "boot.parquet"))
+    assert len(got) == 5, "the join adds no rows"
+    assert got[("aa_2021", SHARED)] == (0.0, 12.5, 0.1, 100.0)
+    assert got[("aa_2021", "ftw-33TUN0002")] == (1.0, 2.0, 3.0, 4.0)
+    assert got[("aa_2021", "ftw-33TUN0602")] == (None,) * 4, "a chip without an item"
+    assert got[("bb_2022", SHARED)] == (None,) * 4, "the same id in another dataset"
+    assert "3 chips have no q1_nodata_pct to q4_nodata_pct (aa_2021 1, bb_2022 2)" in caplog.text
+
+
+def test_nodata_of_a_local_build_is_never_carried(world: World) -> None:
+    link_items(world.catalog / "zz" / "aa_2021")
+    published = world.base / "zz" / "aa_2021" / "items.parquet"
+    write_items(published, [(f"{SHARED}_2021", 1.0, 1.0, 1.0, 1.0)])
+    first = world.build(world.root / "boot.parquet", name="first")
+    folder = world.local("aa_2021", STAGED_ROWS)
+    link_items(folder)
+    write_items(folder / "items.parquet", [(f"{SHARED}_2021", 7.0, 8.0)], ("q1", "q3"))
+    got = nodata_of(world.build(first, local=("aa_2021",), name="second"))
+    assert got[("aa_2021", SHARED)] == (7.0, None, 8.0, None)
+
+
+def test_items_without_mosaics_give_nulls(world: World) -> None:
+    link_items(world.catalog / "zz" / "aa_2021")
+    write_items(world.base / "zz" / "aa_2021" / "items.parquet", [(f"{SHARED}_2021",)], ())
+    got = nodata_of(world.build(world.root / "boot.parquet"))
+    assert set(got.values()) == {(None,) * 4}
+
+
+def test_missing_items_file_is_refused(world: World) -> None:
+    link_items(world.catalog / "zz" / "aa_2021")
+    with pytest.raises(ChipsTableError, match=r"aa_2021: .*items\.parquet"):
+        world.build(world.root / "boot.parquet")
