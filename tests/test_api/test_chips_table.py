@@ -386,6 +386,8 @@ def test_a_local_rebuild_keeps_the_published_train_and_val(world: World, later: 
     assert t[("bb_2022", "ftw-33TUN2020")][1] == "val", "published as val"
     assert t[("bb_2022", "ftw-33TUN4040")][1] == "val", "a new chip takes its file's split"
     assert t[("bb_2022", SHARED)][1] == "train", "test follows the source, not the old table"
+    t = table(world.build(later, local=("bb_2022",), drop={"bb_2022"}))
+    assert t[("bb_2022", "ftw-33TUN2020")][1] == "train", "--drop takes the file's split"
 
 
 def test_label_extent_share_of_each_chip(world: World, later: Path) -> None:
@@ -420,6 +422,12 @@ def test_label_extent_of_a_dataset_without_one(presence_only: bool, expected: st
         "aa_2021", "zz", "c.parquet", None, 2.0, presence_only=presence_only
     )
     assert chips_table._label_extent_select(item, {"id"}).startswith(expected)
+
+
+def test_a_label_extent_without_its_column_is_refused() -> None:
+    item = chips_table.DatasetInput("aa_2021", "zz", "c.parquet", None, 2.0, label_extent=True)
+    with pytest.raises(ChipsTableError, match="has no label_extent_pct"):
+        chips_table._label_extent_select(item, {"id"})
 
 
 def test_published_predefined_without_split_type_keeps_its_split(world: World, later: Path) -> None:

@@ -15,7 +15,8 @@ filters on ``dataset`` skips most row groups. Columns, in order:
     every build carries it over from the previous table, and chips added later get null.
   - ``split_predefined``: the source's own split, for collections with
     ``ftw:split_type: predefined``; null elsewhere. Read from the chips file of a local
-    dataset; carried over from the previous table for the others.
+    dataset, except that a chip in the previous table keeps its train or val from there
+    (unless ``drop`` names the dataset); carried over for the others.
   - ``split_hash_v1``: ``block3x3-hash`` at 80/10/10 with the salt pinned here
     (``HASH_SALT``). A block's split comes from a stable hash of its id, so a location has
     the same split in every dataset and year, and new chips never move existing ones; a
@@ -30,6 +31,9 @@ filters on ``dataset`` skips most row groups. Columns, in order:
     :func:`admin2_splits`), except that a unit that gains a presence-only chip becomes
     train.
 
+- ``label_extent_pct``: the share (0-100, rounded to 0.01) of the chip where unlabelled land
+  is background rather than unknown, from the chips file; 100 for a dataset without a label
+  extent, null for a presence-only one.
 - ``landcover_year``, ``landcover_year_exact``, ``landcover_dominant``,
   ``landcover_<class>_pct`` and ``landcover_nodata_pct``: the Impact Observatory 10 m
   annual land-cover shares of the chip (see :mod:`land_cover_table`), context for error
@@ -250,6 +254,7 @@ class DatasetInput:
     license: str | None = None
     license_url: str | None = None
     presence_only: bool = False
+    label_extent: bool = False
     background: bool = False
     local: bool = False  # read from a local build rather than the published files
     items: str | None = None  # path or URL of items.parquet, when the collection links one
@@ -276,6 +281,7 @@ def license_fields(collection: dict) -> dict:
         "license": license,
         "license_url": url,
         "presence_only": bool(collection.get("ftw:presence_only", False)),
+        "label_extent": bool(collection.get("ftw:label_extent", False)),
     }
 
 
@@ -544,6 +550,11 @@ def _label_extent_select(item: DatasetInput, cols: set[str]) -> str:
     From the chips file; 100 for a dataset without a label extent, whose labels are taken
     as complete, and null for a presence-only one, whose unlabelled land is all unknown.
     """
+    if item.label_extent and LABEL_EXTENT_COLUMN not in cols:
+        raise ChipsTableError(
+            f"{item.dataset}: the collection has a label extent, but {item.chips} has no "
+            f"{LABEL_EXTENT_COLUMN} column"
+        )
     if item.presence_only:
         value = "NULL"
     else:
@@ -926,7 +937,8 @@ def _carry_frozen(
     """Fill ``split_legacy`` and ``split_predefined`` from the previous table.
 
     A local rebuild keeps each chip's train or val from the previous table too, since val is
-    a sample of the source's train chips; test follows its file, as the source says it.
+    a sample of the source's train chips; test follows its file, as the source says it. A
+    source that gains its own val needs ``drop`` to replace the sample.
 
     Refuses when a dataset of the previous table is not an input (its frozen splits would be
     lost), unless ``drop`` names it, and when chips with a frozen split are gone, unless
@@ -948,10 +960,14 @@ def _carry_frozen(
                      AND rows.dataset IN (SELECT unnest(?))""",
         [predefined],
     )
-    con.execute("""UPDATE rows SET split_predefined = prev.split_predefined FROM prev
+    con.execute(
+        """UPDATE rows SET split_predefined = prev.split_predefined FROM prev
                    WHERE rows.dataset = prev.dataset AND rows.id = prev.id
+                     AND rows.dataset NOT IN (SELECT unnest(?::VARCHAR[]))
                      AND rows.split_predefined IN ('train', 'val')
-                     AND prev.split_predefined IN ('train', 'val')""")
+                     AND prev.split_predefined IN ('train', 'val')""",
+        [sorted(drop)],
+    )
 
 
 def check_hash_unchanged(con: duckdb.DuckDBPyConnection) -> None:
