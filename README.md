@@ -281,6 +281,15 @@ same filter is reused across datasets that name the column differently:
 column: [crop_code, "crop:code"]   # use whichever one the fields file has
 ```
 
+Two more optional keys cover sources where the class alone isn't enough:
+
+```yaml
+blank_column: "crop:name"          # where `column` is blank, the class is this column's value
+max_area_ha: {rough pasture: 100}  # larger polygons of this `include` class are background
+```
+
+The values of `blank_column` go in the same `include` and `exclude` lists.
+
 #### Label extent (optional)
 
 Some label sets are complete only inside their own sample tiles: every field inside a

@@ -51,6 +51,7 @@ import duckdb
 import pyarrow as pa
 import shapely
 
+from ftw_dataset_tools.api import class_filter
 from ftw_dataset_tools.api.chip_grid import reprojector
 from ftw_dataset_tools.api.geo import (
     detect_geometry_column,
@@ -259,8 +260,7 @@ class _Layout:
     metrics: tuple[str, ...]
     core: tuple[str, ...]  # attrs that are neither metrics nor the id
     crop_col: str | None
-    keep_col: str | None = None
-    keep_values: frozenset[str] = frozenset()
+    keep_sql: str = "FALSE"  # whether the class filter includes a row's class
     to_area_crs: Any = None  # shapely.transform function from the file's CRS to AREA_CRS
 
 
@@ -451,13 +451,12 @@ def _resolve(rows: list[_Row], layout: _Layout) -> _Outcome:
 # --------------------------------------------------------------------------- #
 
 
-def _preference(
-    columns: list[str], class_filter: ClassFilter | None
-) -> tuple[str | None, frozenset[str]]:
-    """The class filter's column in these fields and the values it includes."""
-    if class_filter is None:
-        return None, frozenset()
-    return class_filter.resolve_column(columns), frozenset(class_filter.include)
+def _preference(columns: list[str], cf: ClassFilter | None) -> tuple[str | None, str]:
+    """The class filter's column in these fields, and SQL for whether it includes a row."""
+    if cf is None:
+        return None, "FALSE"
+    column = cf.resolve_column(columns)
+    return column, f"coalesce({class_filter.include_condition(cf, column)}, FALSE)"
 
 
 def _crop_column(columns: list[str], keep_col: str | None) -> str | None:
@@ -492,15 +491,13 @@ def _require_wkb(path: Path, geom_col: str) -> None:
         raise FieldIdsError(f"{path.name}: only WKB geometries are supported, not {encoding}")
 
 
-def _layout(
-    columns: list[str], path: Path, id_col: str, class_filter: ClassFilter | None
-) -> _Layout:
+def _layout(columns: list[str], path: Path, id_col: str, cf: ClassFilter | None) -> _Layout:
     _check_reserved(columns, path)
     geom_col = detect_geometry_column(path) or "geometry"
     _require_wkb(path, geom_col)
     bbox_col = _bbox_column(columns, path)
     attrs, metrics = _attributes(columns, geom_col, bbox_col)
-    keep_col, keep_values = _preference(columns, class_filter)
+    keep_col, keep_sql = _preference(columns, cf)
     to_area_crs = reprojector(geoparquet_crs(path, geom_col), AREA_CRS)
     return _Layout(
         id_col=id_col,
@@ -510,18 +507,9 @@ def _layout(
         metrics=metrics,
         core=tuple(c for c in attrs if c not in (*metrics, id_col)),
         crop_col=_crop_column(columns, keep_col),
-        keep_col=keep_col,
-        keep_values=keep_values,
+        keep_sql=keep_sql,
         to_area_crs=to_area_crs,
     )
-
-
-def _keep_sql(layout: _Layout) -> str:
-    """Whether the class filter includes a row, matched as its filter stage does."""
-    if layout.keep_col is None or not layout.keep_values:
-        return "FALSE"
-    literals = ", ".join("'" + v.replace("'", "''") + "'" for v in sorted(layout.keep_values))
-    return f"coalesce(CAST({_quote(layout.keep_col)} AS VARCHAR) IN ({literals}), FALSE)"
 
 
 def _crop_sql(layout: _Layout) -> str:
@@ -540,7 +528,7 @@ def _read_groups(
     quoted = _quote(layout.id_col)
     table = con.execute(f"""
         SELECT file_row_number AS _pos, CAST({quoted} AS VARCHAR) AS _id_text,
-               {_keep_sql(layout)} AS _keep, {_crop_sql(layout)} AS _crop_text,
+               {layout.keep_sql} AS _keep, {_crop_sql(layout)} AS _crop_text,
                * EXCLUDE (file_row_number)
         FROM read_parquet('{sql_path(src)}', file_row_number = true)
         WHERE {quoted} IN (SELECT {quoted} FROM dup_ids)""").fetch_arrow_table()

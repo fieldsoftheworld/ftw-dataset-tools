@@ -284,6 +284,9 @@ include:
   - 63  # Grass herb mixture
   - 745  # Mixture of grass and leguminous plants (other than grass clover or grass alfalfa)
 
+  # Grass grown for seed (2026-12 visual review, see docs/grassland-review.md)
+  - 601  # Seed grasses
+
 exclude:
   - 1  # Main buildings
   - 2  # Other stables and buildings
@@ -307,7 +310,6 @@ exclude:
   - 96  # Non-edible horticultural crops
   - 98  # Fauna mixture
   - 100  # Unsown arable land (data-only)
-  - 601  # Seed grasses
   - 635  # Cover mix: mostly Japanese oats, no legumes
   - 638  # Festulolium
   - 647  # Other non-flowery green cover plants

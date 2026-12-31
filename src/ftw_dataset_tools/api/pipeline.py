@@ -814,7 +814,7 @@ def stage_filter(ctx: PipelineContext) -> None:
 def _apply_class_filter(ctx: PipelineContext, cf: config_module.ClassFilter) -> None:
     column = class_filter.resolve_column(ctx.output_fields_path, cf)
     logger.info(f"Filtering fields by column '{column}'...")
-    distinct = class_filter.get_distinct_classes(ctx.output_fields_path, column)
+    distinct = class_filter.get_distinct_classes(ctx.output_fields_path, column, cf.blank_column)
     cf.validate_against(distinct)
     class_filter.write_filtered_fields(
         ctx.output_fields_path, ctx.field_polygons_path, cf, column=column

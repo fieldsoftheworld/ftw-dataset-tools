@@ -117,3 +117,16 @@ from `grass_review.py <dataset_id> <filter.yaml> <imagery_year> <out_dir>`, whic
 harmonized source over HTTP and the mosaics from the Source Cooperative mirror. The class moves
 were made by `grass_filters.py`, which matches grassland by name and applies per-filter
 keep-out lists.
+
+## Later changes (2026-12)
+
+Checked on random samples over the Q2 Sentinel-2 mosaics:
+
+- **Forage grasses in Spain and Catalonia** (ryegrass, fescue, cocksfoot, bluegrass, bent, timothy
+  and ryegrass mixtures) are field. They look like the arable fields around them.
+- **Seed grass in Flanders** (601) is field for the same reason.
+- **Ireland's "Permanent Pasture" over 100 ha** is background (`max_area_ha`): about 1,700 parcels
+  and 385,000 ha a year. In 48 parcels from 2024, 45 were visible and nearly all of those were open
+  hill, bog or bare rock without field boundaries. Parcels of 50 to 100 ha are mixed and stay field.
+- **Portugal's parcels with a crop name but no code** (2017-2019) are classed by the name
+  (`blank_column`).

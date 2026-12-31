@@ -216,3 +216,75 @@ class TestBundledFilters:
         cf.validate_against({"AF", "Wa"})  # no raise
         assert "Wa" in cf.exclude
         assert "WA" in cf.exclude
+
+
+class TestBlankColumnAndMaxArea:
+    """A class read from a second column, and classes that are fields only up to a size."""
+
+    @pytest.fixture
+    def fields(self, tmp_path: Path) -> Path:
+        gdf = gpd.GeoDataFrame(
+            {
+                "id": [1, 2, 3, 4, 5, 6, 7],
+                "code": ["1", "", " ", None, "", "2", "2"],
+                "name": ["olives", "silage", "scrub", "silage", None, "x", "x"],
+            },
+            # About 71 m x 111 m per 0.001 degree at 50 N: 0.8 ha, and 78 ha for the last.
+            geometry=[box(10 + i, 50, 10.001 + i, 50.001) for i in range(6)]
+            + [box(10, 50, 10.01, 50.01)],
+            crs="EPSG:4326",
+        )
+        path = tmp_path / "fields.parquet"
+        gdf.to_parquet(path)
+        return path
+
+    def _filter(self, **kwargs: object) -> ClassFilter:
+        return ClassFilter(
+            "code", ["1", "2", "silage"], ["", " ", "scrub"], blank_column="name", **kwargs
+        )
+
+    def _kept(self, fields: Path, cf: ClassFilter) -> list[int]:
+        out = cf_module.write_filtered_fields(fields, fields.with_name("out.parquet"), cf)
+        return sorted(gpd.read_parquet(out)["id"])
+
+    def test_blank_codes_take_the_name(self, fields: Path) -> None:
+        distinct = cf_module.get_distinct_classes(fields, "code", "name")
+        assert distinct == {"1", "2", "silage", "scrub", ""}
+        assert self._kept(fields, self._filter()) == [1, 2, 4, 6, 7]
+
+    def test_missing_blank_column(self, fields: Path) -> None:
+        with pytest.raises(ClassFilterError, match="'nope' not found"):
+            cf_module.get_distinct_classes(fields, "code", "nope")
+
+    @pytest.mark.parametrize("crs", ["EPSG:4326", "EPSG:32632"])
+    def test_larger_polygons_of_a_class_are_background(self, fields: Path, crs: str) -> None:
+        gdf = gpd.read_parquet(fields)
+        gdf[gdf["id"].isin([1, 2, 7])].to_crs(crs).to_parquet(fields)
+        assert self._kept(fields, self._filter(max_area_ha={"2": 77.0})) == [1, 2]
+        assert self._kept(fields, self._filter(max_area_ha={"2": 81.0})) == [1, 2, 7]
+        assert self._kept(fields, self._filter(max_area_ha={"1": 0.5})) == [2, 7]
+
+    def test_read_from_file(self, tmp_path: Path) -> None:
+        path = tmp_path / "f.yaml"
+        data = {"column": "code", "include": [2], "blank_column": "name", "max_area_ha": {2: 100}}
+        path.write_text(yaml.safe_dump(data))
+        cf = ClassFilter.from_file(path)
+        assert cf.blank_column == "name"
+        assert cf.max_area_ha == {"2": 100.0}
+
+    @pytest.mark.parametrize(
+        ("key", "value", "match"),
+        [
+            ("blank_column", ["a"], "column name"),
+            ("max_area_ha", [1], "map classes"),
+            ("max_area_ha", {"other": 1}, "not in 'include'"),
+            ("max_area_ha", {"a": 0}, "positive"),
+            ("max_area_ha", {"a": True}, "positive"),
+            ("max_area_ha", {"a": "ten"}, "positive"),
+        ],
+    )
+    def test_malformed(self, tmp_path: Path, key: str, value: object, match: str) -> None:
+        path = tmp_path / "f.yaml"
+        path.write_text(yaml.safe_dump({"column": "c", "include": ["a"], key: value}))
+        with pytest.raises(ClassFilterError, match=match):
+            ClassFilter.from_file(path)
