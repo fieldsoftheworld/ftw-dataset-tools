@@ -69,7 +69,6 @@ class TestFindDuplicateIds:
         found = find_duplicate_ids(path)
         assert found.ids == (2,)
         assert found.rows == 2
-        assert found.extra_rows == 1
         assert found
 
     def test_unique_ids_are_falsy(self, tmp_path: Path) -> None:

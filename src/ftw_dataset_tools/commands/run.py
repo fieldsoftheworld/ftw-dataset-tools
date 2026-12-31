@@ -200,10 +200,10 @@ def run_cmd(
         raise SystemExit(1) from err
 
     _print_summary(ctx)
-    incomplete = pipeline.imagery_failures(ctx)
+    incomplete = pipeline.run_failures(ctx)
     if incomplete:
         raise click.ClickException(
-            f"Imagery is incomplete: {incomplete}. Rerun to retry them (see the log for reasons)."
+            f"The run is incomplete: {incomplete}. Rerun to retry them (see the log for reasons)."
         )
 
 

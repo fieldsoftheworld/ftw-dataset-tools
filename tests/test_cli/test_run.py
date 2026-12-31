@@ -246,6 +246,7 @@ class TestPrintSummaryCropComposition:
         ctx.preview_result = None
         ctx.docs_result = None
         ctx.field_embeddings_result = None
+        ctx.chip_fields_result = None
         return ctx
 
     def test_field_embeddings_line_when_written(self, tmp_path: Path, capsys) -> None:
@@ -260,17 +261,31 @@ class TestPrintSummaryCropComposition:
 
         assert "Field embeddings (aef, 2022): 5 of 5 fields" in capsys.readouterr().out
 
+    def test_failed_masks_make_the_run_incomplete(self, tmp_path: Path) -> None:
+        from types import SimpleNamespace
+
+        from ftw_dataset_tools.api.pipeline import run_failures
+
+        ctx = self._base_ctx(tmp_path)
+        ctx.masks_results = {
+            "instance": SimpleNamespace(total_skipped=2),
+            "semantic_2class": SimpleNamespace(total_skipped=0),
+        }
+        assert run_failures(ctx) == "2 instance mask(s) failed"
+        ctx.chip_fields_result = SimpleNamespace(failed=[("c1", "bad geometry")])
+        assert run_failures(ctx) == ("2 instance mask(s) failed; 1 chip(s) failed field outlines")
+
     def test_failed_imagery_chips_make_the_run_incomplete(self, tmp_path: Path) -> None:
         from types import SimpleNamespace
 
-        from ftw_dataset_tools.api.pipeline import imagery_failures
+        from ftw_dataset_tools.api.pipeline import run_failures
 
         ctx = self._base_ctx(tmp_path)
         ctx.preview_result = None
-        assert imagery_failures(ctx) is None
+        assert run_failures(ctx) is None
         ctx.selection_result = SimpleNamespace(failed=0)
         ctx.download_result = SimpleNamespace(failed=3)
-        assert imagery_failures(ctx) == "3 image(s) failed download"
+        assert run_failures(ctx) == "3 image(s) failed download"
 
     def test_populated_crop_composition(self, tmp_path: Path, capsys) -> None:
         ctx = self._base_ctx(tmp_path)

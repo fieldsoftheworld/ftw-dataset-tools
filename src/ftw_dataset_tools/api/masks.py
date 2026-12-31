@@ -1156,6 +1156,9 @@ HIDDEN_FIELDS_METADATA_KEY = "ftw:hidden_fields"
 NARROW_FIELDS_TAG = "FTW_MIN_FIELD_WIDTH_M"
 # The fields file's Parquet metadata key api/field_width.py records the drop under.
 NARROW_FIELDS_METADATA_KEY = "ftw:narrow_fields"
+# On every mask: a digest of the fields it was burned from, so a rerun over a build of
+# other fields (a new source edition or class filter) rebuilds it.
+FIELDS_TAG = "FTW_FIELDS"
 # On masks api/mask_redraw.py drew from the chip's own outlines: the filter, as JSON. A
 # rerun with skip_existing never keeps one.
 REDRAWN_TAG = "FTW_REDRAWN"
@@ -1191,6 +1194,28 @@ def fields_tags(fields_file: str | Path) -> dict[str, str]:
     if raw is not None:
         tags[NARROW_FIELDS_TAG] = f"{float(json.loads(raw)['min_width']):g}"
     return tags
+
+
+def _fields_digest(
+    conn: duckdb.DuckDBPyConnection,
+    fields_path: Path,
+    geom_col: str,
+    id_col: str | None,
+    crop_column: str | None,
+) -> str:
+    """The ``FIELDS_TAG`` value: every field's row number, geometry, id and crop code.
+
+    Row numbers count because the order of overlapping fields can depend on them.
+    """
+    columns = [f'"{c}"::VARCHAR' for c in (id_col, crop_column) if c is not None]
+    parts = ", ".join(["file_row_number", f'md5(ST_AsWKB("{geom_col}"))', *columns])
+    rows, digest = conn.execute(
+        f"""
+        SELECT count(*), coalesce(bit_xor(md5_number(concat_ws('|', {parts}))), 0)
+        FROM read_parquet('{sql_path(fields_path)}', file_row_number = true)
+        """
+    ).fetchone()
+    return f"{rows}:{digest:032x}"
 
 
 def _width_tag(boundary_width: float | None) -> str | None:
@@ -1983,8 +2008,8 @@ def _reusable(
     A rerun with ``skip_existing`` must not keep a mask from a build on another grid
     (lon/lat instead of UTM or the reverse, another resolution, another origin), nor
     one burned with another label extent, or with one where this run has none, nor
-    one burned from fields with hidden or narrow fields dropped another way (or not at
-    all), nor an instance mask burned in another paint order, nor a redrawn one.
+    one burned from other fields, or with hidden or narrow ones dropped another way (or
+    not at all), nor an instance mask burned in another paint order, nor a redrawn one.
     """
     try:
         with rasterio.open(mask_path) as src:
@@ -1997,7 +2022,7 @@ def _reusable(
                 or REDRAWN_TAG in tags
                 or any(
                     tags.get(name) != (filter_tags or {}).get(name)
-                    for name in (HIDDEN_FIELDS_TAG, NARROW_FIELDS_TAG)
+                    for name in (FIELDS_TAG, HIDDEN_FIELDS_TAG, NARROW_FIELDS_TAG)
                 )
             ):
                 return False
@@ -2223,6 +2248,13 @@ def create_masks(
     try:
         if crop_column is not None and crop_column not in _column_names(conn, boundaries_path):
             raise ValueError(f"Crop column '{crop_column}' not found in fields file")
+        fields_digest = _fields_digest(
+            conn,
+            boundaries_path,
+            boundaries_geom_col,
+            _instance_id_column(conn, boundaries_path),
+            crop_column,
+        )
     finally:
         conn.close()
 
@@ -2246,7 +2278,7 @@ def create_masks(
 
     # Per-type tally of outputs left in place because skip_existing found them.
     existing: dict[MaskType, int] = dict.fromkeys(mask_types, 0)
-    filter_tags = fields_tags(boundaries_path)
+    filter_tags = {FIELDS_TAG: fields_digest, **fields_tags(boundaries_path)}
     work_items = _build_work_items(
         grid_cells,
         groups,

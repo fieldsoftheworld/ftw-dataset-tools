@@ -50,9 +50,7 @@ class CRSError(Exception):
         self.crs = crs
         self.input_file = input_file
         super().__init__(
-            f"Input file has CRS '{crs}', but must be EPSG:4326.\n"
-            f"Please reproject first with:\n"
-            f"  ftwd reproject {input_file} --target-crs EPSG:4326"
+            f"Input file has CRS '{crs}', but must be EPSG:4326: reproject {input_file} first."
         )
 
 

@@ -34,7 +34,7 @@ class TestCRSError:
         error = CRSError("EPSG:3035", "/path/to/input.parquet")
         assert "EPSG:3035" in str(error)
         assert "EPSG:4326" in str(error)
-        assert "ftwd reproject" in str(error)
+        assert "reproject" in str(error)
 
 
 class TestGetGrid:

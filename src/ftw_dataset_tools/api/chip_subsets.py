@@ -1,7 +1,7 @@
 """Nested training subsets of a chips table, as ranks within each split.
 
 ``chip_subsets`` adds, per (dataset, id) row of a chips table, the ``continent`` of its
-country and six rank columns. A subset of ``n`` chips of a split is the rows of that split
+country and seven rank columns. A subset of ``n`` chips of a split is the rows of that split
 with ``rank < n``, so subsets are nested: the 10k subset is part of the 30k one, and so on.
 
 Columns (a rank is 0-based within the row's ``split_admin2_v1`` split, so each split is

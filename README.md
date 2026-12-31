@@ -319,6 +319,10 @@ the `masks` and `stac` stages refuse a chips file built from another extent or n
 Semantic masks built with an extent carry the same sha256 in an `FTW_LABEL_EXTENT` GeoTIFF
 tag, so `skip_existing` rebuilds any whose extent differs from the current one.
 
+Every mask records a digest of the fields it was burned from in an `FTW_FIELDS` tag, so
+`skip_existing` rebuilds masks whose source or class filter has changed. `ftwd run` exits
+non-zero when any mask or image failed, after finishing its other stages.
+
 Instance masks record the order overlapping fields are burned in as an `FTW_PAINT_ORDER` tag,
 and a `{name}_fields_filtered.parquet` written with `drop_hidden_fields` records it too. When a
 version of ftwd changes that order, `skip_existing` rebuilds the older masks, and the `chips`,

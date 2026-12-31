@@ -635,9 +635,7 @@ def _load_remote_grid(
     if fields_crs.authority_code is None or fields_crs.authority_code.upper() != "EPSG:4326":
         raise ValueError(
             f"Fields file must be in EPSG:4326 when using the FTW grid, "
-            f"but has CRS '{fields_crs}'.\n"
-            f"Please reproject first with:\n"
-            f"  ftwd reproject {fields_file} --target-crs EPSG:4326"
+            f"but has CRS '{fields_crs}': reproject {fields_file} first."
         )
 
     if is_dynamic_source(grid_source):

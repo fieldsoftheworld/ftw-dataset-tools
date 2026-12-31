@@ -639,6 +639,45 @@ class TestCreateMasksSkipExisting:
         with rasterio.open(corrupt) as src:
             assert src.crs.is_projected
 
+    @pytest.mark.parametrize("change", ["geometry", "fewer", "id"])
+    def test_skip_existing_recreates_masks_of_other_fields(self, tmp_path, change) -> None:
+        """A new class filter or source edition must not keep the earlier build's masks."""
+        import geopandas as gpd
+        import pandas as pd
+
+        from ftw_dataset_tools.api.masks import MaskType, create_masks
+
+        chips_path, fields_path, lines_path = self._build_inputs(tmp_path)
+        fields = gpd.read_parquet(fields_path)
+        fields = gpd.GeoDataFrame(pd.concat([fields, fields.translate(0.001).to_frame("geometry")]))
+        fields["id"] = range(1, len(fields) + 1)
+        fields = fields.set_crs("EPSG:4326", allow_override=True)
+        fields.to_parquet(fields_path)
+
+        def run():
+            return create_masks(
+                chips_file=chips_path,
+                boundaries_file=fields_path,
+                boundary_lines_file=lines_path,
+                output_dir=tmp_path / "masks",
+                field_dataset="test",
+                mask_types=[MaskType.SEMANTIC_2_CLASS],
+                num_workers=1,
+                skip_existing=True,
+            )[MaskType.SEMANTIC_2_CLASS]
+
+        assert run().total_created == 2
+        assert run().masks_existing == 2  # the same fields: kept
+        if change == "geometry":
+            fields["geometry"] = fields.translate(0.0005)
+        elif change == "fewer":
+            fields = fields.iloc[1:]
+        else:
+            fields["id"] += 10
+        fields.to_parquet(fields_path)
+        result = run()
+        assert (result.total_created, result.masks_existing) == (2, 0)
+
     @pytest.mark.parametrize(("first_utm", "rerun_utm"), [(False, True), (True, False)])
     def test_skip_existing_recreates_masks_from_the_other_grid(
         self, tmp_path, first_utm, rerun_utm

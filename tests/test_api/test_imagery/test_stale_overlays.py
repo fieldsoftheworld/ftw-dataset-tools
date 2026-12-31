@@ -119,6 +119,14 @@ def _resume(tmp_path: Path, workers: int = 1, **kwargs) -> download_workflow.Dow
     return result
 
 
+def test_an_image_off_its_masks_grid_is_a_failure(tmp_path: Path) -> None:
+    _chip(tmp_path)
+    with patch.object(download_workflow, "on_reference_grid", return_value=False):
+        result = download_workflow.download_imagery_for_catalog(tmp_path, workers=1)
+    assert (result.failed, result.skipped) == (1, 0)
+    assert "not on its mask's grid" in result.failed_details[0]["error"]
+
+
 def _thumbnail(chip_dir: Path, chip_id: str = CHIP) -> pystac.Asset:
     return pystac.Item.from_file(str(chip_dir / f"{chip_id}.json")).assets["thumbnail"]
 
