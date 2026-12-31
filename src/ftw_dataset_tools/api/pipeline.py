@@ -27,6 +27,7 @@ from urllib.parse import urlsplit
 import duckdb
 
 from ftw_dataset_tools.api import (
+    admin_extent,
     admin_names,
     background_chips,
     background_docs,
@@ -230,6 +231,7 @@ class PipelineContext:
     chips_path: Path = field(init=False)
     boundary_lines_path: Path = field(init=False)
     field_embeddings_path: Path = field(init=False)
+    admin_extent_path: Path = field(init=False)
     chips_base_dir: Path = field(init=False)
 
     def __post_init__(self) -> None:
@@ -246,6 +248,7 @@ class PipelineContext:
         self.chips_path = self.output_dir / f"{name}_chips.parquet"
         self.boundary_lines_path = self.output_dir / f"{name}_boundary_lines.parquet"
         self.field_embeddings_path = self.output_dir / f"{name}_field_embeddings.parquet"
+        self.admin_extent_path = self.output_dir / f"{name}_admin_extent.parquet"
         self.chips_base_dir = stac.chips_base_dir_for(self.output_dir)
 
     @property
@@ -586,22 +589,41 @@ def _label_extent_mismatch(configured: str | None, built: str | None) -> str:
     return "is set, but {chips} was built from a different extent file (or an older version of it)"
 
 
+def _effective_extent_path(ctx: PipelineContext) -> Path | None:
+    """The label-extent GeoParquet path active for ``ctx``, or None."""
+    masks_cfg = ctx.config.stages.masks
+    if masks_cfg.label_extent is not None:
+        return Path(masks_cfg.label_extent)
+    if masks_cfg.admin_extent is not None:
+        return ctx.admin_extent_path
+    return None
+
+
+def _configured_extent_setting(ctx: PipelineContext) -> tuple[str, str | None]:
+    """Setting name and expected sha256 for the configured label/admin extent."""
+    masks_cfg = ctx.config.stages.masks
+    if masks_cfg.admin_extent is not None:
+        if not admin_extent.admin_extent_matches(ctx.admin_extent_path, masks_cfg.admin_extent):
+            return "stages.masks.admin_extent", "missing_or_changed"
+        return "stages.masks.admin_extent", label_extent.extent_fingerprint(ctx.admin_extent_path)
+    if masks_cfg.label_extent is not None:
+        return "stages.masks.label_extent", label_extent.extent_fingerprint(masks_cfg.label_extent)
+    return "stages.masks.label_extent", None
+
+
 def _require_label_extent_match(ctx: PipelineContext, *, stage: str) -> None:
-    """Ensure the chips file was built with the label extent this run is configured with.
+    """Ensure the chips file was built with the label or admin extent configured here.
 
     The extent drops chips and records ``label_extent_pct`` in the chips stage only, so
     a run starting later (``--from masks``) after the setting or the extent file changed
     would mix the two. The chips file records the extent file's sha256 for this check.
     """
-    extent_file = ctx.config.stages.masks.label_extent
-    configured = label_extent.extent_fingerprint(extent_file) if extent_file else None
+    setting, configured = _configured_extent_setting(ctx)
     built = label_extent.chips_fingerprint(ctx.chips_path)
     if configured == built:
         return
     reason = _label_extent_mismatch(configured, built).format(chips=ctx.chips_path.name)
-    raise StageInputError(
-        f"Stage '{stage}': stages.masks.label_extent {reason}. Rerun from the 'chips' stage."
-    )
+    raise StageInputError(f"Stage '{stage}': {setting} {reason}. Rerun from the 'chips' stage.")
 
 
 def _hidden_fields_setting(ctx: PipelineContext) -> dict | None:
@@ -922,9 +944,7 @@ def stage_chips(ctx: PipelineContext) -> None:
                 total_cells=ctx.chips_result.total_cells - len(dropped),
                 cells_with_coverage=ctx.chips_result.cells_with_coverage - len(dropped),
             )
-    extent_file = ctx.config.stages.masks.label_extent
-    if extent_file is not None:
-        ctx.label_extent_result = label_extent.apply_label_extent(ctx.chips_path, extent_file)
+    _apply_chips_extent(ctx)
     if ctx.config.stages.chips.crop_stats:
         # chips and field_polygons_path share a CRS: chips derive from the same
         # (reprojected, class-filtered) fields used here, so no reprojection is needed.
@@ -935,6 +955,19 @@ def stage_chips(ctx: PipelineContext) -> None:
     _add_land_cover(ctx)
     _add_admin_names(ctx)
     _add_field_embeddings(ctx)
+
+
+def _apply_chips_extent(ctx: PipelineContext) -> None:
+    """Apply a configured file or GAUL administrative extent to the chips table."""
+    masks_cfg = ctx.config.stages.masks
+    if masks_cfg.admin_extent is not None:
+        admin_extent.build_admin_extent(masks_cfg.admin_extent, ctx.admin_extent_path)
+    elif ctx.admin_extent_path.exists():
+        ctx.admin_extent_path.unlink()
+        logger.info(f"Removed {ctx.admin_extent_path.name} (stages.masks.admin_extent is off)")
+    extent_path = _effective_extent_path(ctx)
+    if extent_path is not None:
+        ctx.label_extent_result = label_extent.apply_label_extent(ctx.chips_path, extent_path)
 
 
 def _add_field_embeddings(ctx: PipelineContext) -> None:
@@ -1215,7 +1248,7 @@ def stage_masks(ctx: PipelineContext) -> None:
         crop_column=masks_cfg.crop_column,
         utm=masks_cfg.utm,
         boundary_width=masks_cfg.boundary_width_m,
-        label_extent_file=masks_cfg.label_extent,
+        label_extent_file=_effective_extent_path(ctx),
         on_progress=ctx.on_mask_progress,
         on_start=ctx.on_mask_start,
         chip_ids=ctx.chip_ids,
@@ -1291,7 +1324,7 @@ def stage_stac(ctx: PipelineContext) -> None:
         checksums=ctx.config.stages.stac.checksums,
         crop_calendar=ctx.config.stages.stac.crop_calendar,
         background_class_value=3 if ctx.config.stages.masks.presence_only else 0,
-        label_extent=ctx.config.stages.masks.label_extent is not None,
+        label_extent=ctx.config.stages.masks.has_extent,
         config=ctx.config,
         chip_ids=ctx.chip_ids,
     )

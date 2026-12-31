@@ -8,6 +8,9 @@ from pathlib import Path
 import click
 
 from ftw_dataset_tools.api import (
+    admin_extent as admin_extent_api,
+)
+from ftw_dataset_tools.api import (
     chip_borders,
     chip_grid,
     crop_stats,
@@ -17,15 +20,24 @@ from ftw_dataset_tools.api import (
     scale,
     splits,
 )
+from ftw_dataset_tools.api import (
+    label_extent as label_extent_api,
+)
 from ftw_dataset_tools.api import land_cover as land_cover_api
 from ftw_dataset_tools.api.assets import MaskReadError
-from ftw_dataset_tools.api.config import DEFAULT_MASK_TYPES, PMTILES_AUTO, VALID_MASK_TYPES
+from ftw_dataset_tools.api.config import (
+    DEFAULT_MASK_TYPES,
+    PMTILES_AUTO,
+    VALID_MASK_TYPES,
+    ConfigError,
+)
 from ftw_dataset_tools.api.imagery import download_imagery_for_catalog
 from ftw_dataset_tools.api.imagery.catalog_ops import SelectionConflictError
 from ftw_dataset_tools.api.imagery.parallel import DEFAULT_WORKERS, MAX_WORKERS
 from ftw_dataset_tools.api.imagery.selection_workflow import select_imagery_modes_for_catalog
 from ftw_dataset_tools.api.imagery.summary import preview_redraw_lines, selection_summary_lines
 from ftw_dataset_tools.api.pipeline import docs_summary_line
+from ftw_dataset_tools.api.source import SourceFetchError
 from ftw_dataset_tools.api.stac import resolve_year
 from ftw_dataset_tools.commands.imagery_mode import (
     imagery_mode_option,
@@ -224,6 +236,30 @@ def _selection_year(fields_file: Path, year: int | None) -> int | None:
     help="Indicates labels are presence-only; semantic mask background will be 3 instead of 0.",
 )
 @click.option(
+    "--label-extent",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help=(
+        "EPSG:4326 polygon GeoParquet inside which labels are complete; pixels outside "
+        "become unknown (3) and chips wholly outside are dropped."
+    ),
+)
+@click.option(
+    "--admin-extent",
+    "admin_extents",
+    multiple=True,
+    help=(
+        "FAO GAUL 2024 unit(s) inside which labels are complete: an ISO3 code (NLD), "
+        "gaul1:<code> or gaul2:<code>. Repeat or separate with commas."
+    ),
+)
+@click.option(
+    "--exclude-admin-extent",
+    "exclude_admin_extents",
+    multiple=True,
+    help="GAUL unit(s) within --admin-extent to leave out (e.g. uncovered islands).",
+)
+@click.option(
     "--drop-border-chips",
     is_flag=True,
     default=False,
@@ -308,6 +344,9 @@ def create_dataset_cmd(
     force_image_selection: bool,
     mask_types: str,
     presence_only: bool,
+    label_extent: str | None,
+    admin_extents: tuple[str, ...],
+    exclude_admin_extents: tuple[str, ...],
     crop_column: str | None,
     drop_border_chips: bool,
     border_gap_chips: int,
@@ -495,6 +534,8 @@ def create_dataset_cmd(
             for line in preview_redraw_lines(download_stats):
                 click.echo(f"  {line}")
 
+        parsed_admin = admin_extent_api.parse_unit_args(admin_extents)
+        parsed_exclude = admin_extent_api.parse_unit_args(exclude_admin_extents)
         result = dataset.create_dataset(
             fields_file=fields_file,
             output_dir=output_dir,
@@ -509,6 +550,9 @@ def create_dataset_cmd(
             year=year,
             mask_types=mask_types_list,
             presence_only=presence_only,
+            label_extent=label_extent,
+            admin_extent=parsed_admin or None,
+            exclude_admin_extent=parsed_exclude,
             crop_column=crop_column,
             drop_border_chips=drop_border_chips,
             border_gap_chips=border_gap_chips,
@@ -538,6 +582,8 @@ def create_dataset_cmd(
         if result.chips_result:
             click.echo(f"  Grid cells: {result.chips_result.total_cells:,}")
             click.echo(f"  Cells with coverage: {result.chips_result.cells_with_coverage:,}")
+            if result.label_extent_result is not None:
+                click.echo(f"  {label_extent_api.label_extent_summary(result.label_extent_result)}")
             click.echo(f"  {crop_stats.crop_stats_summary(result.crop_stats_result)}")
             click.echo(f"  {land_cover_api.land_cover_summary(result.land_cover_result)}")
 
@@ -584,6 +630,13 @@ def create_dataset_cmd(
         sys.stdout.write("\n")
         click.echo(click.style("Interrupted by user.", fg="yellow"))
         raise SystemExit(130) from None
+    except (
+        admin_extent_api.AdminExtentError,
+        label_extent_api.LabelExtentError,
+        ConfigError,
+        SourceFetchError,
+    ) as e:
+        raise click.ClickException(str(e)) from e
     except (FileNotFoundError, ValueError, RuntimeError, MaskReadError) as e:
         click.echo(click.style(f"\nError: {e}", fg="red"))
         raise SystemExit(1) from e

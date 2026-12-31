@@ -16,11 +16,15 @@ from ftw_dataset_tools.api import (
     splits,
     stac,
 )
+from ftw_dataset_tools.api import (
+    label_extent as label_extent_api,
+)
+from ftw_dataset_tools.api.admin_extent import AdminExtentSpec
 from ftw_dataset_tools.api.chip_borders import DEFAULT_BORDER_GAP_CHIPS
 from ftw_dataset_tools.api.config import ClassFilter, DatasetConfig
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
 
@@ -37,6 +41,7 @@ class CreateDatasetResult:
     was_reprojected: bool = False
     source_crs: str | None = None
     chips_result: field_stats.FieldStatsResult | None = None
+    label_extent_result: label_extent_api.LabelExtentChipsResult | None = None
     splits_result: splits.CreateSplitsResult | None = None
     crop_stats_result: crop_stats.CropStatsResult | None = None
     land_cover_result: land_cover.LandCoverResult | None = None
@@ -76,6 +81,9 @@ def create_dataset(
     on_mask_progress: Callable[[int, int], None] | None = None,
     on_mask_start: Callable[[int, int, int], None] | None = None,
     crop_column: str | None = None,
+    label_extent: str | Path | None = None,
+    admin_extent: AdminExtentSpec | Sequence[str] | dict | None = None,
+    exclude_admin_extent: Sequence[str] = (),
 ) -> CreateDatasetResult:
     """
     Create a complete training dataset from a fields file.
@@ -111,6 +119,11 @@ def create_dataset(
         mask_types: List of mask types to generate (e.g., ["instance", "semantic_2_class"]). If None, generates all types.
         presence_only: If True, background class value is 3 instead of 0 (for presence-only labels)
         crop_column: Source column to preserve in per-chip instance crop lookups.
+        label_extent: Optional EPSG:4326 polygon GeoParquet inside which labels are complete.
+        admin_extent: Optional FAO GAUL 2024 unit specification (list of ISO3/gaul1/gaul2 codes,
+            or ``AdminExtentSpec`` / ``{"region": [...], "exclude": [...]}``).
+        exclude_admin_extent: Optional GAUL unit codes excluded from ``admin_extent`` when
+            ``admin_extent`` is passed as a sequence of unit strings.
         drop_border_chips: If True, remove chips on the edge of any labelled cluster. Useful when fields at a cluster boundary may have partial coverage.
         border_gap_chips: Widest unlabelled gap, in chips, that still counts as interior; wider gaps are cluster edges.
         land_cover: Add per-chip land cover from the Impact Observatory annual maps
@@ -135,6 +148,17 @@ def create_dataset(
         ValueError: If input CRS is not EPSG:4326 and skip_reproject is True
         ValueError: If year not provided and no determination_datetime column
     """
+    parsed_admin = admin_extent
+    if parsed_admin is not None and isinstance(parsed_admin, AdminExtentSpec | dict):
+        if exclude_admin_extent:
+            raise ValueError("Pass exclusions in admin_extent or exclude_admin_extent, not both")
+    elif parsed_admin is not None:
+        parsed_admin = AdminExtentSpec(
+            region=tuple(parsed_admin), exclude=tuple(exclude_admin_extent)
+        )
+    elif exclude_admin_extent:
+        raise ValueError("exclude_admin_extent requires admin_extent")
+
     # Build a config from the keyword arguments so this flag-driven entry point
     # runs through the same stage engine as the config-driven ``ftwd run``.
     config = DatasetConfig.from_kwargs(
@@ -151,6 +175,8 @@ def create_dataset(
         mask_types=mask_types,
         presence_only=presence_only,
         crop_column=crop_column,
+        label_extent=label_extent,
+        admin_extent=parsed_admin,
         drop_border_chips=drop_border_chips,
         border_gap_chips=border_gap_chips,
         scale_percent=scale_percent,
@@ -196,6 +222,7 @@ def create_dataset(
         was_reprojected=ctx.was_reprojected,
         source_crs=ctx.source_crs,
         chips_result=ctx.chips_result,
+        label_extent_result=ctx.label_extent_result,
         splits_result=ctx.splits_result,
         crop_stats_result=ctx.crop_stats_result,
         land_cover_result=ctx.land_cover_result,

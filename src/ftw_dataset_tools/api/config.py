@@ -21,6 +21,7 @@ import yaml
 
 from ftw_dataset_tools import __version__
 from ftw_dataset_tools.api import chip_grid, field_stats, scale, splits
+from ftw_dataset_tools.api.admin_extent import AdminExtentError, AdminExtentSpec
 from ftw_dataset_tools.api.chip_borders import DEFAULT_BORDER_GAP_CHIPS
 from ftw_dataset_tools.api.imagery.parallel import MAX_WORKERS
 from ftw_dataset_tools.api.imagery.slots import (
@@ -364,8 +365,13 @@ class MasksConfig:
     # Path to EPSG:4326 polygons (GeoParquet, resolved relative to the config file)
     # inside which the labels are complete. Inside, unlabelled pixels are background
     # (0); outside, unknown (3). Chips wholly outside are dropped. Optional; an
-    # alternative to presence_only.
+    # alternative to presence_only and admin_extent.
     label_extent: str | None = None
+    # FAO GAUL 2024 administrative unit(s) (ISO3 codes, gaul1:<code>, gaul2:<code>,
+    # with optional exclude units) inside which the labels are complete; built into
+    # <name>_admin_extent.parquet in the chips stage. Alternative to label_extent and
+    # presence_only.
+    admin_extent: AdminExtentSpec | None = None
     # Drop the fields the instance mask cannot show: those with at least
     # hidden_field_share of their area under fields burned over them (duplicates, or
     # a field covered by smaller ones; a smaller field inside a larger one is burned
@@ -380,6 +386,11 @@ class MasksConfig:
     # line beside them. Like hidden fields, they leave every stage from chips on. Unset
     # (the default), no field is dropped for its width.
     min_field_width: float | None = None
+
+    @property
+    def has_extent(self) -> bool:
+        """Whether the masks use a label extent (from a file or FAO GAUL 2024)."""
+        return self.label_extent is not None or self.admin_extent is not None
 
 
 @dataclass
@@ -692,6 +703,8 @@ class DatasetConfig:
         km_size: float = field_stats.DEFAULT_CHIP_KM_SIZE,
         land_cover: bool = False,
         crop_column: str | None = None,
+        label_extent: str | Path | None = None,
+        admin_extent: AdminExtentSpec | Any = None,
     ) -> DatasetConfig:
         """Build a config from ``create_dataset`` keyword arguments.
 
@@ -699,6 +712,12 @@ class DatasetConfig:
         orchestration. Imagery stages are disabled here because the
         ``create-dataset`` API does not run imagery itself.
         """
+        parsed_admin = (
+            AdminExtentSpec.from_config_value(admin_extent) if admin_extent is not None else None
+        )
+        resolved_extent: str | None = None
+        if label_extent is not None:
+            resolved_extent = str(Path(label_extent).resolve())
         config = cls(
             fields_file=str(fields_file),
             output_dir=str(output_dir) if output_dir is not None else None,
@@ -723,12 +742,19 @@ class DatasetConfig:
                     workers=num_workers,
                     presence_only=presence_only,
                     crop_column=crop_column,
+                    label_extent=resolved_extent,
+                    admin_extent=parsed_admin,
                 ),
                 select_images=SelectImagesConfig(enabled=False),
                 download_images=DownloadImagesConfig(enabled=False),
             ),
         )
         config.validate()
+        if resolved_extent is not None:
+            try:
+                load_label_extent(resolved_extent)
+            except LabelExtentError as err:
+                raise ConfigError(f"stages.masks.{err}") from err
         return config
 
     # ---- validation -----------------------------------------------------
@@ -877,6 +903,7 @@ class DatasetConfig:
         self._validate_min_field_width()
 
         self._validate_label_extent()
+        self._validate_admin_extent()
 
         crop_column = self.stages.masks.crop_column
         if crop_column is not None and (
@@ -918,6 +945,7 @@ class DatasetConfig:
             ("drop_border_chips", chips.drop_border_chips, "set it to false"),
             ("presence_only", self.stages.masks.presence_only, "background needs full labels"),
             ("label_extent", self.stages.masks.label_extent is not None, "as for presence_only"),
+            ("admin_extent", self.stages.masks.admin_extent is not None, "as for label_extent"),
             ("field_embeddings", chips.field_embeddings, "no background chip holds a field"),
             ("field_vectors", self.stages.masks.field_vectors, "set it to false: no outlines"),
             ("stages.scale", self.stages.scale.percent < 100, "it would drop selected cells"),
@@ -966,6 +994,33 @@ class DatasetConfig:
                 "extent. Set one of them."
             )
 
+    def _validate_admin_extent(self) -> None:
+        raw = self.stages.masks.admin_extent
+        if raw is None:
+            return
+        try:
+            self.stages.masks.admin_extent = AdminExtentSpec.from_config_value(raw)
+        except AdminExtentError as err:
+            raise ConfigError(f"stages.masks.admin_extent: {err}") from err
+        if self.stages.masks.label_extent is not None:
+            raise ConfigError(
+                "stages.masks.admin_extent and label_extent are alternatives: admin_extent "
+                "builds the extent from FAO GAUL 2024, label_extent reads a polygon file. "
+                "Set one of them."
+            )
+        if self.stages.masks.presence_only:
+            raise ConfigError(
+                "stages.masks.admin_extent and presence_only are alternatives: presence_only "
+                "makes every unlabelled pixel unknown, admin_extent only those outside the "
+                "administrative region. Set one of them."
+            )
+        if self.stages.chips.drop_border_chips:
+            raise ConfigError(
+                "stages.masks.admin_extent and stages.chips.drop_border_chips do the same job: "
+                "drop_border_chips removes the chips along a border, admin_extent keeps them "
+                "with the other side unknown. Set drop_border_chips: false."
+            )
+
     def _validate_imagery_mode(self) -> None:
         select = self.stages.select_images
         try:
@@ -1000,6 +1055,12 @@ class DatasetConfig:
         # Written only when set, so a config without one resolves exactly as before.
         if self.stages.masks.label_extent is None:
             del data["stages"]["masks"]["label_extent"]
+        if self.stages.masks.admin_extent is None:
+            del data["stages"]["masks"]["admin_extent"]
+        else:
+            data["stages"]["masks"]["admin_extent"] = (
+                self.stages.masks.admin_extent.to_config_value()
+            )
         # Unset, these are no-ops; written, they read as settings the build used.
         if self.stages.masks.boundary_width_m is None:
             del data["stages"]["masks"]["boundary_width_m"]
@@ -1219,7 +1280,13 @@ def _build_stages(stages_data: dict[str, Any]) -> StagesConfig:
 def _build_stage(stage_type: type, section: dict[str, Any], name: str) -> Any:
     known = {f.name for f in fields(stage_type)}
     _reject_unknown(section, known, context=f"stages.{name}")
-    value = stage_type(**section)
+    parsed = dict(section)
+    if stage_type is MasksConfig and parsed.get("admin_extent") is not None:
+        try:
+            parsed["admin_extent"] = AdminExtentSpec.from_config_value(parsed["admin_extent"])
+        except AdminExtentError as err:
+            raise ConfigError(f"stages.masks.admin_extent: {err}") from err
+    value = stage_type(**parsed)
     # Normalize split_percents (YAML lists) into a tuple.
     if isinstance(value, SplitsConfig) and value.split_percents is not None:
         value.split_percents = tuple(value.split_percents)  # type: ignore[assignment]

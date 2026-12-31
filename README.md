@@ -294,6 +294,23 @@ stages:
     label_extent: sample_tiles.parquet
 ```
 
+For national or sub-national registers whose labels stop at an administrative border,
+`stages.masks.admin_extent` builds that extent automatically from FAO GAUL 2024 into
+`<name>_admin_extent.parquet` (using ISO3 codes, `gaul1:<code>` or `gaul2:<code>`, plus
+optional `exclude` units for uncovered islands or enclaves):
+
+```yaml
+stages:
+  chips:
+    drop_border_chips: false
+  masks:
+    admin_extent: [NLD] # or {region: [PRT], exclude: [gaul1:3720]}
+```
+
+`admin_extent` replaces `drop_border_chips`, so the two can't be combined. The extent includes
+water next to the units that belongs to no other unit, so the sea stays background and only
+other units' land becomes unknown.
+
 Inside the extent an unlabelled pixel is background (0); outside it, unknown (3, the value
 `presence_only` uses). A pixel is inside when its centre is. Field pixels and boundary
 lines are burned as usual wherever they fall. Chips wholly outside the extent are dropped
@@ -313,11 +330,12 @@ layers read unknown as non-field: a field next to unknown pixels has its ring th
 distance counts to them, exactly as next to background. Only the unknown pixels themselves
 differ (boundary 3, distance NaN).
 
-Changing `label_extent` (or rewriting the extent file) changes the chips, so rerun from the
-`chips` stage: the chips file records the extent file's sha256 (`label_extent_sha256`), and
-the `masks` and `stac` stages refuse a chips file built from another extent or none.
-Semantic masks built with an extent carry the same sha256 in an `FTW_LABEL_EXTENT` GeoTIFF
-tag, so `skip_existing` rebuilds any whose extent differs from the current one.
+Changing `label_extent` or `admin_extent` (or rewriting the extent file) changes the chips,
+so rerun from the `chips` stage: the chips file records the extent file's sha256
+(`label_extent_sha256`), and the `masks` and `stac` stages refuse a chips file built from
+another extent or none. Semantic masks built with an extent carry the same sha256 in an
+`FTW_LABEL_EXTENT` GeoTIFF tag, so `skip_existing` rebuilds any whose extent differs from
+the current one.
 
 Every mask records what it was burned from in an `FTW_FIELDS` tag (digests of the fields and
 their boundary lines, and the value of unlabelled pixels), so `skip_existing` rebuilds masks
@@ -456,6 +474,8 @@ ftwd create-dataset fields.parquet --split-type block3x3 --km-size 0.5 --resolut
 - `--split-percents` - Train/val/test split percentages as three integers that sum to 100 (default: 80 10 10)
 - `--mask-types` - Comma-separated list of mask types to generate: `instance`, `semantic_2_class`, `semantic_3_class` (default: all three)
 - `--presence-only` - Flag indicating labels are presence-only; semantic mask background will be 3 instead of 0 (instance masks keep 0 for not a field, and mark unlabelled pixels 4294967295; DECODE layers mark them 3 / NaN)
+- `--label-extent` - Polygon GeoParquet (EPSG:4326) inside which labels are complete; pixels outside become unknown and chips wholly outside are dropped
+- `--admin-extent` - FAO GAUL 2024 unit(s) (`NLD`, `gaul1:<code>`, `gaul2:<code>`; repeatable or comma-separated) inside which labels are complete; `--exclude-admin-extent` leaves sub-units out
 - `-o, --output-dir` - Output directory (defaults to `{input_stem}-dataset/`)
 - `--field-dataset` - Dataset name for output filenames (defaults to input filename stem)
 - `--year` - Year for temporal extent (only required if fields lack `determination_datetime` column)
@@ -599,6 +619,9 @@ ftwd create-masks chips.parquet fields.parquet lines.parquet --field-dataset spa
 - `--utm/--no-utm` - Rasterize each chip on its own UTM zone's grid, so pixels are square and every chip of one size has the same shape (default). `--no-utm` uses the chips file's CRS, where the resolution in metres becomes degrees on both axes
 - `--workers` - Number of parallel workers (default: CPU count, capped at 8)
 - `--skip-existing` - Reuse masks already on disk instead of recreating them
+- `--presence-only` - Mark unlabelled pixels unknown instead of background
+- `--label-extent` - Polygon GeoParquet inside which labels are complete; drops wholly-outside chips and marks pixels outside unknown
+- `--admin-extent` / `--exclude-admin-extent` - Build the label extent from FAO GAUL 2024 unit(s)
 - `--field-vectors/--no-field-vectors` - Write each chip's field outlines beside its masks (default: on; `stages.masks.field_vectors` in `ftwd run`)
 
 #### Field outlines per chip

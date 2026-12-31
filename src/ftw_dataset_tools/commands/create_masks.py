@@ -5,9 +5,29 @@ from pathlib import Path
 
 import click
 
-from ftw_dataset_tools.api import chip_fields, field_geometry, field_stats, masks, stac
-from ftw_dataset_tools.api.config import VALID_MASK_TYPES
+from ftw_dataset_tools.api import (
+    admin_extent as admin_extent_api,
+)
+from ftw_dataset_tools.api import (
+    chip_fields,
+    field_geometry,
+    field_stats,
+    masks,
+    stac,
+)
+from ftw_dataset_tools.api import (
+    label_extent as label_extent_api,
+)
+from ftw_dataset_tools.api.config import (
+    VALID_MASK_TYPES,
+    ChipsConfig,
+    DatasetConfig,
+    MasksConfig,
+    SelectImagesConfig,
+    StagesConfig,
+)
 from ftw_dataset_tools.api.masks import MaskType
+from ftw_dataset_tools.api.source import SourceFetchError
 from ftw_dataset_tools.commands.dedupe_fields import require_unique_ids
 
 
@@ -102,6 +122,33 @@ from ftw_dataset_tools.commands.dedupe_fields import require_unique_ids
     "--crop-column",
     help="Source crop column to save alongside instance masks (requires --mask-type instance).",
 )
+@click.option(
+    "--presence-only",
+    is_flag=True,
+    default=False,
+    help="Mark unlabelled pixels unknown (3 / uint32 max / NaN) instead of background.",
+)
+@click.option(
+    "--label-extent",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="Polygon GeoParquet inside which labels are complete; pixels outside become unknown.",
+)
+@click.option(
+    "--admin-extent",
+    "admin_extents",
+    multiple=True,
+    help=(
+        "FAO GAUL 2024 unit(s) inside which labels are complete: an ISO3 code (NLD), "
+        "gaul1:<code> or gaul2:<code>. Repeat or separate with commas."
+    ),
+)
+@click.option(
+    "--exclude-admin-extent",
+    "exclude_admin_extents",
+    multiple=True,
+    help="GAUL unit(s) within --admin-extent to leave out.",
+)
 def create_masks_cmd(
     chips_file: str,
     boundaries_file: str,
@@ -120,6 +167,10 @@ def create_masks_cmd(
     utm: bool,
     boundary_width: float | None,
     field_vectors: bool,
+    presence_only: bool,
+    label_extent: str | None,
+    admin_extents: tuple[str, ...],
+    exclude_admin_extents: tuple[str, ...],
 ) -> None:
     """Create raster masks from vector boundaries for each grid cell.
 
@@ -202,8 +253,18 @@ def create_masks_cmd(
         sys.stdout.flush()
 
     try:
-        results = masks.create_masks(
+        effective_chips, extent_file, extent_result, admin_spec = _prepare_masks_inputs(
             chips_file=chips_file,
+            output_dir=output_dir,
+            field_dataset=field_dataset,
+            presence_only=presence_only,
+            label_extent=label_extent,
+            admin_extents=admin_extents,
+            exclude_admin_extents=exclude_admin_extents,
+        )
+        background_class_value = 3 if presence_only else 0
+        results = masks.create_masks(
+            chips_file=str(effective_chips),
             boundaries_file=boundaries_file,
             boundary_lines_file=boundary_lines_file,
             output_dir=output_dir,
@@ -215,10 +276,12 @@ def create_masks_cmd(
             resolution=resolution,
             num_workers=num_workers,
             year=year,
+            background_class_value=background_class_value,
             skip_existing=skip_existing,
             crop_column=crop_column,
             utm=utm,
             boundary_width=boundary_width,
+            label_extent_file=extent_file,
             on_progress=on_progress,
             on_start=on_start,
         )
@@ -232,6 +295,8 @@ def create_masks_cmd(
         # Print summary
         click.echo("Summary:")
         click.echo(f"  Field dataset: {result.field_dataset}")
+        if extent_result is not None:
+            click.echo(f"  {label_extent_api.label_extent_summary(extent_result)}")
         click.echo(f"  Masks created: {result.total_created}")
         click.echo(f"  Masks skipped: {result.total_skipped}")
         # Shared with the pipeline so both report reused outputs and a pool that
@@ -249,7 +314,7 @@ def create_masks_cmd(
         if field_vectors:
             # The masks' chips, so folders of chips no longer in the table get no outlines.
             chip_dirs = masks.build_chip_dirs(
-                chips_file,
+                effective_chips,
                 stac.chips_base_dir_for(output_dir),
                 min_coverage=min_coverage,
                 year=year,
@@ -270,14 +335,40 @@ def create_masks_cmd(
         # catalog in it, and select-images/download-images both require a
         # collection.json to run against the output.
         click.echo("\nGenerating STAC catalog...")
+        stac_cfg = DatasetConfig(
+            fields_file=boundaries_file,
+            output_dir=output_dir,
+            name=field_dataset,
+            year=year,
+            stages=StagesConfig(
+                chips=ChipsConfig(min_coverage=min_coverage, admin_names=False),
+                masks=MasksConfig(
+                    mask_types=[mask_type],
+                    resolution=resolution,
+                    presence_only=presence_only,
+                    utm=utm,
+                    boundary_width_m=boundary_width,
+                    field_vectors=field_vectors,
+                    label_extent=str(extent_file)
+                    if extent_file is not None and admin_spec is None
+                    else None,
+                    admin_extent=admin_spec,
+                ),
+                select_images=SelectImagesConfig(enabled=False),
+            ),
+        )
         stac_result = stac.generate_stac_catalog(
             output_dir=output_dir,
             field_dataset=field_dataset,
             fields_file=boundaries_file,
-            chips_file=chips_file,
+            chips_file=effective_chips,
             boundary_lines_file=boundary_lines_file,
             grid_id_col=grid_id_col,
             year=year,
+            background_class_value=background_class_value,
+            label_extent=extent_file is not None,
+            # Without these the collection is written as it always was.
+            config=stac_cfg if presence_only or extent_file is not None else None,
         )
         click.echo(
             f"  Created STAC collection with {stac_result.total_items} item(s) "
@@ -290,7 +381,12 @@ def create_masks_cmd(
         sys.stdout.write("\n")
         click.echo(click.style("Interrupted by user.", fg="yellow"))
         raise SystemExit(130) from None
-    except chip_fields.ChipFieldsError as e:
+    except (
+        chip_fields.ChipFieldsError,
+        admin_extent_api.AdminExtentError,
+        label_extent_api.LabelExtentError,
+        SourceFetchError,
+    ) as e:
         raise click.ClickException(str(e)) from e
     except FileNotFoundError as e:
         sys.stdout.write("\n")
@@ -300,6 +396,52 @@ def create_masks_cmd(
         sys.stdout.write("\n")
         click.echo(click.style(f"Error: {e}", fg="red"))
         raise SystemExit(1) from e
+
+
+def _prepare_masks_inputs(
+    *,
+    chips_file: str,
+    output_dir: str,
+    field_dataset: str,
+    presence_only: bool,
+    label_extent: str | None,
+    admin_extents: tuple[str, ...],
+    exclude_admin_extents: tuple[str, ...],
+) -> tuple[
+    Path,
+    Path | None,
+    label_extent_api.LabelExtentChipsResult | None,
+    admin_extent_api.AdminExtentSpec | None,
+]:
+    parsed_admin = admin_extent_api.parse_unit_args(admin_extents)
+    parsed_exclude = admin_extent_api.parse_unit_args(exclude_admin_extents)
+    if parsed_exclude and not parsed_admin:
+        raise click.BadParameter("--exclude-admin-extent requires --admin-extent.")
+    chosen = [
+        name
+        for name, on in (
+            ("--presence-only", presence_only),
+            ("--label-extent", label_extent is not None),
+            ("--admin-extent", bool(parsed_admin)),
+        )
+        if on
+    ]
+    if len(chosen) > 1:
+        raise click.BadParameter(f"{', '.join(chosen)} are alternatives; pass at most one.")
+    admin_spec: admin_extent_api.AdminExtentSpec | None = None
+    extent_path: Path | None = None
+    if label_extent is not None:
+        extent_path = Path(label_extent)
+    elif parsed_admin:
+        admin_spec = admin_extent_api.AdminExtentSpec(region=parsed_admin, exclude=parsed_exclude)
+        out_path = Path(output_dir) / f"{field_dataset}_admin_extent.parquet"
+        extent_path = admin_extent_api.build_admin_extent(admin_spec, out_path).output_path
+    if extent_path is None:
+        return Path(chips_file), None, None, None
+    prepared_chips, extent_res = admin_extent_api.prepare_chips_for_extent(
+        chips_file, extent_path, output_dir, field_dataset
+    )
+    return prepared_chips, extent_path, extent_res, admin_spec
 
 
 # Alias for registration

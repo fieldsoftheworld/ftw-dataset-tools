@@ -560,7 +560,7 @@ def _collection_ftw_properties(config: DatasetConfig) -> dict:
         "ftw:presence_only": stages.masks.presence_only,
         "ftw:min_coverage_pct": stages.chips.min_coverage,
     }
-    if stages.masks.label_extent is not None:
+    if stages.masks.has_extent:
         props["ftw:label_extent"] = True
     if stages.chips.background_cells is not None:
         props["ftw:background"] = True
@@ -647,13 +647,21 @@ def titled_license_link(link: dict, license: str | None) -> dict:
     return {**link, "title": title} if title else link
 
 
-def gaul_link() -> Link:
-    """The collection link crediting FAO GAUL for the chips' admin names."""
+def gaul_link(*, admin_names_enabled: bool = True, admin_extent_enabled: bool = False) -> Link:
+    """The collection link crediting FAO GAUL for admin names and/or admin extents."""
+    from ftw_dataset_tools.api import admin_extent as admin_extent_api
+
+    if admin_names_enabled and admin_extent_enabled:
+        title = admin_extent_api.EXTENT_AND_NAMES_ATTRIBUTION
+    elif admin_extent_enabled:
+        title = admin_extent_api.EXTENT_ATTRIBUTION
+    else:
+        title = admin_names.ATTRIBUTION
     return Link(
         rel="derived_from",
         target=admin_names.GAUL_URL,
         media_type="text/html",
-        title=admin_names.ATTRIBUTION,
+        title=title,
     )
 
 
@@ -1428,8 +1436,15 @@ def _apply_collection_context(
                 title=config.source_title or SOURCE_VIA_TITLE,
             )
         )
-    if config is not None and config.stages.chips.admin_names:
-        collection.add_link(gaul_link())
+    if config is not None and (
+        config.stages.chips.admin_names or config.stages.masks.admin_extent is not None
+    ):
+        collection.add_link(
+            gaul_link(
+                admin_names_enabled=config.stages.chips.admin_names,
+                admin_extent_enabled=config.stages.masks.admin_extent is not None,
+            )
+        )
     if config is not None and config.stages.chips.land_cover:
         collection.add_link(
             Link(
