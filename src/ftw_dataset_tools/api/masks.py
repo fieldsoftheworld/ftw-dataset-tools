@@ -1215,6 +1215,24 @@ def _file_digest(
     return f"{rows}:{digest:032x}"
 
 
+def _fields_tag(
+    conn: duckdb.DuckDBPyConnection,
+    fields: tuple[Path, str],
+    lines: tuple[Path, str],
+    crop_column: str | None,
+    background_class_value: int,
+) -> str:
+    """The ``FIELDS_TAG`` value; ``fields`` and ``lines`` are a path and geometry column."""
+    columns = [c for c in (_instance_id_column(conn, fields[0]), crop_column) if c]
+    return "/".join(
+        [
+            _file_digest(conn, *fields, columns),
+            _file_digest(conn, *lines),
+            str(background_class_value),
+        ]
+    )
+
+
 def _width_tag(boundary_width: float | None) -> str | None:
     return None if boundary_width is None else f"{boundary_width:g}"
 
@@ -2245,13 +2263,12 @@ def create_masks(
     try:
         if crop_column is not None and crop_column not in _column_names(conn, boundaries_path):
             raise ValueError(f"Crop column '{crop_column}' not found in fields file")
-        burned = [c for c in (_instance_id_column(conn, boundaries_path), crop_column) if c]
-        fields_tag = "/".join(
-            [
-                _file_digest(conn, boundaries_path, boundaries_geom_col, burned),
-                _file_digest(conn, boundary_lines_path, boundary_lines_geom_col),
-                str(background_class_value),
-            ]
+        fields_tag = _fields_tag(
+            conn,
+            (boundaries_path, boundaries_geom_col),
+            (boundary_lines_path, boundary_lines_geom_col),
+            crop_column,
+            background_class_value,
         )
     finally:
         conn.close()
