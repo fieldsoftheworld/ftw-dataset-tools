@@ -639,7 +639,7 @@ class TestCreateMasksSkipExisting:
         with rasterio.open(corrupt) as src:
             assert src.crs.is_projected
 
-    @pytest.mark.parametrize("change", ["geometry", "fewer", "id"])
+    @pytest.mark.parametrize("change", ["geometry", "fewer", "id", "lines", "presence only"])
     def test_skip_existing_recreates_masks_of_other_fields(self, tmp_path, change) -> None:
         """A new class filter or source edition must not keep the earlier build's masks."""
         import geopandas as gpd
@@ -654,7 +654,7 @@ class TestCreateMasksSkipExisting:
         fields = fields.set_crs("EPSG:4326", allow_override=True)
         fields.to_parquet(fields_path)
 
-        def run():
+        def run(background=0):
             return create_masks(
                 chips_file=chips_path,
                 boundaries_file=fields_path,
@@ -664,18 +664,25 @@ class TestCreateMasksSkipExisting:
                 mask_types=[MaskType.SEMANTIC_2_CLASS],
                 num_workers=1,
                 skip_existing=True,
+                background_class_value=background,
             )[MaskType.SEMANTIC_2_CLASS]
 
         assert run().total_created == 2
         assert run().masks_existing == 2  # the same fields: kept
+        fields.iloc[::-1].to_parquet(fields_path)
+        assert run().masks_existing == 2  # in another order: kept
         if change == "geometry":
             fields["geometry"] = fields.translate(0.0005)
         elif change == "fewer":
             fields = fields.iloc[1:]
-        else:
+        elif change == "id":
             fields["id"] += 10
+        elif change == "lines":
+            lines = gpd.read_parquet(lines_path)
+            lines["geometry"] = lines.translate(0.0005)
+            lines.to_parquet(lines_path)
         fields.to_parquet(fields_path)
-        result = run()
+        result = run(3 if change == "presence only" else 0)
         assert (result.total_created, result.masks_existing) == (2, 0)
 
     @pytest.mark.parametrize(("first_utm", "rerun_utm"), [(False, True), (True, False)])

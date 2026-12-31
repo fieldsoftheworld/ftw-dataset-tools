@@ -405,9 +405,6 @@ def build_context(
     return ctx
 
 
-#: Stages that build each chip's own files and so honour ``--chip-ids``.
-
-
 def read_chip_ids(path: Path | str) -> frozenset[str]:
     """The grid ids listed in ``path``, one per line (blank and ``#`` lines skipped).
 

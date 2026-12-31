@@ -1156,8 +1156,9 @@ HIDDEN_FIELDS_METADATA_KEY = "ftw:hidden_fields"
 NARROW_FIELDS_TAG = "FTW_MIN_FIELD_WIDTH_M"
 # The fields file's Parquet metadata key api/field_width.py records the drop under.
 NARROW_FIELDS_METADATA_KEY = "ftw:narrow_fields"
-# On every mask: a digest of the fields it was burned from, so a rerun over a build of
-# other fields (a new source edition or class filter) rebuilds it.
+# On every mask: digests of the fields and boundary lines it was burned from and the value
+# of its unlabelled pixels, so a rerun rebuilds it when the source, the class filter or
+# presence_only changed.
 FIELDS_TAG = "FTW_FIELDS"
 # On masks api/mask_redraw.py drew from the chip's own outlines: the filter, as JSON. A
 # rerun with skip_existing never keeps one.
@@ -1196,23 +1197,19 @@ def fields_tags(fields_file: str | Path) -> dict[str, str]:
     return tags
 
 
-def _fields_digest(
-    conn: duckdb.DuckDBPyConnection,
-    fields_path: Path,
-    geom_col: str,
-    id_col: str | None,
-    crop_column: str | None,
+def _file_digest(
+    conn: duckdb.DuckDBPyConnection, path: Path, geom_col: str, columns: Iterable[str] = ()
 ) -> str:
-    """The ``FIELDS_TAG`` value: every field's row number, geometry, id and crop code.
+    """A digest of every row's geometry and ``columns``, whatever the order of the rows.
 
-    Row numbers count because the order of overlapping fields can depend on them.
+    Overlapping fields are burned by area and id, never by row.
     """
-    columns = [f'"{c}"::VARCHAR' for c in (id_col, crop_column) if c is not None]
-    parts = ", ".join(["file_row_number", f'md5(ST_AsWKB("{geom_col}"))', *columns])
+    values = [f'md5(ST_AsWKB("{geom_col}"))', *(f"coalesce(\"{c}\"::VARCHAR, '')" for c in columns)]
+    parts = ", ".join(values)
     rows, digest = conn.execute(
         f"""
         SELECT count(*), coalesce(bit_xor(md5_number(concat_ws('|', {parts}))), 0)
-        FROM read_parquet('{sql_path(fields_path)}', file_row_number = true)
+        FROM read_parquet('{sql_path(path)}')
         """
     ).fetchone()
     return f"{rows}:{digest:032x}"
@@ -2248,12 +2245,13 @@ def create_masks(
     try:
         if crop_column is not None and crop_column not in _column_names(conn, boundaries_path):
             raise ValueError(f"Crop column '{crop_column}' not found in fields file")
-        fields_digest = _fields_digest(
-            conn,
-            boundaries_path,
-            boundaries_geom_col,
-            _instance_id_column(conn, boundaries_path),
-            crop_column,
+        burned = [c for c in (_instance_id_column(conn, boundaries_path), crop_column) if c]
+        fields_tag = "/".join(
+            [
+                _file_digest(conn, boundaries_path, boundaries_geom_col, burned),
+                _file_digest(conn, boundary_lines_path, boundary_lines_geom_col),
+                str(background_class_value),
+            ]
         )
     finally:
         conn.close()
@@ -2278,7 +2276,7 @@ def create_masks(
 
     # Per-type tally of outputs left in place because skip_existing found them.
     existing: dict[MaskType, int] = dict.fromkeys(mask_types, 0)
-    filter_tags = {FIELDS_TAG: fields_digest, **fields_tags(boundaries_path)}
+    filter_tags = {FIELDS_TAG: fields_tag, **fields_tags(boundaries_path)}
     work_items = _build_work_items(
         grid_cells,
         groups,
