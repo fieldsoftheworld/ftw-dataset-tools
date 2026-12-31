@@ -763,8 +763,7 @@ collection, whose chips have no field).
 `label_extent_pct` is the share (0-100) of the chip where unlabelled land is background. In
 the rest it is unknown (3 in the semantic masks), so evaluate on chips with 100.
 It is rounded to 0.01, so a few edge pixels of such a chip can still be 3: ignore 3 in
-metrics. It is 100 for a
-dataset without a label extent and null for a presence-only one.
+metrics. It is 100 for a dataset without a label extent and null for a presence-only one.
 
 `q1_nodata_pct` to `q4_nodata_pct` are the share (0-100) of the chip with no data in each
 Sentinel-2 quarterly mosaic, so training can leave out a quarter that is mostly missing. They

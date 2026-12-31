@@ -1,11 +1,15 @@
 # Class filter used for Slovakia (SK) field boundaries.
-# Keyed on crop:name (the Slovak crop label); the sk dataset has no crop:code. English HCAT
-# names are shown as comments. Covers sk years 2018-2026; 317 distinct crop names across those
-# editions (names vary by year, e.g. "Pšenica ozimná" (2018-2022) vs "Pšenica letná ozimná";
-# NULL crop:name is treated as background). The crop_group column groups parcels as
-# arable land (Orná pôda), permanent grassland, vineyard, orchard/small fruit, permanent (woody)
-# crops and hop gardens. The 2018-2023 editions also split permanent grassland into habitat
-# types A-G, all background.
+# Keyed on crop:name (the Slovak crop label); crop:code has labels too, not codes. English HCAT
+# names are shown as comments. Covers sk years 2018-2026; 318 distinct crop names across those
+# editions (names vary by year, e.g. "Pšenica ozimná" (2018-2022) vs "Pšenica letná ozimná").
+#
+# The text "None" (never NULL) marks parcels with no declared crop. They are field: in a 2026-12
+# review of 60 random parcels (2018 and 2023) over Sentinel-2, about 45 were ordinary cropland or
+# meadow.
+#
+# The crop_group column groups parcels as arable land (Orná pôda), permanent grassland, vineyard,
+# orchard/small fruit, permanent (woody) crops and hop gardens. The 2018-2023 editions also split
+# permanent grassland into habitat types A-G, all background.
 #
 # Managed grassland (meadows, pastures, leys) is field since the 2026-11 visual review; rough,
 # semi-natural, wooded, alpine and common grazing stays background. This supersedes any grassland
@@ -330,6 +334,8 @@ include:
   - "Zatrávnená orná pôda v CHÚ (ekoschéma)"  # Grassed arable land in protected area (eco-scheme)
   - "Zatrávnená orná pôda (neprojektové opatrenia)"  # Grassed arable land (non-project measures)
   - "Trávy a iné rastlinné krmivá"  # Grasses and other plant fodder
+  # No declared crop
+  - "None"  # not_known_and_other
 
 exclude:
   # Permanent grassland

@@ -1,11 +1,12 @@
 # Class filter used for Ireland (IE) field boundaries. Keyed on crop:name (English), because the
 # crop:code representation is inconsistent across editions (e.g. "124.0" in 2022/2024 vs "124" in
-# 2023). Covers ie years 2022-2024; 167 distinct crop names. The HCAT group is shown as a comment.
+# 2023). Covers ie years 2022-2024; 181 distinct crop names. The HCAT group is shown as a comment.
 #
-# Excluded (background): reed canary grass; fallow; forestry, woodland,
-# Miscanthus, scrub, foliage, tree belts; daffodils & cut-flower/bulb crops; glasshouse crops;
-# riparian & planted buffer zones, bird-food & wildlife-cover plots, designated habitats, bog,
-# farmyards, roads, buildings, quarries, recreational & water areas and other non-crop/unknown land.
+# Excluded (background): reed canary grass; fallow (incl. greening and environmental fallow);
+# forestry, woodland, native tree areas, Miscanthus, scrub, foliage, tree belts; daffodils &
+# cut-flower/bulb crops; glasshouse crops; riparian & planted buffer zones, bird-food &
+# wildlife-cover plots, designated habitats, bog, farmyards, roads, buildings, quarries,
+# recreational & water areas and other non-crop/unknown land.
 #
 # Notable inclusions: cereals (barley, wheat, oats, rye, triticale), maize & sweetcorn; oilseed
 # rape, forage rape, mustard, sunflower, linseed, flax, camelina, hemp; beans, peas, vetch, lupins,
@@ -105,6 +106,13 @@ include:
   - "Calabrese"  # broccoli
   - "Cucumbers"  # cucumber_pickle
   - "Shallot"  # shallot
+  - "Red Clover Silage (RCS Measure)"  # clover
+  - "Mixed Cropping (Horticulture)"  # arable_crops
+  - "100% Protein"  # legumes_dried_pulses_protein_crops
+  - "Combicrop"  # other_plants_harvested_green
+  - "Radish"  # radish
+  - "Dill"  # anethum_dill
+  - "Tobacco"  # tobacco
   # Permanent and tree crops
   - "Orchard"  # orchards_fruits
   - "Willow"  # willows_osiers
@@ -118,6 +126,7 @@ include:
   - "Plums"  # plums
   - "Cherries"  # cherry_cherries
   - "Grapes"  # vineyards_wine_vine_rebland_grapes
+  - "Cranberries"  # cranberry
   - "Gooseberries"  # gooseberry_gooseberries_cranberries
   - "Loganberries"  # berries_berry_species
   - "Redcurrants"  # redcurrant
@@ -143,8 +152,11 @@ include:
   - "Grass Year 1 (MSS Measure)"  # temporary_grass
   - "Grass Year 1 (MSS)"  # temporary_grass
   - "Grass Year 2 (MSS)"  # temporary_grass
+  - "Grass Year 2 (MSS Measure)"  # pasture_meadow_grassland_grass
+  - "Grass Year 2 (MSS Eco-Scheme)"  # pasture_meadow_grassland_grass
   - "Grass Year 3 (MSS)"  # temporary_grass
   - "Permanent Pasture (MSS Eco-Scheme 2023)"  # pasture_meadow_grassland_grass
+  - "Permanent Pasture (MSS Eco-Scheme 2024)"  # pasture_meadow_grassland_grass
   - "Grass Year 1 (MSS Eco-Scheme)"  # temporary_grass
   - "Grass Year 5 (MSS)"  # temporary_grass
   - "Grass Year 4 (MSS)"  # temporary_grass
@@ -159,9 +171,12 @@ exclude:
   - "Designated Habitat"  # not_known_and_other
   - "Fallow"  # fallow_land_not_crop
   - "Environmental Management Of Arable Fallow"  # fallow_land_not_crop
+  - "Environmental Mgt. of Fallow Land"  # fallow_land_not_crop
+  - "Fallow - Greening"  # fallow_land_not_crop
   - "Riparian Zone"  # not_known_and_other
   - "Miscanthus Sinensis"  # miscanthus_silvergrass
   - "Tree belts for ammonia capture from farmyards"  # tree_wood_forest
+  - "Native Tree Area"  # tree_wood_forest
   - "Foliage"  # tree_wood_forest
   - "Building"  # not_known_and_other
   - "Daffodils"  # narcissus_daffodil
