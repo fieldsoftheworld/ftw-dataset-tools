@@ -745,7 +745,7 @@ dataset written by `ftwd run` instead: its `collection.json`, chips file and
 | Column | Split |
 |---|---|
 | `split_legacy` | What each dataset published before this table (seeded `block3x3` or `predefined`). Frozen, so chips added later get null |
-| `split_predefined` | The source's own split, for collections with `ftw:split_type: predefined`. Read from a `--local` dataset's chips file; carried from the previous table for the others |
+| `split_predefined` | The source's own split, for collections with `ftw:split_type: predefined`. Read from a `--local` dataset's chips file, except that a chip already in the previous table keeps its train or val there (unless `--drop` names the dataset), so use this column rather than the files' own `split`, and never mix the two; carried from the previous table for the others |
 | `split_hash_v1` | `block3x3-hash` at 80/10/10 with the salt `ftw-split-v1`. A location has the same split in every dataset and year, and new chips never move existing ones |
 | `split_admin2_v1` | Whole admin2 units (`unit_admin2_v1`), balanced to 80/10/10 of locations within each country, so a country with three units or more gets all three splits when first assigned. A unit with a presence-only chip is train. Frozen once published, except that a unit that gains a presence-only chip becomes train; new units fill the split furthest below its share |
 
@@ -765,6 +765,11 @@ commercial); then `non-commercial`, `restricted`, and `unknown` for a license no
 judged yet. A judgment goes in `LICENSES` in `api/chips_table.py`. `presence_only` is the
 collection's `ftw:presence_only`, and `background` its `ftw:background` (a background
 collection, whose chips have no field).
+
+`label_extent_pct` is the share (0-100) of the chip where unlabelled land is background. In
+the rest it is unknown (3 in the semantic masks), so evaluate on chips with 100.
+It is rounded to 0.01, so a few edge pixels of such a chip can still be 3: ignore 3 in
+metrics. It is 100 for a dataset without a label extent and null for a presence-only one.
 
 `q1_nodata_pct` to `q4_nodata_pct` are the share (0-100) of the chip with no data in each
 Sentinel-2 quarterly mosaic, so training can leave out a quarter that is mostly missing. They

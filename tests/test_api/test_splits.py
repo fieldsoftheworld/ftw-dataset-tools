@@ -566,6 +566,30 @@ class TestAssignSplits:
             for r in caplog.records
         )
 
+    def test_promoted_validation_does_not_depend_on_the_other_chips(self, tmp_path: Path) -> None:
+        """A rebuild that drops and reorders chips must not reshuffle train and val."""
+
+        def splits(indices: list[int]) -> dict[str, str]:
+            chips, fields = tmp_path / "chips.parquet", tmp_path / "fields.parquet"
+            gpd.GeoDataFrame(
+                {"id": [f"ftw-36NXF{i:04d}" for i in indices]},
+                geometry=[box(i, 0, i + 1, 1) for i in indices],
+                crs="EPSG:4326",
+            ).to_parquet(chips)
+            gpd.GeoDataFrame(
+                {"split": ["train"] * len(indices)},
+                geometry=[box(i + 0.1, 0.1, i + 0.2, 0.2) for i in indices],
+                crs="EPSG:4326",
+            ).to_parquet(fields)
+            assign_splits(chips_file=chips, split_type="predefined", fields_file=fields)
+            return dict(gpd.read_parquet(chips)[["id", "split"]].itertuples(index=False))
+
+        before = splits(list(range(50)))
+        after = splits([i for i in reversed(range(50)) if i != 7])
+        moved = [chip for chip in after if after[chip] != before[chip]]
+        assert list(before.values()).count("val") == 10
+        assert len(moved) <= 1  # the share is of one chip fewer
+
 
 TRAIN_BOX = box(0.1, 0.1, 0.2, 0.2)
 TEST_BOX = box(2.1, 0.1, 2.2, 0.2)
