@@ -369,7 +369,10 @@ def _local_input(folder: Path, collection: dict, dataset: str, group: str) -> Da
     chips = Path(_join(str(folder), _asset_href(collection, "chips") or f"{dataset}_chips.parquet"))
     if not chips.is_file():
         raise ChipsTableError(f"{dataset}: --local, but {chips} does not exist")
-    return _collection_input(collection, dataset, group, str(folder), str(chips), local=True)
+    item = _collection_input(collection, dataset, group, str(folder), str(chips), local=True)
+    if item.items and not Path(item.items).is_file():
+        raise ChipsTableError(f"{dataset}: --local, but {item.items} does not exist")
+    return item
 
 
 def _published_inputs(catalog_json: str, data_base_url: str) -> dict[str, DatasetInput]:
@@ -524,10 +527,14 @@ def _nodata_source(con: duckdb.DuckDBPyConnection, item: DatasetInput) -> str:
         for q, v in values.items()
     )
     some = " OR ".join(f'"{v}" IS NOT NULL' for v in values.values() if v in cols)
-    return (
+    query = (
         f"SELECT regexp_replace(id, '_[0-9]{{4}}$', '') AS id, {select} "
         f"FROM read_parquet({_sql(item.items)}) WHERE {some}"
     )
+    dup = con.execute(f"SELECT id FROM ({query}) GROUP BY id HAVING count(*) > 1 LIMIT 1")
+    if row := dup.fetchone():
+        raise ChipsTableError(f"{item.dataset}: {item.items} has several items for chip {row[0]}")
+    return query
 
 
 def _copy_dataset(item: DatasetInput, out: Path) -> None:
@@ -1112,16 +1119,17 @@ def _write(con: duckdb.DuckDBPyConnection, joined: Path, out: Path) -> int:
 
 
 def _warn_no_nodata(con: duckdb.DuckDBPyConnection) -> None:
-    """Name the datasets with chips that have no nodata share for any quarter."""
-    none = " AND ".join(f"{c} IS NULL" for c in NODATA_COLUMNS)
+    """Name the datasets with chips that lack the nodata share of a quarter."""
+    none = " OR ".join(f"{c} IS NULL" for c in NODATA_COLUMNS)
     rows = con.execute(
         f"SELECT dataset, count(*) FROM rows WHERE {none} GROUP BY dataset ORDER BY dataset"
     ).fetchall()
     if rows:
         logger.warning(
-            f"{sum(n for _, n in rows):,} chips have no q1_nodata_pct to q4_nodata_pct "
-            f"({', '.join(f'{d} {n:,}' for d, n in rows)}): no quarterly mosaic, or an "
-            "items.parquet written before the images were selected"
+            f"{sum(n for _, n in rows):,} chips lack a value in q1_nodata_pct to q4_nodata_pct "
+            f"({', '.join(f'{d} {n:,}' for d, n in rows)}): no quarterly mosaics, no items asset "
+            "in the collection, or an items.parquet written before the images were selected, "
+            "which the stac stage or the catalog's catalogize.py writes again"
         )
 
 

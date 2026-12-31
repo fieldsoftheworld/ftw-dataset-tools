@@ -1327,10 +1327,13 @@ def test_nodata_comes_from_the_chips_items(world: World, caplog) -> None:
     assert got[("aa_2021", "ftw-33TUN0002")] == (1.0, 2.0, 3.0, 4.0)
     assert got[("aa_2021", "ftw-33TUN0602")] == (None,) * 4, "a chip without an item"
     assert got[("bb_2022", SHARED)] == (None,) * 4, "the same id in another dataset"
-    assert "3 chips have no q1_nodata_pct to q4_nodata_pct (aa_2021 1, bb_2022 2)" in caplog.text
+    assert (
+        "3 chips lack a value in q1_nodata_pct to q4_nodata_pct (aa_2021 1, bb_2022 2)"
+        in caplog.text
+    )
 
 
-def test_nodata_of_a_local_build_is_never_carried(world: World) -> None:
+def test_nodata_of_a_local_build_is_never_carried(world: World, caplog) -> None:
     link_items(world.catalog / "zz" / "aa_2021")
     published = world.base / "zz" / "aa_2021" / "items.parquet"
     write_items(published, [(f"{SHARED}_2021", 1.0, 1.0, 1.0, 1.0)])
@@ -1338,8 +1341,10 @@ def test_nodata_of_a_local_build_is_never_carried(world: World) -> None:
     folder = world.local("aa_2021", STAGED_ROWS)
     link_items(folder)
     write_items(folder / "items.parquet", [(f"{SHARED}_2021", 7.0, 8.0)], ("q1", "q3"))
-    got = nodata_of(world.build(first, local=("aa_2021",), name="second"))
+    with caplog.at_level(logging.WARNING):
+        got = nodata_of(world.build(first, local=("aa_2021",), name="second"))
     assert got[("aa_2021", SHARED)] == (7.0, None, 8.0, None)
+    assert f"aa_2021 {len(STAGED_ROWS)}" in caplog.text, "a chip with only some quarters counts"
 
 
 def test_items_without_mosaics_give_nulls(world: World) -> None:
@@ -1352,4 +1357,18 @@ def test_items_without_mosaics_give_nulls(world: World) -> None:
 def test_missing_items_file_is_refused(world: World) -> None:
     link_items(world.catalog / "zz" / "aa_2021")
     with pytest.raises(ChipsTableError, match=r"aa_2021: .*items\.parquet"):
+        world.build(world.root / "boot.parquet")
+
+
+def test_missing_local_items_file_is_refused(world: World) -> None:
+    link_items(world.local("aa_2021", STAGED_ROWS))
+    with pytest.raises(ChipsTableError, match=r"aa_2021: --local, but .*items\.parquet does not"):
+        world.build(world.root / "boot.parquet", local=("aa_2021",))
+
+
+def test_items_of_two_years_are_refused(world: World) -> None:
+    link_items(world.catalog / "zz" / "aa_2021")
+    rows = [(f"{SHARED}_{year}", 1.0, 1.0, 1.0, 1.0) for year in (2020, 2021)]
+    write_items(world.base / "zz" / "aa_2021" / "items.parquet", rows)
+    with pytest.raises(ChipsTableError, match=rf"items\.parquet has several items for .*{SHARED}"):
         world.build(world.root / "boot.parquet")

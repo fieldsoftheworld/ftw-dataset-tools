@@ -21,8 +21,8 @@ def _parse_groups(values: tuple[str, ...]) -> dict[str, str]:
     "--data-base-url",
     default=None,
     help="Where the catalog's data files are served, e.g. "
-    "https://data.source.coop/ftw/benchmark-data. Relative chips hrefs resolve against it "
-    "plus the collection's folder. Default: the catalog's own folder, which only works when "
+    "https://data.source.coop/ftw/benchmark-data. Relative chips and items hrefs resolve "
+    "against it plus the collection's folder. Default: the catalog's own folder, which only works when "
     "the data files sit next to the catalog; a catalog whose data is served elsewhere (like "
     "the benchmark catalog) needs this.",
 )
@@ -31,8 +31,9 @@ def _parse_groups(values: tuple[str, ...]) -> dict[str, str]:
     "local_dirs",
     multiple=True,
     type=click.Path(exists=True, file_okay=False, path_type=Path),
-    help="A dataset directory written by ftwd run; its chips replace the published ones "
-    "for that id (repeatable).",
+    help="A dataset directory written by ftwd run; its chips and items files replace the "
+    "published ones for that id (repeatable). Its items.parquet must be written after the "
+    "images were selected.",
 )
 @click.option(
     "--group",
