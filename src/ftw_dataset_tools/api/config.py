@@ -12,6 +12,7 @@ reproducibility.
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, datetime
 from pathlib import Path
@@ -134,6 +135,36 @@ class ClassFilterError(ConfigError):
     """Raised when a class filter file is malformed or inconsistent with the data."""
 
 
+def _blank_column(raw: Any, path: Path) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ClassFilterError(f"Class filter {path}: 'blank_column' must be a column name.")
+    return raw.strip()
+
+
+def _max_area_ha(raw: Any, include: list[str], path: Path) -> dict[str, float]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ClassFilterError(f"Class filter {path}: 'max_area_ha' must map classes to hectares.")
+    limits = {str(name): value for name, value in raw.items()}
+    for name, value in limits.items():
+        if name not in include:
+            raise ClassFilterError(
+                f"Class filter {path}: 'max_area_ha' class {name!r} is not in 'include'."
+            )
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int | float)
+            or not 0 < value < math.inf
+        ):
+            raise ClassFilterError(
+                f"Class filter {path}: 'max_area_ha' of {name!r} must be a positive number."
+            )
+    return {name: float(value) for name, value in limits.items()}
+
+
 @dataclass
 class ClassFilter:
     """A field/background class filter loaded from a self-contained YAML file.
@@ -146,6 +177,10 @@ class ClassFilter:
         column_aliases: Fallback column names, tried (in order) when ``column`` is
             not present in the fields file. Lets one filter work across datasets
             that name the column differently (e.g. ``crop_code`` vs ``crop:code``).
+        blank_column: Column whose value is the class where ``column`` is blank or null
+            (e.g. ``crop:name`` for parcels that have a crop name but no code).
+        max_area_ha: For some ``include`` classes, the largest area in hectares that still
+            counts as field. Larger polygons of the class are background.
 
     Class values are compared as strings, so numeric crop codes work too.
     """
@@ -155,6 +190,8 @@ class ClassFilter:
     exclude: list[str]
     source: str | None = None
     column_aliases: list[str] = field(default_factory=list)
+    blank_column: str | None = None
+    max_area_ha: dict[str, float] = field(default_factory=dict)
 
     @classmethod
     def from_file(cls, path: str | Path) -> ClassFilter:
@@ -175,11 +212,12 @@ class ClassFilter:
                 f"Class filter {filter_path} must be a mapping with 'column', "
                 "'include', and 'exclude'."
             )
-        unknown = set(raw) - {"column", "include", "exclude"}
+        unknown = set(raw) - {"column", "include", "exclude", "blank_column", "max_area_ha"}
         if unknown:
             raise ClassFilterError(
                 f"Unknown key(s) in class filter {filter_path.name}: "
-                f"{', '.join(sorted(unknown))}. Allowed: column, include, exclude."
+                f"{', '.join(sorted(unknown))}. Allowed: column, include, exclude, "
+                "blank_column, max_area_ha."
             )
 
         # 'column' may be a single name or a list of candidate names (first is
@@ -218,6 +256,8 @@ class ClassFilter:
             exclude=exclude,
             source=str(filter_path),
             column_aliases=aliases,
+            blank_column=_blank_column(raw.get("blank_column"), filter_path),
+            max_area_ha=_max_area_ha(raw.get("max_area_ha"), include, filter_path),
         )
 
     def handled(self) -> set[str]:
@@ -232,9 +272,14 @@ class ClassFilter:
         """Return the first candidate column present in ``available``.
 
         Raises:
-            ClassFilterError: If none of the candidate columns are present.
+            ClassFilterError: If none of the candidate columns, or no ``blank_column``, is present.
         """
         available = set(available)
+        if self.blank_column is not None and self.blank_column not in available:
+            raise ClassFilterError(
+                f"The class filter's 'blank_column' {self.blank_column!r} is not in the "
+                f"fields file. Available columns: {sorted(available)}"
+            )
         for candidate in self.column_candidates():
             if candidate in available:
                 return candidate
@@ -1066,6 +1111,10 @@ class DatasetConfig:
             del data["stages"]["masks"]["boundary_width_m"]
         if self.source_title is None:
             del data["source_title"]
+        if self.class_filter is not None:
+            for key in ("blank_column", "max_area_ha"):
+                if not data["class_filter"][key]:
+                    del data["class_filter"][key]
         if not self.stages.masks.drop_hidden_fields:
             del data["stages"]["masks"]["drop_hidden_fields"]
             del data["stages"]["masks"]["hidden_field_share"]

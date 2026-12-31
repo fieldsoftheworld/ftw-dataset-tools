@@ -378,12 +378,7 @@ include:
   - "es_pv:CS"  # Citrus - peel fruit association (regional gap parcel)
   - "es_pv:CV"  # Citrus - vineyard association (regional gap parcel)
 
-exclude:
-  - "es:0"  # UNKNOWN PRODUCT
-  - "es:20"  # TRADITIONAL FALLOW
-  - "es:23"  # ENVIRONMENTAL FALLOW
-  - "es:62"  # PERMANENT PASTURES OF 5 OR MORE YEARS
-  - "es:63"  # PASTURES LESS THAN 5 YEARS OLD
+  # Forage grasses grown as crops (2026-12 visual review, see docs/grassland-review.md)
   - "es:68"  # Fescue
   - "es:69"  # PERENNIAL RYEGRASS
   - "es:70"  # Bent grass
@@ -391,6 +386,17 @@ exclude:
   - "es:73"  # Timothy
   - "es:74"  # Poa grass
   - "es:78"  # Ryegrass annual
+  - "es:338"  # Ryegrass Vetch mixture
+  - "es:491"  # Soft brome
+  - "es:496"  # RYEGRASS-CLOVER MIXTURE
+  - "es:959"  # RYEGRASS MIXTURE
+
+exclude:
+  - "es:0"  # UNKNOWN PRODUCT
+  - "es:20"  # TRADITIONAL FALLOW
+  - "es:23"  # ENVIRONMENTAL FALLOW
+  - "es:62"  # PERMANENT PASTURES OF 5 OR MORE YEARS
+  - "es:63"  # PASTURES LESS THAN 5 YEARS OLD
   - "es:91"  # FLOWERS
   - "es:97"  # MUSHROOMS
   - "es:139"  # Reed Canary Grass
@@ -405,7 +411,6 @@ exclude:
   - "es:300"  # Sabina (type of Junipers)
   - "es:334"  # BIODIVERSITY FALLOW (INCLUDING MELLIFERS)
   - "es:335"  # PERMANENT CROP HEADLAND AND BORDERS
-  - "es:338"  # Ryegrass Vetch mixture
   - "es:358"  # FOREST MIX
   - "es:360"  # BIRCH
   - "es:361"  # DOUGLAS FIR
@@ -428,12 +433,9 @@ exclude:
   - "es:443"  # BAMBOO
   - "es:444"  # SUMAC
   - "es:489"  # Scutch grass
-  - "es:491"  # Soft brome
   - "es:494"  # (unlabelled source code)
   - "es:495"  # (unlabelled source code)
-  - "es:496"  # RYEGRASS-CLOVER MIXTURE
   - "es:932"  # ORNAMENTAL PLANTS
-  - "es:959"  # RYEGRASS MIXTURE
   - "es_pv:PR"  # Shrub grass / pasto arbustivo (regional gap parcel)
   - "es_pv:PA"  # Grass with trees (dehesa / wood pasture) (regional gap parcel)
   - "es_pv:EP"  # Landscape element / non-crop (elemento del paisaje) (regional gap parcel)

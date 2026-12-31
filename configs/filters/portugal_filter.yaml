@@ -1,21 +1,21 @@
 # Class filter used for Portugal (PT) field boundaries.
 # Codes are the Portuguese IFAP/iSIP crop:code from the harmonized ftw/harmonized-field-data pt
 # dataset; labels (from the source code list https://fiboa.org/code/pt/pt.csv, else the HCAT
-# English name) shown as comments. Covers pt years 2020-2023 and 2025 (2024 is not published);
+# English name) shown as comments. Covers pt years 2017-2023 and 2025 (2024 is not published);
 # 261 distinct codes. crop:code has both zero-padded and unpadded variants of some codes; both
-# are listed. There is no crop:name column.
+# are listed. Where the code is blank, the class is crop:name: some parcels of 2017-2019 have a
+# crop name but no code.
 #
 # Managed grassland (meadows, pastures, leys) is field since the 2026-11 visual review; rough,
 # semi-natural, wooded, alpine and common grazing stays background. This supersedes any grassland
 # exclusion described elsewhere in this header. See docs/grassland-review.md.
 #
-# Excluded (background): permanent, temporary & natural pasture/meadow, forage grasses (ryegrass,
-# Maralfalfa), greenhouse vegetables, fallow; oak montado (cork & holm oak), eucalyptus, forest,
+# Excluded (background): natural pasture/meadow, Maralfalfa, greenhouse vegetables, fallow; oak montado (cork & holm oak), eucalyptus, forest,
 # shrubs, bamboo; ornamental flowers; and all non-agricultural / infrastructure / landscape
 # features (roads, buildings, water lines, riparian galleries, headlands, hydroponic/soilless
 # cultures).
-# Unlabelled codes - the blank code, a single-space code, and source codes absent from the code
-# list - are treated as background (no crop can be affirmed).
+# Unlabelled codes - the blank code without a crop name, a single-space code, and source codes
+# absent from the code list - are treated as background (no crop can be affirmed).
 #
 # Notable inclusions: cereals, maize & rice, oilseeds, cotton, hemp, flax, tobacco, sugar cane,
 # groundnut, legumes & pulses, fodder legumes (clover, alfalfa, serradella, vetch), potatoes &
@@ -25,6 +25,7 @@
 # nurseries and short-rotation coppice.
 
 column: ["crop:code", "crop_code"]
+blank_column: "crop:name"
 
 include:
   # Cereals, maize & rice
@@ -201,6 +202,28 @@ include:
   - 288  # FESCUE
   - 290  # BROME GRASS
 
+  # Crop names of parcels without a code (2017-2019)
+  - "CONSOCIAÇÕES ANUAIS E OUTRAS CULTURAS FORRAGEIRAS ANUAIS"  # annual forage mixes
+  - "MISTO DE CULTURAS PERMANENTES"  # mixed permanent crops
+  - "PRADOS TEMPORÁRIOS (PASTOREIO)"  # temporary pasture
+  - "MILHO PARA SILAGEM"  # silage maize
+  - "HORTICOLAS AO AR LIVRE"  # open-air vegetables
+  - "HORTAS FAMILIARES"  # family vegetable plots
+  - "COURGETTE,FEIJÃO,MORANGO,OUTRAS HORTÍCOLAS,BATATA,BATATA DOCE"  # mixed vegetables
+  - "CONS FIXADORAS AZOTO (+ 50% FIX AZOTO)"  # nitrogen-fixing mixes
+  - "FAVA SECA"  # dry broad bean
+  - "BETERRABA SACARINA"  # sugar beet
+  - "TRIGO MOLE"  # soft wheat
+  - "PLANTAS AROMATICAS, MEDICINAIS E CONDIMENTARES"  # herbs
+  - "VINHA PARA PRODUÇÃO DE VINHOS COM DENOMINAÇÃO DE ORIGEM"  # vineyard
+  - "VINHA PARA PRODUÇÃO DE VINHOS COM INDICAÇÃO GEOGRÁFICA"  # vineyard
+  - "VINHA DE UVA DE MESA"  # table grapes
+  - "ANANÁS NÃO TRADICIONAL"  # pineapple
+  - "CAFÉ"  # coffee
+  - "MANGO"  # mango
+  - "VIME"  # osier
+  - "SALIX (MADEIRA)"  # osier
+
 exclude:
   # Grassland, pasture, forage grass, greenhouse & fallow
   - "077"  # GREENHOUSE VEGETABLES
@@ -303,3 +326,17 @@ exclude:
   - 924  # Linear element in rice cultivation - useful area
   - ""  # no crop declared
   - " "  # no crop declared
+  # Names of parcels without a crop code (2017-2019)
+  - "POVOAMENTO FLORESTAL MISTO"  # mixed forest
+  - "POVOAMENTO_MISTO_QUERCUS_SOBAZENHCARVAL_NEGRAL"  # mixed oak
+  - "POVOAMENTO SOBREIROS S/ APROVEITAMENTO CORTIÇA"  # cork oak
+  - "POVOAMENTO DE CRIPTOMÉRIA"  # Japanese cedar forest
+  - "POVOAMENTO DE VEGETAÇÃO NATURAL"  # natural vegetation
+  - "INCENSO (AÇORES)"  # sweet pittosporum, a shrub
+  - "PRÓTEAS (AÇORES)"  # proteas, ornamental
+  - "FLORES E PLANTAS ORNAMENTAIS - AR LIVRE"  # ornamentals
+  - "FLORES E PLANTAS ORNAMENTAIS - FORÇAGEM"  # ornamentals under cover
+  - "GALERIAS RIPÍCOLAS"  # riparian galleries
+  - "Corredores Ecológicos"  # ecological corridors
+  - "CORREDORES ECOLOGICOS"  # ecological corridors
+  - "IMPRODUTIVOS"  # unproductive land

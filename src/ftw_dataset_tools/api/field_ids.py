@@ -51,6 +51,7 @@ import duckdb
 import pyarrow as pa
 import shapely
 
+from ftw_dataset_tools.api import class_filter
 from ftw_dataset_tools.api.chip_grid import reprojector
 from ftw_dataset_tools.api.geo import (
     detect_geometry_column,
@@ -259,8 +260,8 @@ class _Layout:
     metrics: tuple[str, ...]
     core: tuple[str, ...]  # attrs that are neither metrics nor the id
     crop_col: str | None
-    keep_col: str | None = None
-    keep_values: frozenset[str] = frozenset()
+    class_sql: str = "NULL"  # a row's class, for the class filter
+    max_area: dict[str, float] = field(default_factory=dict)  # m² limit per included class
     to_area_crs: Any = None  # shapely.transform function from the file's CRS to AREA_CRS
 
 
@@ -273,7 +274,7 @@ class _Row:
     shape: Any  # source CRS
     area: float  # m², of the valid geometry in AREA_CRS
     projected: Any
-    keep: bool = False  # the class filter includes the row's class
+    keep: bool = False  # the class filter counts the row as field
     crop: str | None = None  # the crop name, as DuckDB casts it to text
 
 
@@ -451,13 +452,11 @@ def _resolve(rows: list[_Row], layout: _Layout) -> _Outcome:
 # --------------------------------------------------------------------------- #
 
 
-def _preference(
-    columns: list[str], class_filter: ClassFilter | None
-) -> tuple[str | None, frozenset[str]]:
-    """The class filter's column in these fields and the values it includes."""
-    if class_filter is None:
-        return None, frozenset()
-    return class_filter.resolve_column(columns), frozenset(class_filter.include)
+def _max_areas(cf: ClassFilter | None) -> dict[str, float]:
+    """The largest area (m²) at which each class the filter includes counts as field."""
+    if cf is None:
+        return {}
+    return {c: cf.max_area_ha.get(c, math.inf) * 10_000 for c in cf.include}
 
 
 def _crop_column(columns: list[str], keep_col: str | None) -> str | None:
@@ -492,15 +491,13 @@ def _require_wkb(path: Path, geom_col: str) -> None:
         raise FieldIdsError(f"{path.name}: only WKB geometries are supported, not {encoding}")
 
 
-def _layout(
-    columns: list[str], path: Path, id_col: str, class_filter: ClassFilter | None
-) -> _Layout:
+def _layout(columns: list[str], path: Path, id_col: str, cf: ClassFilter | None) -> _Layout:
     _check_reserved(columns, path)
     geom_col = detect_geometry_column(path) or "geometry"
     _require_wkb(path, geom_col)
     bbox_col = _bbox_column(columns, path)
     attrs, metrics = _attributes(columns, geom_col, bbox_col)
-    keep_col, keep_values = _preference(columns, class_filter)
+    keep_col = cf.resolve_column(columns) if cf is not None else None
     to_area_crs = reprojector(geoparquet_crs(path, geom_col), AREA_CRS)
     return _Layout(
         id_col=id_col,
@@ -510,18 +507,10 @@ def _layout(
         metrics=metrics,
         core=tuple(c for c in attrs if c not in (*metrics, id_col)),
         crop_col=_crop_column(columns, keep_col),
-        keep_col=keep_col,
-        keep_values=keep_values,
+        class_sql=class_filter.class_sql(keep_col, cf.blank_column) if cf is not None else "NULL",
+        max_area=_max_areas(cf),
         to_area_crs=to_area_crs,
     )
-
-
-def _keep_sql(layout: _Layout) -> str:
-    """Whether the class filter includes a row, matched as its filter stage does."""
-    if layout.keep_col is None or not layout.keep_values:
-        return "FALSE"
-    literals = ", ".join("'" + v.replace("'", "''") + "'" for v in sorted(layout.keep_values))
-    return f"coalesce(CAST({_quote(layout.keep_col)} AS VARCHAR) IN ({literals}), FALSE)"
 
 
 def _crop_sql(layout: _Layout) -> str:
@@ -530,7 +519,7 @@ def _crop_sql(layout: _Layout) -> str:
     return f"CAST({_quote(layout.crop_col)} AS VARCHAR)"
 
 
-_DERIVED = ["_pos", "_id_text", "_keep", "_crop_text"]
+_DERIVED = ["_pos", "_id_text", "_class", "_crop_text"]
 
 
 def _read_groups(
@@ -540,7 +529,7 @@ def _read_groups(
     quoted = _quote(layout.id_col)
     table = con.execute(f"""
         SELECT file_row_number AS _pos, CAST({quoted} AS VARCHAR) AS _id_text,
-               {_keep_sql(layout)} AS _keep, {_crop_sql(layout)} AS _crop_text,
+               {layout.class_sql} AS _class, {_crop_sql(layout)} AS _crop_text,
                * EXCLUDE (file_row_number)
         FROM read_parquet('{sql_path(src)}', file_row_number = true)
         WHERE {quoted} IN (SELECT {quoted} FROM dup_ids)""").fetch_arrow_table()
@@ -553,6 +542,7 @@ def _read_groups(
     areas = shapely.area(projected)
     groups: dict[str, list[_Row]] = defaultdict(list)
     for i, record in enumerate(records):
+        area = float(areas[i]) if math.isfinite(areas[i]) else 0.0
         groups[id_texts[i]].append(
             _Row(
                 pos=positions[i],
@@ -560,9 +550,9 @@ def _read_groups(
                 id_text=id_texts[i],
                 key=_content_key(record, layout),
                 shape=shapes[i],
-                area=float(areas[i]) if math.isfinite(areas[i]) else 0.0,
+                area=area,
                 projected=projected[i],
-                keep=derived["_keep"][i],
+                keep=area <= layout.max_area.get(derived["_class"][i], -1.0),
                 crop=derived["_crop_text"][i],
             )
         )

@@ -19,6 +19,11 @@
 
 column: ["crop:name", "crop_name"]
 
+# Larger parcels of this class are mostly open hill, bog and bare rock without field boundaries
+# (2026-12 visual review), so they are background like other rough grazing.
+max_area_ha:
+  "Permanent Pasture": 100
+
 include:
   - "Barley - Spring"  # spring_barley
   - "Barley - Winter"  # winter_barley

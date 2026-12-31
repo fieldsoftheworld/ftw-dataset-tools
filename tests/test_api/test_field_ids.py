@@ -342,6 +342,23 @@ class TestSameParcel:
         assert out["crop:name"].tolist() == ["B"]
         assert list(out["other_crop_names"].iloc[0]) == ["A"]
 
+    def test_a_class_past_its_largest_area_is_not_preferred(self, tmp_path: Path) -> None:
+        rows = [row(1, LEFT, "A"), row(1, LEFT, "B")]
+        for limit, kept in ((1e-9, "B"), (1e9, "A")):
+            cf = ClassFilter("crop:name", ["A", "B"], [], max_area_ha={"A": limit})
+            out, _ = dedupe(tmp_path, rows, class_filter=cf)
+            assert out["crop:name"].tolist() == [kept]
+
+    def test_the_class_filter_reads_a_blank_class_from_the_other_column(
+        self, tmp_path: Path
+    ) -> None:
+        rows = [row(1, LEFT, "A", code="1"), row(1, LEFT, "B", code="")]
+        cf = ClassFilter("code", ["B"], ["1"], blank_column="crop:name")
+        out, _ = dedupe(tmp_path, rows, class_filter=cf)
+        assert out["crop:name"].tolist() == ["B"]
+        with pytest.raises(ClassFilterError, match="'nope' is not in"):
+            dedupe(tmp_path, rows, class_filter=ClassFilter("code", ["B"], [], blank_column="nope"))
+
     @pytest.mark.parametrize(
         ("values", "include", "kept"),
         [

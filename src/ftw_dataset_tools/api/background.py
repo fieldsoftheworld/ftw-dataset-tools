@@ -484,8 +484,9 @@ def _kept_condition(fields_path: Path, cf: ClassFilter | None) -> str:
     if cf is None:
         return "TRUE"
     column = class_filter.resolve_column(fields_path, cf)
-    cf.validate_against(class_filter.get_distinct_classes(fields_path, column))
-    return class_filter.include_condition(cf, column)
+    distinct = class_filter.get_distinct_classes(fields_path, column, cf.blank_column)
+    cf.validate_against(distinct)
+    return class_filter.kept_condition(fields_path, cf, column)
 
 
 def _load_fields(

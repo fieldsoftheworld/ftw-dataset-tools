@@ -81,7 +81,7 @@ def recorded(path: Path | str) -> dict | None:
     return json.loads(raw) if raw else None
 
 
-def _measures(path: Path, geom_col: str) -> tuple[str, str]:
+def measures(path: Path, geom_col: str) -> tuple[str, str]:
     """SQL for each field's area (m²) and perimeter (m) in ``path``'s CRS.
 
     Raises:
@@ -96,7 +96,7 @@ def _measures(path: Path, geom_col: str) -> tuple[str, str]:
     units = {axis.unit_name.lower() for axis in crs.axis_info}
     if not units or not units <= _METRE_UNITS:
         raise FieldWidthError(
-            f"Cannot measure field widths in {path.name}: its CRS ({crs.name}) is in "
+            f"Cannot measure fields in {path.name}: its CRS ({crs.name}) is in "
             f"{', '.join(sorted(units)) or 'unknown units'}, not metres"
         )
     return f"ST_Area({g})", f"ST_Perimeter({g})"
@@ -112,7 +112,7 @@ def find_narrow_fields(path: Path | str, *, min_width: float) -> tuple[np.ndarra
     """
     path = Path(path)
     geom_col = detect_geometry_column(path) or "geometry"
-    area, perimeter = _measures(path, geom_col)
+    area, perimeter = measures(path, geom_col)
     with tempfile.TemporaryDirectory(dir=path.parent, prefix=".ftwd-width-") as spill:
         con = connect(Path(spill))
         try:

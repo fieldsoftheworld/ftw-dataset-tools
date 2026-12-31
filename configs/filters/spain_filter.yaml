@@ -4,22 +4,21 @@
 # dataset - the Cataluña (es_cat), Canarias (es_cn) and coarse SIGPAC-uso regional datasets use
 # different code schemes and have their own filters.
 #
-# Excluded (background): permanent & temporary pastures and forage/energy grasses (ryegrass,
-# fescue, timothy, reed canary grass, Miscanthus); ryegrass-predominant leys; traditional/
-# environmental/biodiversity fallow and permanent-crop headlands; forest & ornamental trees
-# (oaks, conifers, birch, alder, ...), ornamental plants & flowers; mushrooms; and
+# Excluded (background): permanent & temporary pastures and energy grasses (reed canary grass,
+# Miscanthus); traditional/environmental/biodiversity fallow and permanent-crop headlands; forest &
+# ornamental trees (oaks, conifers, birch, alder, ...), ornamental plants & flowers; mushrooms; and
 # unknown codes.
 #
 # Notable inclusions: all cereals & maize, sorghum, rice; oilseeds (sunflower, rape, camelina,
 # safflower, poppy, sesame, mustard); cotton, hemp, flax, tobacco, hops, sugar cane, chufa,
 # licorice; legumes & pulses; fodder legumes (alfalfa, sainfoin, clover, vetch, lupine, sulla,
-# trefoil) and cereal/legume mixtures (incl. nitrogen-fixing-predominant meadow mixes); potatoes,
-# sugar beet; all vegetables; culinary/medicinal/aromatic herbs (incl. lavender, saffron, aloe);
-# strawberries; and permanent & tree crops: olive groves, vineyards & grapevine rootstocks, all
-# fruit trees, citrus, subtropical fruit (avocado, mango, banana, pineapple, ...), berries, nuts
-# and their associations (incl. carob-cereal mixes), nurseries, truffle, tagasaste (tree
-# lucerne), osier, and short-rotation woody crops (poplar, willow, eucalyptus, acacia,
-# paulownia).
+# trefoil), forage grasses (ryegrass, fescue) and cereal/legume mixtures (incl.
+# nitrogen-fixing-predominant meadow mixes); potatoes, sugar beet; all vegetables;
+# culinary/medicinal/aromatic herbs (incl. lavender, saffron, aloe); strawberries; and permanent &
+# tree crops: olive groves, vineyards & grapevine rootstocks, all fruit trees, citrus, subtropical
+# fruit (avocado, mango, banana, pineapple, ...), berries, nuts and their associations (incl.
+# carob-cereal mixes), nurseries, truffle, tagasaste (tree lucerne), osier, and short-rotation
+# woody crops (poplar, willow, eucalyptus, acacia, paulownia).
 
 column: ["crop:code", "crop_code"]
 
@@ -356,12 +355,7 @@ include:
   - 955  # YUZU
   - 364  # POPLAR
 
-exclude:
-  - "0"  # UNKNOWN PRODUCT
-  - 20  # TRADITIONAL FALLOW
-  - 23  # ENVIRONMENTAL FALLOW
-  - 62  # PERMANENT PASTURES OF 5 OR MORE YEARS
-  - 63  # PASTURES LESS THAN 5 YEARS OLD
+  # Forage grasses grown as crops (2026-12 visual review, see docs/grassland-review.md)
   - 68  # Fescue
   - 69  # PERENNIAL RYEGRASS
   - 70  # Bent grass
@@ -369,6 +363,17 @@ exclude:
   - 73  # Timothy
   - 74  # Poa grass
   - 78  # Ryegrass annual
+  - 338  # Ryegrass Vetch mixture
+  - 491  # Soft brome
+  - 496  # RYEGRASS-CLOVER MIXTURE
+  - 959  # RYEGRASS MIXTURE
+
+exclude:
+  - "0"  # UNKNOWN PRODUCT
+  - 20  # TRADITIONAL FALLOW
+  - 23  # ENVIRONMENTAL FALLOW
+  - 62  # PERMANENT PASTURES OF 5 OR MORE YEARS
+  - 63  # PASTURES LESS THAN 5 YEARS OLD
   - 91  # FLOWERS
   - 97  # MUSHROOMS
   - 139  # Reed Canary Grass
@@ -383,7 +388,6 @@ exclude:
   - 300  # Sabina (type of Junipers)
   - 334  # BIODIVERSITY FALLOW (INCLUDING MELLIFERS)
   - 335  # PERMANENT CROP HEADLAND AND BORDERS
-  - 338  # Ryegrass Vetch mixture
   - 358  # FOREST MIX
   - 360  # BIRCH
   - 361  # DOUGLAS FIR
@@ -406,9 +410,6 @@ exclude:
   - 443  # BAMBOO
   - 444  # SUMAC
   - 489  # Scutch grass
-  - 491  # Soft brome
   - 494  # (unlabelled source code)
   - 495  # (unlabelled source code)
-  - 496  # RYEGRASS-CLOVER MIXTURE
   - 932  # ORNAMENTAL PLANTS
-  - 959  # RYEGRASS MIXTURE

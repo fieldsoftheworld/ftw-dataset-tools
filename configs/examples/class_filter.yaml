@@ -9,6 +9,9 @@
 #   - `column`  : the column in the fields file holding the class / crop type.
 #   - `include` : class values that count as FIELD (rasterized as foreground).
 #   - `exclude` : class values that count as BACKGROUND.
+#   - `blank_column` (optional) : column to read the class from where `column` is blank.
+#   - `max_area_ha` (optional)  : for some `include` classes, the largest area in hectares
+#                                 that still counts as FIELD.
 #
 # Every distinct value found in `column` MUST appear in include or exclude,
 # otherwise the run aborts and lists the unhandled values (this prevents a class
