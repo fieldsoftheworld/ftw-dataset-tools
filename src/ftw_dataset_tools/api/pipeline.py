@@ -133,21 +133,28 @@ class DocsStageResult:
     tippecanoe_used: bool = False
 
 
-def imagery_failures(ctx: PipelineContext) -> str | None:
-    """Why the run's imagery is incomplete, or None.
+def run_failures(ctx: PipelineContext) -> str | None:
+    """Why the run's masks or imagery are incomplete, or None.
 
-    Selection and download carry on past a chip that fails (a read error, a
-    throttled request) so one bad chip does not lose the rest; the run still
+    Masks, selection and download carry on past a chip that fails (a worker that died, a
+    read error, a throttled request) so one bad chip does not lose the rest; the run still
     finishes its later stages. But a run with failed chips is not complete, and
     a rerun retries them, so the caller should exit non-zero rather than let a
     batch record the dataset as done.
     """
+    failed = [
+        f"{result.total_skipped} {name} mask(s) failed"
+        for name, result in ctx.masks_results.items()
+        if result.total_skipped
+    ]
+    if ctx.chip_fields_result is not None and ctx.chip_fields_result.failed:
+        failed.append(f"{len(ctx.chip_fields_result.failed)} chip(s) failed field outlines")
     counts = {
         "chip(s) failed selection": ctx.selection_result,
         "image(s) failed download": ctx.download_result,
         "preview(s) failed": ctx.preview_result,
     }
-    failed = [
+    failed += [
         f"{result.failed} {what}"
         for what, result in counts.items()
         if result is not None and result.failed
@@ -210,6 +217,7 @@ class PipelineContext:
     masks_results: dict[str, masks.CreateMasksResult] = field(default_factory=dict)
     # Background chips whose masks hold field pixels (stages.chips.background_cells).
     labelled_background_chips: list[str] = field(default_factory=list)
+    chip_fields_result: chip_fields.ChipFieldsResult | None = None
     stac_result: stac.STACGenerationResult | None = None
     selection_result: Any = None
     download_result: Any = None
@@ -395,10 +403,6 @@ def build_context(
     _record_source_provenance(ctx, source)
     _detect_temporal(ctx)
     return ctx
-
-
-#: Stages that build each chip's own files and so honour ``--chip-ids``.
-CHIP_STAGES = ("masks", "stac", *IMAGERY_STAGES)
 
 
 def read_chip_ids(path: Path | str) -> frozenset[str]:
@@ -1255,6 +1259,7 @@ def _write_chip_fields(
         skip_existing=masks_cfg.skip_existing,
         workers=masks_cfg.workers or 8,
     )
+    ctx.chip_fields_result = result
     for line in chip_fields.summary_lines(result):
         (logger.warning if "failed" in line else logger.info)(line)
 

@@ -144,6 +144,9 @@ def _differing(
             reference / f"{CHIP}_{mask_type.value}.tif"
         )
         assert tags.pop(masks.REDRAWN_TAG)
+        # Drawn from the chip's outlines, not from a fields file.
+        assert masks.FIELDS_TAG not in tags
+        assert expected_tags.pop(masks.FIELDS_TAG)
         assert profile == expected_profile
         same = np.isclose(drawn, expected, equal_nan=True)[inner, inner]
         counts[mask_type.value] = int((~same).sum())

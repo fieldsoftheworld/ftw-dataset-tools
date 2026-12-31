@@ -165,7 +165,7 @@ class TestPipeline:
         assert UNCOVERED in chips_ids(ctx)
         assert item_path(ctx, UNCOVERED).is_file()
         assert ctx.selection_result.dropped == []
-        assert pipeline.imagery_failures(ctx) == "1 chip(s) failed selection"
+        assert pipeline.run_failures(ctx) == "1 chip(s) failed selection"
 
     def test_chip_ids_drop_the_added_chip_and_leave_the_rest(
         self, ctx: pipeline.PipelineContext

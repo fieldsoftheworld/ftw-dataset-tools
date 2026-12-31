@@ -190,6 +190,12 @@ def download_imagery_for_catalog(
         tasks: list[DownloadTask] = []
         for item, item_path in child_items:
             skip_reason = skip_download_reason(item, item_path, resume=resume)
+            if skip_reason == OFF_GRID:
+                # Its pixels don't line up with the chip's masks: not a finished chip.
+                result.failed += 1
+                result.failed_details.append({"item": item.id, "error": skip_reason})
+                advance()
+                continue
             if skip_reason is not None:
                 result.skipped += 1
                 result.skipped_details.append({"item": item.id, "reason": skip_reason})
@@ -266,6 +272,10 @@ class DownloadTask:
     logs: list[logging.LogRecord] = field(default_factory=list)
 
 
+#: Why an image already on disk is neither kept nor downloaded again.
+OFF_GRID = "Image not on its mask's grid (run select-images --force)"
+
+
 def skip_download_reason(item: pystac.Item, item_path: Path, *, resume: bool) -> str | None:
     """Return why this item needs no download, or None if it does."""
     if not item.bbox:
@@ -288,7 +298,7 @@ def skip_download_reason(item: pystac.Item, item_path: Path, *, resume: bool) ->
             f"{item.id}: image is not on its mask's grid; "
             "run select-images --force to download it again"
         )
-        return "Image not on its mask's grid (run select-images --force)"
+        return OFF_GRID
     return "Already downloaded"
 
 

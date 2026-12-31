@@ -121,11 +121,6 @@ class DuplicateIds:
     ids: tuple[Any, ...]
     rows: int
 
-    @property
-    def extra_rows(self) -> int:
-        """Rows beyond one per duplicated id."""
-        return self.rows - len(self.ids)
-
     def __bool__(self) -> bool:
         return bool(self.ids)
 
