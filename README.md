@@ -734,12 +734,12 @@ ftwd chips-table catalog/catalog.json \
 
 The datasets are the collections the root `catalog.json` links through its groups
 (`catalog.json` -> `<group>/catalog.json` -> `<group>/<id>/collection.json`). From each
-collection it reads the id, the group (the folder above the dataset), the chips asset,
+collection it reads the id, the group (the folder above the dataset), the chips and items assets,
 `ftw:chip_size_km` (default 2), the license and its own license link, `ftw:presence_only`
-and `ftw:split_type`. A relative chips href resolves against `--data-base-url` (default: the
+and `ftw:split_type`. Their relative hrefs resolve against `--data-base-url` (default: the
 catalog's own folder) plus the collection's folder. `--local <dir>` (repeatable) reads a
-dataset written by `ftwd run` instead: its `collection.json` and chips file replace the
-published ones for that id. A local dataset the catalog doesn't have yet needs
+dataset written by `ftwd run` instead: its `collection.json`, chips file and
+`items.parquet` replace the published ones for that id. A local dataset the catalog doesn't have yet needs
 `--group <id>=<group>`.
 
 | Column | Split |
@@ -765,6 +765,14 @@ commercial); then `non-commercial`, `restricted`, and `unknown` for a license no
 judged yet. A judgment goes in `LICENSES` in `api/chips_table.py`. `presence_only` is the
 collection's `ftw:presence_only`, and `background` its `ftw:background` (a background
 collection, whose chips have no field).
+
+`q1_nodata_pct` to `q4_nodata_pct` are the share (0-100) of the chip with no data in each
+Sentinel-2 quarterly mosaic, so training can leave out a quarter that is mostly missing. They
+come from the `ftw:q1_nodata_pct` to `ftw:q4_nodata_pct` in each dataset's `items.parquet`
+and are read again on every build. Chips without quarterly mosaics have nulls, and the build
+logs how many by dataset. `ftwd run` writes `items.parquet` in the `stac` stage, before it
+selects images, so write it again (rerun `stac`, or the catalog's `catalogize.py`) before
+passing a new build as `--local`. The columns don't show cloud or haze left in the mosaic.
 
 The other columns are `dataset`, `group`, `id`, `block` (the chip's 3x3 grid block), the
 admin names, `geometry` and `bbox`. Rows are sorted by group, dataset and id, so
