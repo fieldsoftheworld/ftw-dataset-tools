@@ -36,6 +36,10 @@ filters on ``dataset`` skips most row groups. Columns, in order:
   analysis and not labels. Each is read from the ``land_cover`` file of
   :func:`build_chips_table` by (id, dataset year), else carried from the previous table by
   (id, dataset year), else null.
+- ``q1_nodata_pct`` to ``q4_nodata_pct``: the share (0-100) of the chip with no data in each
+  Sentinel-2 quarterly mosaic, read from the ``ftw:q1_nodata_pct`` to ``ftw:q4_nodata_pct``
+  of the dataset's ``items.parquet``; null for a chip without that mosaic. Read again on
+  every build, never carried, since a rebuild can change the images.
 - ``geometry`` and ``bbox``.
 
 The frozen columns exist nowhere else once the per-dataset files stop carrying ``split``,
@@ -125,6 +129,8 @@ _LC_TYPES = {
     "landcover_dominant": "VARCHAR",
     **dict.fromkeys(_LAND_COVER[3:], "DOUBLE"),
 }
+QUARTERS = ("q1", "q2", "q3", "q4")
+NODATA_COLUMNS = tuple(f"{q}_nodata_pct" for q in QUARTERS)
 # license_category, most to least permissive. The first three are open: any use, including
 # commercial, with at most attribution or share-alike.
 LICENSE_CATEGORIES = (
@@ -245,6 +251,7 @@ class DatasetInput:
     presence_only: bool = False
     background: bool = False
     local: bool = False  # read from a local build rather than the published files
+    items: str | None = None  # path or URL of items.parquet, when the collection links one
 
 
 def license_category(license: str | None, license_url: str | None) -> str:
@@ -326,8 +333,9 @@ def published_datasets(catalog_json: str, rel: str = "") -> list[str]:
 
 
 def _collection_input(
-    collection: dict, dataset: str, group: str, chips: str, *, local: bool
+    collection: dict, dataset: str, group: str, folder: str, chips: str, *, local: bool
 ) -> DatasetInput:
+    items = _asset_href(collection, "items")
     return DatasetInput(
         dataset,
         group,
@@ -337,11 +345,12 @@ def _collection_input(
         **license_fields(collection),
         background=bool(collection.get("ftw:background", False)),
         local=local,
+        items=_join(folder, items) if items else None,
     )
 
 
-def _chips_href(collection: dict) -> str | None:
-    return ((collection.get("assets") or {}).get("chips") or {}).get("href")
+def _asset_href(collection: dict, key: str) -> str | None:
+    return ((collection.get("assets") or {}).get(key) or {}).get("href")
 
 
 def _read_local(folder: Path) -> tuple[dict, str]:
@@ -357,10 +366,13 @@ def _read_local(folder: Path) -> tuple[dict, str]:
 
 
 def _local_input(folder: Path, collection: dict, dataset: str, group: str) -> DatasetInput:
-    chips = Path(_join(str(folder), _chips_href(collection) or f"{dataset}_chips.parquet"))
+    chips = Path(_join(str(folder), _asset_href(collection, "chips") or f"{dataset}_chips.parquet"))
     if not chips.is_file():
         raise ChipsTableError(f"{dataset}: --local, but {chips} does not exist")
-    return _collection_input(collection, dataset, group, str(chips), local=True)
+    item = _collection_input(collection, dataset, group, str(folder), str(chips), local=True)
+    if item.items and not Path(item.items).is_file():
+        raise ChipsTableError(f"{dataset}: --local, but {item.items} does not exist")
+    return item
 
 
 def _published_inputs(catalog_json: str, data_base_url: str) -> dict[str, DatasetInput]:
@@ -374,9 +386,11 @@ def _published_inputs(catalog_json: str, data_base_url: str) -> dict[str, Datase
             raise ChipsTableError(
                 f"{dataset} is published twice: in {inputs[dataset].group} and {group}"
             )
-        href = _chips_href(collection) or f"./{dataset}_chips.parquet"
-        chips = _join(f"{data_base_url.rstrip('/')}/{relpath}", href)
-        inputs[dataset] = _collection_input(collection, dataset, group, chips, local=False)
+        href = _asset_href(collection, "chips") or f"./{dataset}_chips.parquet"
+        base = f"{data_base_url.rstrip('/')}/{relpath}"
+        inputs[dataset] = _collection_input(
+            collection, dataset, group, base, _join(base, href), local=False
+        )
     return inputs
 
 
@@ -497,6 +511,32 @@ def _install_extensions(sources: Sequence[str]) -> None:
         con.close()
 
 
+def _nodata_source(con: duckdb.DuckDBPyConnection, item: DatasetInput) -> str:
+    """A query with one row per chip that has a quarterly mosaic: ``id`` and NODATA_COLUMNS.
+
+    ``items.parquet`` has a chip's item as ``<chip id>_<year>``. The quarters' own items
+    (``<chip id>_<year>_q1_s2``) don't have these properties.
+    """
+    cols = _columns(con, item.items) if item.items else set()
+    values = {q: f"ftw:{q}_nodata_pct" for q in QUARTERS}
+    if not any(v in cols for v in values.values()):
+        nulls = ", ".join(f"NULL::DOUBLE AS {c}" for c in NODATA_COLUMNS)
+        return f"SELECT NULL::VARCHAR AS id, {nulls} WHERE false"
+    select = ", ".join(
+        f'"{v}"::DOUBLE AS {q}_nodata_pct' if v in cols else f"NULL::DOUBLE AS {q}_nodata_pct"
+        for q, v in values.items()
+    )
+    some = " OR ".join(f'"{v}" IS NOT NULL' for v in values.values() if v in cols)
+    query = (
+        f"SELECT regexp_replace(id, '_[0-9]{{4}}$', '') AS id, {select} "
+        f"FROM read_parquet({_sql(item.items)}) WHERE {some}"
+    )
+    dup = con.execute(f"SELECT id FROM ({query}) GROUP BY id HAVING count(*) > 1 LIMIT 1")
+    if row := dup.fetchone():
+        raise ChipsTableError(f"{item.dataset}: {item.items} has several items for chip {row[0]}")
+    return query
+
+
 def _copy_dataset(item: DatasetInput, out: Path) -> None:
     con = _connect(item.chips)
     try:
@@ -508,8 +548,10 @@ def _copy_dataset(item: DatasetInput, out: Path) -> None:
         con.execute(f"""
             COPY (SELECT {_sql(item.dataset)} AS dataset, {_sql(item.group)} AS "group",
                          c.id, {admin}, {_license_select(item)}, c.geometry, c.bbox,
-                         NULL::VARCHAR AS split_legacy, {predefined} AS split_predefined
-                  FROM read_parquet({_sql(item.chips)}) c)
+                         NULL::VARCHAR AS split_legacy, {predefined} AS split_predefined,
+                         {", ".join(f"n.{c}" for c in NODATA_COLUMNS)}
+                  FROM read_parquet({_sql(item.chips)}) c
+                  LEFT JOIN ({_nodata_source(con, item)}) n ON n.id = c.id)
             TO {_sql(str(out))} (FORMAT parquet)""")
     finally:
         con.close()
@@ -957,6 +999,7 @@ _FINAL_SELECT = """
            r.split_legacy, r.split_predefined, h.split_hash_v1,
            a.unit_admin2_v1, a.split_admin2_v1,
            {land_cover},
+           {nodata},
            r.geometry, r.bbox
     FROM rows r JOIN sizes s USING (dataset)
     JOIN hashed h ON h.id = r.id AND h.km_size = s.km_size
@@ -1052,7 +1095,10 @@ def _write(con: duckdb.DuckDBPyConnection, joined: Path, out: Path) -> int:
     year = (
         f"TRY_CAST(regexp_extract(r.dataset, '{land_cover_table.YEAR_FROM_DATASET}', 1) AS INTEGER)"
     )
-    select = _FINAL_SELECT.format(admin=admin, land_cover=_land_cover_select(), year=year)
+    nodata = ", ".join(f"r.{c}" for c in NODATA_COLUMNS)
+    select = _FINAL_SELECT.format(
+        admin=admin, land_cover=_land_cover_select(), nodata=nodata, year=year
+    )
     con.execute(f"COPY ({select}) TO {_sql(str(joined))} (FORMAT parquet)")
     gpio.read(str(joined)).write(str(out))
     written = con.execute(f"SELECT count(*) FROM read_parquet({_sql(str(out))})").fetchone()[0]
@@ -1068,7 +1114,23 @@ def _write(con: duckdb.DuckDBPyConnection, joined: Path, out: Path) -> int:
             f"{missing:,} of {written:,} chips have no land cover (new, or in no IO map); "
             "run chips-land-cover with --known on this table and build again with --land-cover"
         )
+    _warn_no_nodata(con)
     return written
+
+
+def _warn_no_nodata(con: duckdb.DuckDBPyConnection) -> None:
+    """Name the datasets with chips that lack the nodata share of a quarter."""
+    none = " OR ".join(f"{c} IS NULL" for c in NODATA_COLUMNS)
+    rows = con.execute(
+        f"SELECT dataset, count(*) FROM rows WHERE {none} GROUP BY dataset ORDER BY dataset"
+    ).fetchall()
+    if rows:
+        logger.warning(
+            f"{sum(n for _, n in rows):,} chips lack a value in q1_nodata_pct to q4_nodata_pct "
+            f"({', '.join(f'{d} {n:,}' for d, n in rows)}): no quarterly mosaics, no items asset "
+            "in the collection, or an items.parquet written before the images were selected, "
+            "which the stac stage or the catalog's catalogize.py writes again"
+        )
 
 
 def _keep_predefined(
@@ -1128,7 +1190,7 @@ def build_chips_table(
     win over the land-cover columns carried from ``previous``.
     """
     inputs = _keep_predefined(inputs, str(previous), frozenset(drop))
-    _install_extensions([item.chips for item in inputs] + [str(previous)])
+    _install_extensions([p for i in inputs for p in (i.chips, i.items) if p] + [str(previous)])
     out = Path(out).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
