@@ -61,8 +61,9 @@ GRID_PRECISION = 1e-7
 #: How far from the region, in degrees of latitude, water counts as part of the extent. More
 #: than a chip's diagonal in longitude too, up to 80 degrees north.
 WATER_MARGIN = 0.15
-#: Water narrower than twice this (degrees, about 220 m in all) is left out: neighbouring
-#: countries' outlines don't match exactly, and the gaps between them are land.
+#: Water narrower than twice this is left out (about 220 m north to south, and less east to
+#: west in the north): neighbouring countries' outlines may not match, and the gaps between
+#: them are land.
 WATER_MIN_HALF_WIDTH = 1e-3
 
 _POLYGON_TYPE_ID = 3
