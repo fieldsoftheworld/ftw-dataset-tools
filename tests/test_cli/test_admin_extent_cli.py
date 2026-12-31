@@ -24,16 +24,17 @@ def _gaul_fixture(base_dir: Path) -> str:
     by_country.mkdir(parents=True, exist_ok=True)
     gpd.GeoDataFrame(
         {
-            "iso3_code": ["NLD", "NLD"],
-            "gaul0_name": ["Netherlands", "Netherlands"],
-            "gaul1_code": [9001, 9002],
-            "gaul1_name": ["Main", "Island"],
-            "gaul2_code": [9101, 9201],
-            "gaul2_name": ["Main", "Island"],
+            "iso3_code": ["NLD", "NLD", "DEU"],
+            "gaul0_name": ["Netherlands", "Netherlands", "Germany"],
+            "gaul1_code": [9001, 9002, 3465],
+            "gaul1_name": ["Main", "Island", "Nordrhein-Westfalen"],
+            "gaul2_code": [9101, 9201, 34651],
+            "gaul2_name": ["Main", "Island", "Heinsberg"],
         },
         geometry=[
             box(5.45, 50.95, 5.51, 51.05),
             box(4.50, 53.00, 4.55, 53.05),
+            box(5.51, 50.95, 5.70, 51.05),
         ],
         crs="EPSG:4326",
     ).to_parquet(by_country / "NLD.parquet")

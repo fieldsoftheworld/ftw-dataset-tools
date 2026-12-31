@@ -299,6 +299,10 @@ stages:
     admin_extent: [NLD] # or {region: [PRT], exclude: [gaul1:3720]}
 ```
 
+`admin_extent` replaces `drop_border_chips`, so the two can't be combined. The extent includes
+water next to the units that belongs to no other unit, so the sea stays background and only
+other units' land becomes unknown.
+
 Inside the extent an unlabelled pixel is background (0); outside it, unknown (3, the value
 `presence_only` uses). A pixel is inside when its centre is. Field pixels and boundary
 lines are burned as usual wherever they fall. Chips wholly outside the extent are dropped

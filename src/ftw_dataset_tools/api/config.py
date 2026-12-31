@@ -993,6 +993,12 @@ class DatasetConfig:
                 "makes every unlabelled pixel unknown, admin_extent only those outside the "
                 "administrative region. Set one of them."
             )
+        if self.stages.chips.drop_border_chips:
+            raise ConfigError(
+                "stages.masks.admin_extent and stages.chips.drop_border_chips do the same job: "
+                "drop_border_chips removes the chips along a border, admin_extent keeps them "
+                "with the other side unknown. Set drop_border_chips: false."
+            )
 
     def _validate_imagery_mode(self) -> None:
         select = self.stages.select_images

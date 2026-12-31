@@ -8,10 +8,13 @@ the unlabelled foreign or out-of-state half of a border chip rasterizes to backg
 ``stages.masks.admin_extent`` names the dataset's administrative unit(s) in the same
 GAUL 2024 notation ``background`` uses (``NLD``, ``gaul1:3946``, ``gaul2:1234``, plus
 optional ``exclude`` units for uncovered islands or enclaves). In the ``chips`` stage
-this module writes those units' unioned polygon parts to ``<name>_admin_extent.parquet``
+this module writes those units' unioned polygon parts, with the water next to them that
+belongs to no unit, to ``<name>_admin_extent.parquet``
 in ``EPSG:4326`` (default CRS84) with a ``bbox`` covering column, ready for
 :mod:`ftw_dataset_tools.api.label_extent` and :mod:`ftw_dataset_tools.api.masks` to mark
-pixels outside the jurisdiction as unknown across every mask type.
+pixels on other units' land as unknown across every mask type. The sea has no fields, so it
+stays background: GAUL's outlines stop at the coast, and without the added water a coastal
+chip's sea would be unknown.
 """
 
 from __future__ import annotations
@@ -54,6 +57,13 @@ ADMIN_EXTENT_METADATA_KEY = "ftw:admin_extent"
 
 #: Coordinate snapping grid in degrees (~1 cm), keeping outputs deterministic across PROJ/GEOS builds.
 GRID_PRECISION = 1e-7
+
+#: How far from the region, in degrees of latitude, water counts as part of the extent. More
+#: than a chip's diagonal in longitude too, up to 80 degrees north.
+WATER_MARGIN = 0.15
+#: Water narrower than twice this (degrees, about 220 m in all) is left out: neighbouring
+#: countries' outlines don't match exactly, and the gaps between them are land.
+WATER_MIN_HALF_WIDTH = 1e-3
 
 _POLYGON_TYPE_ID = 3
 _BY_COUNTRY_SUFFIX = "/by_country/*.parquet"
@@ -144,6 +154,7 @@ class AdminExtentSpec:
             "region": list(self.region),
             "exclude": list(self.exclude),
             "gaul_source": gaul_source or GAUL_SOURCE,
+            "water": [WATER_MARGIN, WATER_MIN_HALF_WIDTH],
         }
 
 
@@ -294,12 +305,60 @@ def _kept_gaul_rows(
     return rows[~left_out]
 
 
-def _unioned_parts(wkb_values: Sequence[bytes]) -> list[bytes]:
-    """Union GAUL unit geometries on a 1e-7 degree grid and return deterministic WKB parts."""
+def _union(wkb_values: Sequence[bytes]) -> shapely.Geometry:
+    """GAUL unit geometries as one geometry on a 1e-7 degree grid."""
     geoms = shapely.from_wkb([bytes(w) for w in wkb_values])
     valid = shapely.make_valid(shapely.force_2d(geoms))
-    unioned = shapely.union_all(valid, grid_size=GRID_PRECISION)
-    parts = shapely.get_parts(unioned)
+    return shapely.union_all(valid, grid_size=GRID_PRECISION)
+
+
+def _nearby_water(
+    con: duckdb.DuckDBPyConnection, region: shapely.Geometry, kept: pd.DataFrame, source: str
+) -> shapely.Geometry:
+    """The area within ``WATER_MARGIN`` of ``region`` that is on no GAUL unit's land.
+
+    Units the spec excludes are land like any other country's, so they stay unknown.
+    """
+    # The margin's outer edge needs no detail, and buffering every vertex of a coast is slow.
+    near = region.simplify(WATER_MARGIN / 30).buffer(WATER_MARGIN, quad_segs=2)
+    boxes = " OR ".join(
+        f"(b.xmax >= {x0} AND b.xmin <= {x1} AND b.ymax >= {y0} AND b.ymin <= {y1})"
+        for x0, y0, x1, y1 in (part.bounds for part in shapely.get_parts(near))
+    )
+    columns = {r[0] for r in con.execute(f"DESCRIBE {_all_units(source)}").fetchall()}
+    box = (
+        "geometry_bbox"
+        if "geometry_bbox" in columns
+        else (
+            "struct_pack(xmin := ST_XMin(geometry), ymin := ST_YMin(geometry), "
+            "xmax := ST_XMax(geometry), ymax := ST_YMax(geometry))"
+        )
+    )
+    try:
+        rows = con.execute(
+            f"SELECT gaul2_code, ST_AsWKB(geometry) AS wkb "
+            f"FROM (SELECT *, {box} AS b FROM ({_all_units(source)})) WHERE {boxes}"
+        ).fetchdf()
+    except (duckdb.IOException, duckdb.HTTPException) as err:
+        raise SourceFetchError(
+            f"Could not read the GAUL admin boundaries ({source}): {err}"
+        ) from err
+    others = rows[~rows["gaul2_code"].isin(kept["gaul2_code"])]
+    land = shapely.union_all([region, _union(others["wkb"].tolist())], grid_size=GRID_PRECISION)
+    water = shapely.difference(near, land, grid_size=GRID_PRECISION)
+    wide = water.buffer(-WATER_MIN_HALF_WIDTH, quad_segs=2)
+    return shapely.intersection(
+        water, wide.buffer(2 * WATER_MIN_HALF_WIDTH, quad_segs=2), grid_size=GRID_PRECISION
+    )
+
+
+def _all_units(source: str) -> str:
+    return f"SELECT * FROM read_parquet('{sql_path(source)}')"
+
+
+def _polygon_wkbs(geometry: shapely.Geometry) -> list[bytes]:
+    """The geometry's polygons as WKB, in an order that depends only on the shapes."""
+    parts = shapely.get_parts(geometry)
     polygonal = parts[(shapely.get_type_id(parts) == _POLYGON_TYPE_ID) & (shapely.area(parts) > 0)]
     valid_parts = polygonal[shapely.is_valid(polygonal) & ~shapely.is_empty(polygonal)]
     wkbs = [
@@ -381,8 +440,10 @@ def build_admin_extent(
         configure_source_coop_s3(con)
     try:
         rows = _kept_gaul_rows(con, parsed, source)
-        part_wkbs = _unioned_parts(rows["wkb"].tolist())
-        if not part_wkbs:
+        region = _union(rows["wkb"].tolist())
+        water = _nearby_water(con, region, rows, source)
+        part_wkbs = _polygon_wkbs(shapely.union_all([region, water], grid_size=GRID_PRECISION))
+        if region.is_empty or not part_wkbs:
             raise AdminExtentError(
                 f"admin_extent {', '.join(parsed.region)} produced no valid polygons"
             )
