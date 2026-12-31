@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -510,8 +511,12 @@ def _assign_predefined(
         n_val = int(train_count * 0.2)
 
         if n_val > 0:
-            rng = np.random.default_rng(random_seed)
-            val_indices = rng.choice(train_indices, size=n_val, replace=False)
+            # Ranked by a hash of the chip id, not drawn by row: a rebuild that drops or
+            # reorders chips then leaves the others in their split.
+            ranks = gdf.loc[train_indices, "id"].map(
+                lambda chip: hashlib.sha256(f"{random_seed}:{chip}".encode()).hexdigest()
+            )
+            val_indices = ranks.sort_values().index[:n_val]
             splits.loc[val_indices] = "val"
             logger.warning(
                 "No validation labels found in fields split column. "

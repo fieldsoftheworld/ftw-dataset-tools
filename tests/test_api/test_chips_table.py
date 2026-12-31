@@ -293,6 +293,7 @@ def test_build_columns_order_and_geoparquet(later: Path) -> None:
         "split_hash_v1",
         "unit_admin2_v1",
         "split_admin2_v1",
+        "label_extent_pct",
         *chips_table._LAND_COVER,
         *NODATA_COLUMNS,
         "geometry",
@@ -371,6 +372,54 @@ def test_restaged_predefined_takes_new_splits(world: World, later: Path) -> None
     assert t[("bb_2022", "ftw-33TUN2020")][1] == "test"
     assert t[("bb_2022", SHARED)][1] == "val"
     assert t[("bb_2022", SHARED)][0] == "test", "its legacy split stays frozen"
+
+
+def test_a_local_rebuild_keeps_the_published_train_and_val(world: World, later: Path) -> None:
+    """Val is a sample of the source's train chips, so a rebuild's new draw must not move one."""
+    world.local(
+        "bb_2022",
+        [(SHARED, "train"), ("ftw-33TUN2020", "train"), ("ftw-33TUN4040", "val")],
+        "predefined",
+        admin=False,
+    )
+    t = table(world.build(later, local=("bb_2022",)))
+    assert t[("bb_2022", "ftw-33TUN2020")][1] == "val", "published as val"
+    assert t[("bb_2022", "ftw-33TUN4040")][1] == "val", "a new chip takes its file's split"
+    assert t[("bb_2022", SHARED)][1] == "train", "test follows the source, not the old table"
+
+
+def test_label_extent_share_of_each_chip(world: World, later: Path) -> None:
+    folder = world.local("aa_2021", STAGED_ROWS)
+    chips = folder / "aa_2021_chips.parquet"
+    con = duckdb.connect()
+    con.execute("INSTALL spatial; LOAD spatial")
+    con.execute(
+        f"CREATE TABLE c AS SELECT *, CASE id WHEN '{SHARED}' THEN 41.5 ELSE 100 END "
+        f"AS label_extent_pct FROM read_parquet('{chips}')"
+    )
+    con.execute(f"COPY c TO '{chips}' (FORMAT parquet)")
+    out = world.build(later, local=("aa_2021",))
+    got = {
+        (d, i): v
+        for d, i, v in con.execute(
+            f"SELECT dataset, id, label_extent_pct FROM read_parquet('{out}')"
+        ).fetchall()
+    }
+    assert got[("aa_2021", SHARED)] == 41.5
+    assert got[("aa_2021", "ftw-33TUN0002")] == 100
+    without = con.execute(
+        f"SELECT DISTINCT dataset, label_extent_pct FROM read_parquet('{later}') ORDER BY ALL"
+    ).fetchall()
+    con.close()
+    assert ("aa_2021", 100.0) in without, "no label extent: the labels are taken as complete"
+
+
+@pytest.mark.parametrize(("presence_only", "expected"), [(True, "NULL"), (False, "100")])
+def test_label_extent_of_a_dataset_without_one(presence_only: bool, expected: str) -> None:
+    item = chips_table.DatasetInput(
+        "aa_2021", "zz", "c.parquet", None, 2.0, presence_only=presence_only
+    )
+    assert chips_table._label_extent_select(item, {"id"}).startswith(expected)
 
 
 def test_published_predefined_without_split_type_keeps_its_split(world: World, later: Path) -> None:
@@ -1186,7 +1235,7 @@ def test_land_cover_columns_join_by_id_and_dataset_year(world: World) -> None:
     assert lc[("bb_2022", SHARED)] == (2022, True, 55.5), "the dataset's own year picks the row"
     assert lc[("aa_2021", "ftw-33TUN0602")] == (None, None, None), "no row: null"
     cols = [r[0] for r in duckdb.connect().execute(f"DESCRIBE SELECT * FROM '{out}'").fetchall()]
-    assert cols[cols.index("split_admin2_v1") + 1 : cols.index("geometry")] == [
+    assert cols[cols.index("label_extent_pct") + 1 : cols.index("geometry")] == [
         *LC,
         *NODATA_COLUMNS,
     ]

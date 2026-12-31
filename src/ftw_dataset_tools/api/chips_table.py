@@ -67,6 +67,7 @@ import pandas as pd
 from ftw_dataset_tools.api import land_cover_table
 from ftw_dataset_tools.api.blocks import block_scores, chip_block_ids, mgrs_squares
 from ftw_dataset_tools.api.geo import configure_source_coop_s3, ensure_spatial_loaded, sql_path
+from ftw_dataset_tools.api.label_extent import LABEL_EXTENT_COLUMN
 from ftw_dataset_tools.api.logging_config import get_logger
 
 if TYPE_CHECKING:
@@ -537,6 +538,19 @@ def _nodata_source(con: duckdb.DuckDBPyConnection, item: DatasetInput) -> str:
     return query
 
 
+def _label_extent_select(item: DatasetInput, cols: set[str]) -> str:
+    """The share of the chip whose unlabelled land is background, not unknown.
+
+    From the chips file; 100 for a dataset without a label extent, whose labels are taken
+    as complete, and null for a presence-only one, whose unlabelled land is all unknown.
+    """
+    if item.presence_only:
+        value = "NULL"
+    else:
+        value = f"c.{LABEL_EXTENT_COLUMN}" if LABEL_EXTENT_COLUMN in cols else "100"
+    return f"{value}::DOUBLE AS {LABEL_EXTENT_COLUMN}"
+
+
 def _copy_dataset(item: DatasetInput, out: Path) -> None:
     con = _connect(item.chips)
     try:
@@ -549,6 +563,7 @@ def _copy_dataset(item: DatasetInput, out: Path) -> None:
             COPY (SELECT {_sql(item.dataset)} AS dataset, {_sql(item.group)} AS "group",
                          c.id, {admin}, {_license_select(item)}, c.geometry, c.bbox,
                          NULL::VARCHAR AS split_legacy, {predefined} AS split_predefined,
+                         {_label_extent_select(item, cols)},
                          {", ".join(f"n.{c}" for c in NODATA_COLUMNS)}
                   FROM read_parquet({_sql(item.chips)}) c
                   LEFT JOIN ({_nodata_source(con, item)}) n ON n.id = c.id)
@@ -908,7 +923,10 @@ def _carry_frozen(
     drop: set[str],
     drop_chips: Mapping[str, Collection[str]],
 ) -> None:
-    """Fill ``split_legacy`` from the previous table, and ``split_predefined`` for published sets.
+    """Fill ``split_legacy`` and ``split_predefined`` from the previous table.
+
+    A local rebuild keeps each chip's train or val from the previous table too, since val is
+    a sample of the source's train chips; test follows its file, as the source says it.
 
     Refuses when a dataset of the previous table is not an input (its frozen splits would be
     lost), unless ``drop`` names it, and when chips with a frozen split are gone, unless
@@ -930,6 +948,10 @@ def _carry_frozen(
                      AND rows.dataset IN (SELECT unnest(?))""",
         [predefined],
     )
+    con.execute("""UPDATE rows SET split_predefined = prev.split_predefined FROM prev
+                   WHERE rows.dataset = prev.dataset AND rows.id = prev.id
+                     AND rows.split_predefined IN ('train', 'val')
+                     AND prev.split_predefined IN ('train', 'val')""")
 
 
 def check_hash_unchanged(con: duckdb.DuckDBPyConnection) -> None:
@@ -997,7 +1019,7 @@ _FINAL_SELECT = """
     SELECT r.dataset, r."group", r.id, h.block, {admin},
            r.license, r.license_url, r.license_category, r.presence_only, r.background,
            r.split_legacy, r.split_predefined, h.split_hash_v1,
-           a.unit_admin2_v1, a.split_admin2_v1,
+           a.unit_admin2_v1, a.split_admin2_v1, r.{label_extent},
            {land_cover},
            {nodata},
            r.geometry, r.bbox
@@ -1097,7 +1119,11 @@ def _write(con: duckdb.DuckDBPyConnection, joined: Path, out: Path) -> int:
     )
     nodata = ", ".join(f"r.{c}" for c in NODATA_COLUMNS)
     select = _FINAL_SELECT.format(
-        admin=admin, land_cover=_land_cover_select(), nodata=nodata, year=year
+        admin=admin,
+        land_cover=_land_cover_select(),
+        nodata=nodata,
+        year=year,
+        label_extent=LABEL_EXTENT_COLUMN,
     )
     con.execute(f"COPY ({select}) TO {_sql(str(joined))} (FORMAT parquet)")
     gpio.read(str(joined)).write(str(out))
