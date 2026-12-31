@@ -367,7 +367,8 @@ def create_masks_cmd(
             year=year,
             background_class_value=background_class_value,
             label_extent=extent_file is not None,
-            config=stac_cfg,
+            # Without these the collection is written as it always was.
+            config=stac_cfg if presence_only or extent_file is not None else None,
         )
         click.echo(
             f"  Created STAC collection with {stac_result.total_items} item(s) "

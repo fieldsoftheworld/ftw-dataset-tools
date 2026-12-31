@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import rasterio
 import yaml
-from shapely.geometry import box
+from shapely.geometry import Point, box
 
 from ftw_dataset_tools.api import admin_extent, admin_names, pipeline
 from ftw_dataset_tools.api import config as config_module
@@ -189,8 +189,10 @@ class TestBuildAdminExtent:
 
         gdf = gpd.read_parquet(out)
         assert len(gdf) == 1
-        minx, miny, maxx, maxy = gdf.geometry.iloc[0].bounds
-        assert (minx, miny, maxx, maxy) == pytest.approx((5.95, 50.95, 6.01, 51.05))
+        # The units, and the water WATER_MARGIN around them up to Germany's side.
+        margin = admin_extent.WATER_MARGIN
+        assert gdf.geometry.iloc[0].bounds[0] == pytest.approx(5.95 - margin, abs=1e-6)
+        assert gdf.geometry.iloc[0].covers(box(5.95, 50.95, 6.01, 51.05))
 
         # Re-running with the same spec reuses the file without re-querying.
         res2 = build_admin_extent(["NLD"], out, exclude=["gaul1:9002"], gaul_source=gaul)
@@ -218,6 +220,62 @@ class TestBuildAdminExtent:
         with pytest.raises(AdminExtentError, match="not part of the region"):
             build_admin_extent(
                 ["NLD"], tmp_path / "bad2.parquet", exclude=["gaul1:3465"], gaul_source=gaul
+            )
+
+
+def _area_at(extent: Path, x: float, y: float) -> bool:
+    return bool(gpd.read_parquet(extent).contains(Point(x, y)).any())
+
+
+class TestNearbyWater:
+    """The sea stays background; other units' land doesn't."""
+
+    def test_sea_is_inside_and_other_land_outside(self, tmp_path: Path) -> None:
+        gaul = _write_gaul_fixture(tmp_path / "gaul")
+        out = tmp_path / "nld.parquet"
+        build_admin_extent(["NLD"], out, exclude=["gaul1:9002"], gaul_source=gaul)
+        assert _area_at(out, 6.0, 51.0), "the region"
+        assert _area_at(out, 5.9, 51.0), "water beside it"
+        assert not _area_at(out, 6.05, 51.0), "Germany"
+        assert not _area_at(out, 5.0, 51.0), "water far away"
+
+    def test_an_excluded_unit_is_other_land(self, tmp_path: Path) -> None:
+        gaul = _write_gaul_fixture(tmp_path / "gaul")
+        out = tmp_path / "nld.parquet"
+        build_admin_extent(["gaul1:9001"], out, exclude=["gaul2:9102"], gaul_source=gaul)
+        assert not _area_at(out, 6.0075, 51.0)
+
+    def test_a_gap_between_two_outlines_is_not_water(self, tmp_path: Path) -> None:
+        gaul = _write_gaul_fixture(tmp_path / "gaul")
+        deu = tmp_path / "gaul" / "by_country" / "DEU.parquet"
+        shifted = gpd.read_parquet(deu)
+        shifted["geometry"] = [box(6.011, 50.95, 6.10, 51.05)]  # 70 m from NLD's edge
+        shifted.to_parquet(deu)
+        out = tmp_path / "nld.parquet"
+        build_admin_extent(["NLD"], out, gaul_source=gaul)
+        assert not _area_at(out, 6.0105, 51.0)
+
+    def test_a_narrow_inlet_of_the_region_is_water(self, tmp_path: Path) -> None:
+        gaul = _write_gaul_fixture(tmp_path / "gaul")
+        nld = tmp_path / "gaul" / "by_country" / "NLD.parquet"
+        units = gpd.read_parquet(nld)
+        inlet = box(5.90, 51.0, 5.98, 51.0005)  # 55 m wide, open to the sea in the west
+        units.loc[0, "geometry"] = units.geometry[0].difference(inlet)
+        units.to_parquet(nld)
+        out = tmp_path / "nld.parquet"
+        build_admin_extent(["NLD"], out, gaul_source=gaul)
+        assert _area_at(out, 5.97, 51.00025)
+
+    def test_drop_border_chips_is_refused(self) -> None:
+        with pytest.raises(ConfigError, match="drop_border_chips"):
+            DatasetConfig.from_dict(
+                {
+                    "fields_file": "f.parquet",
+                    "stages": {
+                        "chips": {"drop_border_chips": True},
+                        "masks": {"admin_extent": ["NLD"]},
+                    },
+                }
             )
 
 
