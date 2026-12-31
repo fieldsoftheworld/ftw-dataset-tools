@@ -46,6 +46,7 @@ from ftw_dataset_tools.api.source import SourceFetchError
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    import numpy as np
     import pandas as pd
 
     from ftw_dataset_tools.api.background import RegionUnits
@@ -61,9 +62,9 @@ GRID_PRECISION = 1e-7
 #: How far from the region, in degrees of latitude, water counts as part of the extent. More
 #: than a chip's diagonal in longitude too, up to 80 degrees north.
 WATER_MARGIN = 0.15
-#: Water narrower than twice this is left out (about 220 m north to south, and less east to
-#: west in the north): neighbouring countries' outlines may not match, and the gaps between
-#: them are land.
+#: Water beside another unit's land and narrower than twice this is left out (about 220 m
+#: north to south, and less east to west in the north): neighbouring countries' outlines may
+#: not match, and the gaps between them are land.
 WATER_MIN_HALF_WIDTH = 1e-3
 
 _POLYGON_TYPE_ID = 3
@@ -155,7 +156,7 @@ class AdminExtentSpec:
             "region": list(self.region),
             "exclude": list(self.exclude),
             "gaul_source": gaul_source or GAUL_SOURCE,
-            "water": [WATER_MARGIN, WATER_MIN_HALF_WIDTH],
+            "water": [WATER_MARGIN, WATER_MIN_HALF_WIDTH, "inlets"],
         }
 
 
@@ -345,22 +346,33 @@ def _nearby_water(
             f"Could not read the GAUL admin boundaries ({source}): {err}"
         ) from err
     others = rows[~rows["gaul2_code"].isin(kept["gaul2_code"])]
-    land = shapely.union_all([region, _union(others["wkb"].tolist())], grid_size=GRID_PRECISION)
+    other_land = _union(others["wkb"].tolist())
+    land = shapely.union_all([region, other_land], grid_size=GRID_PRECISION)
     water = shapely.difference(near, land, grid_size=GRID_PRECISION)
-    wide = water.buffer(-WATER_MIN_HALF_WIDTH, quad_segs=2)
-    return shapely.intersection(
-        water, wide.buffer(2 * WATER_MIN_HALF_WIDTH, quad_segs=2), grid_size=GRID_PRECISION
+    wide = water.buffer(-WATER_MIN_HALF_WIDTH, quad_segs=2).buffer(
+        2 * WATER_MIN_HALF_WIDTH, quad_segs=2
     )
+    # Only a gap beside other land is left out: the region's own inlets are water however
+    # narrow they are.
+    narrow = _polygons(shapely.difference(water, wide, grid_size=GRID_PRECISION))
+    shapely.prepare(other_land)
+    gaps = narrow[shapely.dwithin(narrow, other_land, 2 * GRID_PRECISION)]
+    return shapely.difference(water, shapely.union_all(gaps), grid_size=GRID_PRECISION)
 
 
 def _all_units(source: str) -> str:
     return f"SELECT * FROM read_parquet('{sql_path(source)}')"
 
 
+def _polygons(geometry: shapely.Geometry) -> np.ndarray:
+    """The polygons of ``geometry``, without the points and lines an overlay can leave."""
+    parts = shapely.get_parts(geometry)
+    return parts[(shapely.get_type_id(parts) == _POLYGON_TYPE_ID) & (shapely.area(parts) > 0)]
+
+
 def _polygon_wkbs(geometry: shapely.Geometry) -> list[bytes]:
     """The geometry's polygons as WKB, in an order that depends only on the shapes."""
-    parts = shapely.get_parts(geometry)
-    polygonal = parts[(shapely.get_type_id(parts) == _POLYGON_TYPE_ID) & (shapely.area(parts) > 0)]
+    polygonal = _polygons(geometry)
     valid_parts = polygonal[shapely.is_valid(polygonal) & ~shapely.is_empty(polygonal)]
     wkbs = [
         (tuple(float(v) for v in part.bounds), float(part.area), shapely.to_wkb(part))

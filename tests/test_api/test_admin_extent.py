@@ -255,6 +255,17 @@ class TestNearbyWater:
         build_admin_extent(["NLD"], out, gaul_source=gaul)
         assert not _area_at(out, 6.0105, 51.0)
 
+    def test_a_narrow_inlet_of_the_region_is_water(self, tmp_path: Path) -> None:
+        gaul = _write_gaul_fixture(tmp_path / "gaul")
+        nld = tmp_path / "gaul" / "by_country" / "NLD.parquet"
+        units = gpd.read_parquet(nld)
+        inlet = box(5.90, 51.0, 5.98, 51.0005)  # 55 m wide, open to the sea in the west
+        units.loc[0, "geometry"] = units.geometry[0].difference(inlet)
+        units.to_parquet(nld)
+        out = tmp_path / "nld.parquet"
+        build_admin_extent(["NLD"], out, gaul_source=gaul)
+        assert _area_at(out, 5.97, 51.00025)
+
     def test_drop_border_chips_is_refused(self) -> None:
         with pytest.raises(ConfigError, match="drop_border_chips"):
             DatasetConfig.from_dict(
